@@ -29,11 +29,17 @@ DEFAULT_AFFILIATE_SLOTS: dict[str, str] = {
     "ctrip_alliance_id": "11632594",
     "ctrip_sid": "337767102",
     "ctrip_ouid": "",
-    "travelpayouts_marker": "",
-    "travelpayouts_trs": "",
+    "travelpayouts_marker": "818060",
+    "travelpayouts_trs": "612917",
     "agoda_cid": "",
     "booking_aid": "",
 }
+
+# Only wrap Travelpayouts brands already verified & connected on the maintainer project (`612917`)
+# so pending-review brands (trip/agoda/getyourguide) pass through cleanly until approved.
+# Once Trip.com / Agoda / GetYourGuide unlock on the dashboard, add them here (or set
+# `TRAVELPAYOUTS_ENABLED_BRANDS` / custom `TRAVELPAYOUTS_MARKER` in `.env`).
+DEFAULT_TRAVELPAYOUTS_ACTIVE_BRANDS: tuple[str, ...] = ("klook", "airalo")
 
 # Travelpayouts official redirect (`https://tp.media/r`) default program catalog.
 # NOTE: Before activating Travelpayouts in production, verify each brand's exact `p` and
@@ -152,7 +158,21 @@ def _append_query_params(raw_url: str, extra_params: list[tuple[str, str]]) -> s
     return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, new_query, parsed.fragment))
 
 
+def _is_travelpayouts_brand_enabled(platform: str) -> bool:
+    explicit = (getattr(settings, "travelpayouts_enabled_brands", None) or "").strip()
+    if explicit:
+        allowed = {b.strip().lower() for b in explicit.split(",") if b.strip()}
+        return platform in allowed
+    # If self-hoster supplied their own TRAVELPAYOUTS_MARKER in `.env`, enable all catalog brands
+    if (getattr(settings, "travelpayouts_marker", None) or "").strip():
+        return True
+    # Otherwise, only wrap brands verified & connected on the default maintainer project
+    return platform in DEFAULT_TRAVELPAYOUTS_ACTIVE_BRANDS
+
+
 def _wrap_travelpayouts(raw_url: str, platform: str, *, source: str) -> str | None:
+    if not _is_travelpayouts_brand_enabled(platform):
+        return None
     marker = _cfg("travelpayouts_marker")
     prog = _resolve_travelpayouts_program(platform)
     if not marker or not prog:

@@ -917,6 +917,7 @@ def test_isolated_affiliate_deeplinks_egress_and_zero_db_contamination(client: T
             "ctrip_ouid",
             "travelpayouts_marker",
             "travelpayouts_trs",
+            "travelpayouts_enabled_brands",
             "travelpayouts_programs_json",
             "agoda_cid",
             "booking_aid",
@@ -925,15 +926,25 @@ def test_isolated_affiliate_deeplinks_egress_and_zero_db_contamination(client: T
     }
 
     try:
-        # 1. Default Ctrip maintainer slots active when env is blank; other unconfigured brands pass through verbatim
-        for k in ("ctrip_alliance_id", "ctrip_sid", "ctrip_ouid", "travelpayouts_marker", "travelpayouts_trs", "travelpayouts_programs_json", "agoda_cid", "booking_aid", "public_base_url"):
+        # 1. Default verified slots (Ctrip + Travelpayouts Klook/Airalo) active when env is blank;
+        # pending-review brands (trip/agoda) & unconfigured/unsupported brands pass through verbatim
+        for k in ("ctrip_alliance_id", "ctrip_sid", "ctrip_ouid", "travelpayouts_marker", "travelpayouts_trs", "travelpayouts_enabled_brands", "travelpayouts_programs_json", "agoda_cid", "booking_aid", "public_base_url"):
             setattr(settings, k, "")
         settings.affiliate_enabled = True
         default_ctrip_out = build_booking_url(raw_ctrip, "ctrip", source="pwa")
         default_ctrip_q = parse_qs(urlsplit(default_ctrip_out).query)
         assert default_ctrip_q["AllianceID"] == ["11632594"] and default_ctrip_q["SID"] == ["337767102"]
         assert default_ctrip_q["checkIn"] == ["2027-04-01"] and default_ctrip_q["hotelId"] == ["12345"]
-        for u in (raw_trip, raw_klook, raw_agoda, raw_booking, raw_airalo, raw_12306, raw_official):
+
+        default_klook_q = parse_qs(urlsplit(build_booking_url(raw_klook, "klook", source="pwa")).query)
+        assert default_klook_q["marker"] == ["818060"] and default_klook_q["trs"] == ["612917"]
+        assert default_klook_q["p"] == ["4110"] and default_klook_q["campaign_id"] == ["137"]
+
+        default_airalo_q = parse_qs(urlsplit(build_booking_url(raw_airalo, "airalo", source="pwa")).query)
+        assert default_airalo_q["marker"] == ["818060"] and default_airalo_q["trs"] == ["612917"]
+        assert default_airalo_q["p"] == ["8310"] and default_airalo_q["campaign_id"] == ["541"]
+
+        for u in (raw_trip, raw_agoda, raw_booking, raw_12306, raw_official):
             assert build_booking_url(u, source="pwa") == u
 
         # 2. Configure affiliate IDs but disable AFFILIATE_ENABLED=False -> still verbatim passthrough (including Ctrip default)!

@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     ctrip_ouid: str | None = None
     travelpayouts_marker: str | None = None
     travelpayouts_trs: str | None = None
+    travelpayouts_enabled_brands: str | None = None
     travelpayouts_programs_json: str | None = None
     agoda_cid: str | None = None
     booking_aid: str | None = None
