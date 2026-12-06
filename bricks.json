@@ -1,0 +1,37 @@
+{
+  "app": {
+    "name": "MiniTrip",
+    "subtitle": "",
+    "theme": "warm-sunlit",
+    "icon_url": "",
+    "default_currency": "CNY"
+  },
+  "bricks": {
+    "itinerary": {
+      "enabled": true,
+      "label": "行程",
+      "inline_highlight_style": "notion-red-gray"
+    },
+    "map": {
+      "enabled": true,
+      "label": "地图",
+      "default_provider": "google"
+    },
+    "monitor": {
+      "enabled": true,
+      "label": "监控",
+      "enabled_providers": [
+        "google_flights",
+        "google_hotels",
+        "generic_web",
+        "web_availability"
+      ]
+    },
+    "ledger": {
+      "enabled": true,
+      "label": "账本",
+      "enable_group_split": true,
+      "enable_receipt_inbox": true
+    }
+  }
+}

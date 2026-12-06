@@ -1,0 +1,49 @@
+services:
+  # Single lightweight container serving:
+  # - Mobile/Desktop Offline PWA UI & REST API (`/`)
+  # - Built-in Remote Streamable HTTP MCP endpoint (`/mcp`) with Compact Tools + MCP App (`ui://minitrip/app.html`)
+  # - `minitrip` thin CLI + Stateless `POST /api/watches/poll-due` & Outbound `AGENT_WEBHOOK_URL`
+  # - 24/7 APScheduler multi-platform price & availability monitor
+  minitrip:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: minitrip
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      APP_NAME: "${APP_NAME:-MiniTrip}"
+      DATABASE_PATH: "/data/minitrip.db"
+      RECEIPTS_DIR: "/data/receipts"
+      BROWSER_PROFILE_DIR: "/data/browser_profile"
+      BRICKS_CONFIG_PATH: "/app/bricks.json"
+      MCP_TOOL_PROFILE: "${MCP_TOOL_PROFILE:-compact}"
+      SCHEDULER_ENABLED: "${SCHEDULER_ENABLED:-true}"
+      DEFAULT_JITTER_SECONDS: "${DEFAULT_JITTER_SECONDS:-300}"
+      AGENT_WEBHOOK_URL: "${AGENT_WEBHOOK_URL:-}"
+      AGENT_WEBHOOK_TOKEN: "${AGENT_WEBHOOK_TOKEN:-}"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-}"
+      AFFILIATE_ENABLED: "${AFFILIATE_ENABLED:-true}"
+      CTRIP_ALLIANCE_ID: "${CTRIP_ALLIANCE_ID:-}"
+      CTRIP_SID: "${CTRIP_SID:-}"
+      CTRIP_OUID: "${CTRIP_OUID:-}"
+      TRAVELPAYOUTS_MARKER: "${TRAVELPAYOUTS_MARKER:-}"
+      TRAVELPAYOUTS_TRS: "${TRAVELPAYOUTS_TRS:-}"
+      TRAVELPAYOUTS_PROGRAMS_JSON: "${TRAVELPAYOUTS_PROGRAMS_JSON:-}"
+      AGODA_CID: "${AGODA_CID:-}"
+      BOOKING_AID: "${BOOKING_AID:-}"
+      ACCESS_TOKEN: "${ACCESS_TOKEN:-}"
+      MCP_AUTH_TOKEN: "${MCP_AUTH_TOKEN:-}"
+      HTTP_PROXY_URL: "${HTTP_PROXY_URL:-}"
+      SERPAPI_API_KEY: "${SERPAPI_API_KEY:-}"
+      AMADEUS_CLIENT_ID: "${AMADEUS_CLIENT_ID:-}"
+      AMADEUS_CLIENT_SECRET: "${AMADEUS_CLIENT_SECRET:-}"
+      AMADEUS_ENV: "${AMADEUS_ENV:-test}"
+    volumes:
+      - minitrip_data:/data
+      - ./bricks.json:/app/bricks.json
+      - ./backend/app/providers/custom:/app/backend/app/providers/custom
+
+volumes:
+  minitrip_data:

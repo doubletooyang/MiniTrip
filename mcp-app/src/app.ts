@@ -1,0 +1,997 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+  type McpUiHostCapabilities,
+  type McpUiHostContext,
+} from "@modelcontextprotocol/ext-apps/app-with-deps";
+
+interface TaskItem {
+  line_index: number;
+  checked: boolean;
+  text: string;
+  raw?: string;
+}
+
+interface DayItem {
+  id: number;
+  day_number: number;
+  date_str?: string | null;
+  title: string;
+  is_completed: boolean;
+  map_provider?: string | null;
+  map_url?: string | null;
+  tasks: TaskItem[];
+  content_md?: string;
+  excerpt?: string;
+}
+
+interface QuoteItem {
+  platform?: string;
+  platform_code?: string;
+  price?: number | null;
+  currency?: string;
+  url?: string | null;
+  booking_url?: string | null;
+  status?: string;
+  note?: string;
+  is_lowest?: boolean;
+}
+
+interface WatchPoint {
+  t: string;
+  p: number;
+  plat?: string | null;
+}
+
+interface WatchItem {
+  id: number;
+  day_number?: number | null;
+  category: string;
+  watch_mode?: string;
+  name: string;
+  check_in?: string | null;
+  check_out?: string | null;
+  currency: string;
+  last_price?: number | null;
+  lowest_price?: number | null;
+  target_price?: number | null;
+  last_platform?: string | null;
+  last_platform_code?: string | null;
+  last_platform_url?: string | null;
+  booking_url?: string | null;
+  status?: string;
+  last_error?: string | null;
+  is_available?: boolean | null;
+  last_state_text?: string | null;
+  trend_dir?: "up" | "down" | "flat";
+  trend_pct?: number | null;
+  platform_quotes: QuoteItem[];
+  extra_params?: Record<string, unknown>;
+  points: WatchPoint[];
+}
+
+interface SettlementItem {
+  from: string;
+  to: string;
+  amount: number;
+  currency: string;
+}
+
+interface ExpenseItem {
+  id: number;
+  day_number?: number | null;
+  category: string;
+  title: string;
+  amount: number;
+  currency: string;
+  paid_by: string;
+  split_between: string[];
+  is_booked: boolean;
+  notes?: string | null;
+}
+
+interface ReceiptItem {
+  id: number;
+  day_number?: number | null;
+  original_filename: string;
+  uploaded_by: string;
+  note?: string | null;
+  thumb_data_uri?: string | null;
+  created_at: string;
+}
+
+interface TripSummary {
+  id: number;
+  title: string;
+  destination: string;
+  start_date?: string | null;
+  end_date?: string | null;
+  base_currency: string;
+  local_currency?: string | null;
+  days_total: number;
+  days_completed: number;
+}
+
+interface ActiveTrip {
+  id: number;
+  title: string;
+  destination: string;
+  start_date?: string | null;
+  end_date?: string | null;
+  base_currency: string;
+  local_currency?: string | null;
+  total_budget: number;
+  members: string[];
+  map_provider?: string | null;
+  map_url?: string | null;
+  fx_display?: string | null;
+  days: DayItem[];
+  watches: WatchItem[];
+  totals_by_currency: Record<string, number>;
+  booked_by_currency: Record<string, number>;
+  settlements: SettlementItem[];
+  expenses: ExpenseItem[];
+  pending_receipts: ReceiptItem[];
+}
+
+interface WorkspaceSnapshot {
+  view?: "itinerary" | "monitor" | "ledger" | string;
+  surface_hint?: string;
+  highlight_watch_id?: number | null;
+  bricks?: {
+    app?: { title?: string };
+    bricks?: Record<string, { enabled?: boolean; label?: string }>;
+  };
+  trips: TripSummary[];
+  active_trip: ActiveTrip | null;
+  last_action?: Record<string, unknown>;
+}
+
+const root = document.getElementById("app") as HTMLElement;
+
+let snapshot: WorkspaceSnapshot | null = null;
+let activeTab: "itinerary" | "monitor" | "ledger" = "itinerary";
+let selectedDayId: number | null = null;
+let busyWatchId: number | null = null;
+let busyReceiptId: number | null = null;
+let toastMsg: string | null = null;
+let toastTimer: number | null = null;
+let hostCaps: McpUiHostCapabilities | undefined = undefined;
+let isConnected = false;
+
+const app = new App({ name: "MiniTrip", version: "0.7.0" }, {});
+
+function esc(raw: unknown): string {
+  return String(raw ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function fmtNum(val: number | null | undefined): string {
+  if (val === null || val === undefined || Number.isNaN(Number(val))) return "—";
+  const n = Number(val);
+  return Number.isInteger(n)
+    ? n.toLocaleString("zh-CN")
+    : n.toLocaleString("zh-CN", { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+}
+
+function showToast(msg: string): void {
+  toastMsg = msg;
+  render();
+  if (toastTimer !== null) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    toastMsg = null;
+    render();
+  }, 3200);
+}
+
+function applyContext(ctx?: McpUiHostContext | null): void {
+  if (!ctx) return;
+  if (ctx.theme) {
+    applyDocumentTheme(ctx.theme);
+  }
+  if (ctx.styles?.variables) {
+    applyHostStyleVariables(ctx.styles.variables);
+  }
+}
+
+function normalizeTab(view?: string): "itinerary" | "monitor" | "ledger" {
+  if (view === "monitor" || view === "radar") return "monitor";
+  if (view === "ledger" || view === "budget") return "ledger";
+  return "itinerary";
+}
+
+function isBrickEnabled(key: string): boolean {
+  const b = snapshot?.bricks?.bricks?.[key];
+  return b ? b.enabled !== false : true;
+}
+
+function applySnapshot(next: WorkspaceSnapshot, preserveLocalView = false): void {
+  snapshot = next;
+  if (!preserveLocalView && next.view) {
+    activeTab = normalizeTab(next.view);
+  }
+  const days = next.active_trip?.days || [];
+  if (days.length > 0) {
+    const exists = selectedDayId !== null && days.some((d) => d.id === selectedDayId);
+    if (!exists) {
+      const firstActive = days.find((d) => !d.is_completed) || days[0];
+      selectedDayId = firstActive.id;
+    }
+  } else {
+    selectedDayId = null;
+  }
+  render();
+}
+
+function renderMarkdownNotes(md: string): string {
+  if (!md || !md.trim()) return "";
+  const lines = md.split(/\r?\n/);
+  const out: string[] = [];
+  let inList = false;
+
+  const closeList = () => {
+    if (inList) {
+      out.push("</ul>");
+      inList = false;
+    }
+  };
+
+  const inlineFormat = (txt: string) =>
+    esc(txt)
+      .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+      .replace(/`([^`]+)`/g, "<code>$1</code>");
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      closeList();
+      continue;
+    }
+    // Skip checklist lines because they are rendered as interactive checkboxes above
+    if (/^[-*]\s+\[[ xX]\]\s+/.test(line)) {
+      closeList();
+      continue;
+    }
+    const hMatch = line.match(/^#{1,4}\s+(.+)$/);
+    if (hMatch) {
+      closeList();
+      out.push(`<h4>${inlineFormat(hMatch[1])}</h4>`);
+      continue;
+    }
+    const liMatch = line.match(/^[-*•]\s+(.+)$/);
+    if (liMatch) {
+      if (!inList) {
+        out.push("<ul>");
+        inList = true;
+      }
+      out.push(`<li>${inlineFormat(liMatch[1])}</li>`);
+      continue;
+    }
+    closeList();
+    out.push(`<p>${inlineFormat(line)}</p>`);
+  }
+  closeList();
+  return out.join("");
+}
+
+function renderSparkline(watch: WatchItem): string {
+  const pts = (watch.points || []).filter((pt) => typeof pt.p === "number" && Number.isFinite(pt.p));
+  if (pts.length < 2) return "";
+
+  const vals = pts.map((p) => p.p);
+  if (watch.target_price && watch.target_price > 0) vals.push(watch.target_price);
+  const minV = Math.min(...vals);
+  const maxV = Math.max(...vals);
+  const span = Math.max(maxV - minV, maxV * 0.05, 1);
+  const padMin = minV - span * 0.12;
+  const padMax = maxV + span * 0.12;
+
+  const W = 280;
+  const H = 54;
+  const xAt = (i: number) => (pts.length === 1 ? W / 2 : 6 + (i / (pts.length - 1)) * (W - 12));
+  const yAt = (v: number) => H - 6 - ((v - padMin) / (padMax - padMin)) * (H - 12);
+
+  const coords = pts.map((pt, i) => `${xAt(i).toFixed(1)},${yAt(pt.p).toFixed(1)}`);
+  const linePath = `M ${coords.join(" L ")}`;
+  const areaPath = `${linePath} L ${xAt(pts.length - 1).toFixed(1)},${H - 3} L ${xAt(0).toFixed(1)},${H - 3} Z`;
+
+  let targetLine = "";
+  if (watch.target_price && watch.target_price > 0) {
+    const ty = yAt(watch.target_price).toFixed(1);
+    targetLine = `<line x1="4" y1="${ty}" x2="${W - 4}" y2="${ty}" stroke="#C96A3B" stroke-width="1.2" stroke-dasharray="4 3" opacity="0.85" />`;
+  }
+
+  const lastPt = pts[pts.length - 1];
+  const lx = xAt(pts.length - 1).toFixed(1);
+  const ly = yAt(lastPt.p).toFixed(1);
+  const strokeColor = watch.trend_dir === "up" ? "#B84A39" : "#2F6F5E";
+  const fillColor = watch.trend_dir === "up" ? "rgba(184,74,57,0.12)" : "rgba(47,111,94,0.14)";
+
+  return `
+    <div class="mt-sparkline-wrap">
+      <svg class="mt-sparkline-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-label="价格趋势图">
+        <path d="${areaPath}" fill="${fillColor}" />
+        ${targetLine}
+        <path d="${linePath}" fill="none" stroke="${strokeColor}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+        <circle cx="${lx}" cy="${ly}" r="3.2" fill="${strokeColor}" />
+      </svg>
+      <div class="mt-sparkline-legend">
+        <span>${esc(pts[0].t)} · 低 ${fmtNum(Math.min(...pts.map((p) => p.p)))}</span>
+        <span>${watch.target_price ? `目标 ${fmtNum(watch.target_price)} · ` : ""}高 ${fmtNum(Math.max(...pts.map((p) => p.p)))}</span>
+      </div>
+    </div>
+  `;
+}
+
+function renderItineraryTab(trip: ActiveTrip): string {
+  const days = trip.days || [];
+  if (days.length === 0) {
+    return `
+      <div class="mt-empty">
+        <div class="mt-empty-icon">🧭</div>
+        <div class="mt-empty-title">还没有按天行程</div>
+        <div class="mt-empty-desc">直接告诉你的 Personal Agent 想去哪里玩几天，它会自动把按天攻略与勾选清单同步到这里。</div>
+      </div>
+    `;
+  }
+
+  const currentDay = days.find((d) => d.id === selectedDayId) || days[0];
+  const dayChips = days
+    .map((d) => {
+      const cls = [
+        "mt-day-chip",
+        d.id === currentDay.id ? "active" : "",
+        d.is_completed ? "done" : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      return `
+        <button class="${cls}" data-action="select-day" data-day-id="${d.id}">
+          <div class="mt-day-chip-num">Day ${d.day_number}${d.is_completed ? " ✓" : ""}</div>
+          <div class="mt-day-chip-title">${esc(d.title)}</div>
+        </button>
+      `;
+    })
+    .join("");
+
+  const canCall = !isConnected || Boolean(hostCaps?.serverTools);
+  const canLink = !isConnected || Boolean(hostCaps?.openLinks);
+
+  const tasksHtml =
+    currentDay.tasks.length > 0
+      ? `
+        <div class="mt-task-list">
+          ${currentDay.tasks
+            .map(
+              (tk) => `
+            <button
+              class="mt-task-item ${tk.checked ? "done" : ""}"
+              data-action="toggle-task"
+              data-day-id="${currentDay.id}"
+              data-line="${tk.line_index}"
+              ${canCall ? "" : "disabled"}
+            >
+              <span class="mt-task-box">${tk.checked ? "✓" : ""}</span>
+              <span class="mt-task-text">${esc(tk.text)}</span>
+            </button>
+          `,
+            )
+            .join("")}
+        </div>
+      `
+      : "";
+
+  const notesBody = renderMarkdownNotes(currentDay.content_md || currentDay.excerpt || "");
+  const notesHtml = notesBody ? `<div class="mt-notes">${notesBody}</div>` : "";
+  const mapBtn =
+    currentDay.map_url && canLink
+      ? `<button class="mt-btn sm" data-action="open-link" data-url="${esc(currentDay.map_url)}">📍 打开地图</button>`
+      : "";
+
+  return `
+    <div class="mt-day-strip">${dayChips}</div>
+    <div class="mt-card">
+      <div class="mt-day-header">
+        <div>
+          <div class="mt-day-heading">Day ${currentDay.day_number} · ${esc(currentDay.title)}</div>
+          ${currentDay.date_str ? `<div class="mt-day-date">${esc(currentDay.date_str)}</div>` : ""}
+        </div>
+        <div class="mt-day-actions">
+          ${mapBtn}
+          <button
+            class="mt-btn sm ${currentDay.is_completed ? "" : "green"}"
+            data-action="toggle-day-complete"
+            data-day-id="${currentDay.id}"
+            ${canCall ? "" : "disabled"}
+          >
+            ${currentDay.is_completed ? "↩ 恢复进行中" : "✓ 标为已完成"}
+          </button>
+        </div>
+      </div>
+      ${tasksHtml}
+      ${notesHtml || (!tasksHtml ? `<div class="mt-watch-sub">当天暂无详细笔记。</div>` : "")}
+    </div>
+  `;
+}
+
+function renderMonitorTab(trip: ActiveTrip): string {
+  const watches = trip.watches || [];
+  if (watches.length === 0) {
+    return `
+      <div class="mt-empty">
+        <div class="mt-empty-icon">📡</div>
+        <div class="mt-empty-title">暂无价格 / 放位监控</div>
+        <div class="mt-empty-desc">在对话中告诉我你想盯的酒店、机票或预约放位，我会自动帮你多平台同步比价并在降价时提醒。</div>
+      </div>
+    `;
+  }
+
+  const canCall = !isConnected || Boolean(hostCaps?.serverTools);
+  const canLink = !isConnected || Boolean(hostCaps?.openLinks);
+  const hlId = snapshot?.highlight_watch_id;
+
+  const cards = watches
+    .map((w) => {
+      const icon = w.category === "flight" ? "✈️" : w.category === "hotel" ? "🏨" : "🎟️";
+      const isAvail = w.watch_mode === "availability";
+      const isChecking = busyWatchId === w.id;
+      const dateStr = [w.check_in, w.check_out].filter(Boolean).join(" → ");
+
+      let priceBlock = "";
+      if (isAvail) {
+        const badgeCls = w.is_available ? "green" : "amber";
+        const label = w.is_available ? "已放位" : w.last_state_text || "监控中";
+        priceBlock = `<div class="mt-price-box"><span class="mt-pill ${badgeCls}">${esc(label)}</span></div>`;
+      } else {
+        const trendText =
+          w.trend_dir === "down" && w.trend_pct
+            ? `↓ ${w.trend_pct}%`
+            : w.trend_dir === "up" && w.trend_pct
+              ? `↑ ${w.trend_pct}%`
+              : w.lowest_price
+                ? `史低 ${fmtNum(w.lowest_price)}`
+                : "待首次查价";
+        priceBlock = `
+          <div class="mt-price-box">
+            <div class="mt-price-val">${w.last_price !== null && w.last_price !== undefined ? `${esc(w.currency)} ${fmtNum(w.last_price)}` : "待查价"}</div>
+            <div class="mt-price-meta ${esc(w.trend_dir || "flat")}">${esc(trendText)}</div>
+          </div>
+        `;
+      }
+
+      const quotes = (w.platform_quotes || []).filter((q) => q.price !== null && q.price !== undefined);
+      const quotesHtml =
+        quotes.length > 0
+          ? `
+            <div class="mt-quotes-row">
+              ${quotes
+                .map((q) => {
+                  const bestCls = q.is_lowest ? "best" : "";
+                  const clickHref = q.booking_url || q.url;
+                  const clickAttr = clickHref && canLink ? `data-action="open-link" data-url="${esc(clickHref)}"` : "";
+                  return `<button class="mt-quote-chip ${bestCls}" ${clickAttr} ${clickAttr ? "" : "disabled"}>
+                    <span>${esc(q.platform || q.platform_code || "OTA")}</span>
+                    <strong>${esc(q.currency || w.currency)} ${fmtNum(q.price)}</strong>
+                  </button>`;
+                })
+                .join("")}
+            </div>
+          `
+          : "";
+
+      const errHtml = w.last_error
+        ? `<div class="mt-pill rose" style="margin-bottom:8px;width:100%;border-radius:8px;">⚠️ ${esc(w.last_error)}</div>`
+        : "";
+
+      const openUrl = w.booking_url || w.last_platform_url;
+      const openBtn =
+        openUrl && canLink
+          ? `<button class="mt-btn sm" data-action="open-link" data-url="${esc(openUrl)}">↗ 去预订页</button>`
+          : "";
+
+      return `
+        <div class="mt-card ${hlId === w.id ? "highlighted" : ""}">
+          <div class="mt-watch-top">
+            <div style="min-width:0">
+              <div class="mt-watch-name">${icon} ${esc(w.name)}</div>
+              <div class="mt-watch-sub">${esc(dateStr || w.last_platform || "多平台监控")}${w.target_price ? ` · 目标 ≤ ${esc(w.currency)} ${fmtNum(w.target_price)}` : ""}</div>
+            </div>
+            ${priceBlock}
+          </div>
+          ${!isAvail ? renderSparkline(w) : ""}
+          ${quotesHtml}
+          ${errHtml}
+          <div class="mt-watch-foot">
+            <span class="mt-watch-sub">${esc(w.last_platform ? `最低来源：${w.last_platform}` : "含税总价追踪")}</span>
+            <div style="display:flex;gap:6px">
+              ${openBtn}
+              <button
+                class="mt-btn sm primary"
+                data-action="check-watch"
+                data-watch-id="${w.id}"
+                ${!canCall || isChecking ? "disabled" : ""}
+              >
+                ${isChecking ? "查价中…" : "↻ 立即查价"}
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  return `<div class="mt-watch-grid">${cards}</div>`;
+}
+
+function renderLedgerTab(trip: ActiveTrip): string {
+  const canCall = !isConnected || Boolean(hostCaps?.serverTools);
+  const canMsg = Boolean(hostCaps?.message);
+
+  const curEntries = Object.entries(trip.totals_by_currency || {});
+  const kpiCards =
+    curEntries.length > 0
+      ? curEntries
+          .map(([curr, total]) => {
+            const booked = trip.booked_by_currency?.[curr] || 0;
+            return `
+              <div class="mt-kpi">
+                <div class="mt-kpi-label">${esc(curr)} 累计消费</div>
+                <div class="mt-kpi-val">${esc(curr)} ${fmtNum(total)}</div>
+                <div class="mt-kpi-sub">已付 ${fmtNum(booked)} · 待付 ${fmtNum(Math.max(0, total - booked))}</div>
+              </div>
+            `;
+          })
+          .join("")
+      : `
+        <div class="mt-kpi">
+          <div class="mt-kpi-label">${esc(trip.base_currency)} 账本总计</div>
+          <div class="mt-kpi-val">${esc(trip.base_currency)} 0</div>
+          <div class="mt-kpi-sub">按原币种独立记账，不强行折算</div>
+        </div>
+      `;
+
+  const settlementsHtml =
+    trip.settlements.length > 0
+      ? `
+        <div class="mt-section-title">AA 清算建议（分币种）</div>
+        <div class="mt-settlement-list">
+          ${trip.settlements
+            .map(
+              (s) =>
+                `<span class="mt-pill green">${esc(s.from)} → ${esc(s.to)}：<strong>${esc(s.currency)} ${fmtNum(s.amount)}</strong></span>`,
+            )
+            .join("")}
+        </div>
+      `
+      : "";
+
+  const receiptsHtml =
+    trip.pending_receipts.length > 0
+      ? `
+        <div class="mt-section-title">待确认小票（${trip.pending_receipts.length}）</div>
+        ${trip.pending_receipts
+          .map((r) => {
+            const isSaving = busyReceiptId === r.id;
+            const defaultCurr = trip.local_currency || trip.base_currency || "CNY";
+            const thumb = r.thumb_data_uri
+              ? `<img class="mt-receipt-thumb" src="${esc(r.thumb_data_uri)}" alt="${esc(r.original_filename)}" />`
+              : `<div class="mt-receipt-thumb" style="display:flex;align-items:center;justify-content:center;font-size:22px">🧾</div>`;
+            const askBtn = canMsg
+              ? `<button type="button" class="mt-btn sm" data-action="ask-ocr" data-receipt-id="${r.id}">✨ 让 Agent 识图</button>`
+              : "";
+            return `
+              <form class="mt-receipt-card" data-form="confirm-receipt" data-receipt-id="${r.id}">
+                ${thumb}
+                <div class="mt-receipt-form">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+                    <strong style="font-size:13px">${esc(r.original_filename)}</strong>
+                    <span class="mt-watch-sub">${esc(r.uploaded_by)} · ${esc(r.created_at)}</span>
+                  </div>
+                  ${r.note ? `<div class="mt-watch-sub">备注：${esc(r.note)}</div>` : ""}
+                  <div class="mt-input-row">
+                    <input class="mt-input grow" name="title" placeholder="商户 / 项目名" value="${esc(r.note || "")}" required />
+                    <input class="mt-input num" name="amount" type="number" step="0.01" min="0.01" placeholder="金额" required />
+                    <input class="mt-input curr" name="currency" value="${esc(defaultCurr)}" maxlength="3" required />
+                  </div>
+                  <div style="display:flex;justify-content:flex-end;gap:6px">
+                    ${askBtn}
+                    <button type="submit" class="mt-btn sm primary" ${!canCall || isSaving ? "disabled" : ""}>
+                      ${isSaving ? "入账中…" : "确认入账"}
+                    </button>
+                  </div>
+                </div>
+              </form>
+            `;
+          })
+          .join("")}
+      `
+      : "";
+
+  const expensesHtml =
+    trip.expenses.length > 0
+      ? `
+        <div class="mt-section-title">近期明细（${trip.expenses.length}）</div>
+        <div class="mt-card" style="padding:2px 12px">
+          ${trip.expenses
+            .map(
+              (e) => `
+            <div class="mt-expense-row">
+              <div style="min-width:0">
+                <div class="mt-expense-title">${esc(e.title)}</div>
+                <div class="mt-expense-meta">${esc(e.paid_by)} 付款 · ${esc(e.split_between.join(" / "))}${e.is_booked ? " · 已付" : ""}</div>
+              </div>
+              <div class="mt-expense-amt">${esc(e.currency)} ${fmtNum(e.amount)}</div>
+            </div>
+          `,
+            )
+            .join("")}
+        </div>
+      `
+      : `<div class="mt-card"><div class="mt-watch-sub" style="text-align:center;padding:10px 0">暂无消费记录，可以直接对 Agent 说“记一笔午餐 3200 JPY”或上传小票。</div></div>`;
+
+  return `
+    <div class="mt-kpi-grid">${kpiCards}</div>
+    ${settlementsHtml}
+    ${receiptsHtml}
+    ${expensesHtml}
+  `;
+}
+
+function render(): void {
+  if (!snapshot) {
+    root.innerHTML = `
+      <div class="mt-loading">
+        <div class="mt-spinner"></div>
+        <div class="mt-loading-text">正在连接 MiniTrip 工作台…</div>
+      </div>
+    `;
+    return;
+  }
+
+  const isInline = Boolean(snapshot.surface_hint && snapshot.surface_hint.startsWith("inline_"));
+  root.className = `mt-shell ${isInline ? "is-inline" : ""}`;
+
+  const trip = snapshot.active_trip;
+  const canCall = !isConnected || Boolean(hostCaps?.serverTools);
+  const canLink = !isConnected || Boolean(hostCaps?.openLinks);
+  const canMsg = Boolean(hostCaps?.message);
+
+  if (!trip) {
+    const starterBtn = canMsg
+      ? `<button class="mt-btn primary" data-action="starter-prompt">✨ 帮我规划一趟新旅行</button>`
+      : "";
+    root.innerHTML = `
+      <div class="mt-header">
+        <div class="mt-brand-group">
+          <div class="mt-logo">MT</div>
+          <strong>MiniTrip · Personal Agent 旅行组件</strong>
+        </div>
+      </div>
+      <div class="mt-empty">
+        <div class="mt-empty-icon">🧳</div>
+        <div class="mt-empty-title">还没有任何行程</div>
+        <div class="mt-empty-desc">直接和你的 Personal Agent 聊目的地、预算与天数，行程、多平台酒店/机票比价监控、分币种账本都会实时呈现在这个小程序面板里。</div>
+        ${starterBtn}
+      </div>
+    `;
+    return;
+  }
+
+  const tripOptions = (snapshot.trips || [])
+    .map(
+      (t) =>
+        `<option value="${t.id}" ${t.id === trip.id ? "selected" : ""}>${esc(t.title)}${t.destination ? ` · ${esc(t.destination)}` : ""}</option>`,
+    )
+    .join("");
+
+  const tabs: Array<{ id: "itinerary" | "monitor" | "ledger"; label: string; count?: number; enabled: boolean }> = [
+    { id: "itinerary", label: "行程", count: trip.days.length, enabled: isBrickEnabled("itinerary") },
+    { id: "monitor", label: "监控", count: trip.watches.length, enabled: isBrickEnabled("monitor") },
+    {
+      id: "ledger",
+      label: "账本",
+      count: trip.pending_receipts.length > 0 ? trip.pending_receipts.length : trip.expenses.length,
+      enabled: isBrickEnabled("ledger"),
+    },
+  ];
+
+  const enabledTabs = tabs.filter((t) => t.enabled);
+  if (enabledTabs.length > 0 && !enabledTabs.some((t) => t.id === activeTab)) {
+    activeTab = enabledTabs[0].id;
+  }
+
+  const tabsHtml = enabledTabs
+    .map(
+      (t) => `
+      <button class="mt-tab ${activeTab === t.id ? "active" : ""}" data-action="switch-tab" data-tab="${t.id}">
+        <span>${t.label}</span>
+        ${t.count ? `<span class="mt-tab-badge">${t.count}</span>` : ""}
+      </button>
+    `,
+    )
+    .join("");
+
+  const datePill =
+    trip.start_date || trip.end_date
+      ? `<span class="mt-pill">📅 ${esc([trip.start_date, trip.end_date].filter(Boolean).join(" ~ "))}</span>`
+      : "";
+  const fxPill = trip.fx_display ? `<span class="mt-pill accent">💱 ${esc(trip.fx_display)}</span>` : "";
+  const mapPill =
+    trip.map_url && canLink
+      ? `<button class="mt-btn sm" data-action="open-link" data-url="${esc(trip.map_url)}">🗺️ 行程总图</button>`
+      : "";
+
+  let bodyHtml = "";
+  if (activeTab === "itinerary") bodyHtml = renderItineraryTab(trip);
+  else if (activeTab === "monitor") bodyHtml = renderMonitorTab(trip);
+  else bodyHtml = renderLedgerTab(trip);
+
+  const toastHtml = toastMsg ? `<div class="mt-toast"><span>${esc(toastMsg)}</span></div>` : "";
+
+  root.innerHTML = `
+    <div class="mt-header">
+      <div class="mt-brand-group">
+        <div class="mt-logo">MT</div>
+        <select class="mt-trip-select" data-action="switch-trip" ${canCall ? "" : "disabled"} aria-label="切换行程">
+          ${tripOptions}
+        </select>
+      </div>
+      <div class="mt-tabs" role="tablist">${tabsHtml}</div>
+    </div>
+
+    <div class="mt-meta-row">
+      ${datePill}
+      <span class="mt-pill">👥 ${esc(trip.members.join("、"))}</span>
+      ${fxPill}
+      ${mapPill}
+    </div>
+
+    ${bodyHtml}
+    ${toastHtml}
+
+    <div class="mt-footer">
+      <span>MiniTrip MCP App · 交互状态实时写入 SQLite</span>
+      <span>支持离线 PWA 随身查看</span>
+    </div>
+  `;
+}
+
+async function callAppTool(name: string, args: Record<string, unknown>): Promise<WorkspaceSnapshot | null> {
+  if (!isConnected) {
+    showToast("当前为静态预览模式，连接 MCP Host 后可实时写入。");
+    return null;
+  }
+  try {
+    const res = await app.callServerTool({ name, arguments: args });
+    if (res.isError) {
+      showToast("操作返回异常，请稍后重试。");
+      return null;
+    }
+    const sc = (res as { structuredContent?: WorkspaceSnapshot }).structuredContent;
+    if (sc && typeof sc === "object") {
+      return sc;
+    }
+    return null;
+  } catch (err) {
+    showToast(`调用失败：${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+}
+
+// Event delegation for crisp zero-leak interactions
+root.addEventListener("click", async (ev) => {
+  const el = (ev.target as HTMLElement | null)?.closest<HTMLElement>("[data-action]");
+  if (!el) return;
+  const action = el.dataset.action;
+
+  if (action === "switch-tab") {
+    const tab = el.dataset.tab;
+    if (tab === "itinerary" || tab === "monitor" || tab === "ledger") {
+      activeTab = tab;
+      render();
+    }
+    return;
+  }
+
+  if (action === "select-day") {
+    const id = Number(el.dataset.dayId);
+    if (Number.isFinite(id)) {
+      selectedDayId = id;
+      render();
+    }
+    return;
+  }
+
+  if (action === "open-link") {
+    const url = el.dataset.url;
+    if (!url) return;
+    if (isConnected && hostCaps?.openLinks) {
+      const r = await app.openLink({ url });
+      if (r.isError) showToast("宿主拦截了外链跳转。");
+    } else if (!isConnected) {
+      window.open(url, "_blank", "noopener,noreferrer");
+    } else {
+      showToast(`请手动访问：${url}`);
+    }
+    return;
+  }
+
+  if (action === "toggle-task" && snapshot?.active_trip) {
+    const dayId = Number(el.dataset.dayId);
+    const lineIdx = Number(el.dataset.line);
+    // Optimistic UI toggle so checkbox sinks smoothly right away
+    const day = snapshot.active_trip.days.find((d) => d.id === dayId);
+    const tk = day?.tasks.find((t) => t.line_index === lineIdx);
+    if (tk) {
+      tk.checked = !tk.checked;
+      render();
+    }
+    const next = await callAppTool("app_toggle_task", {
+      trip_id: snapshot.active_trip.id,
+      day_id: dayId,
+      line_index: lineIdx,
+    });
+    if (next) applySnapshot(next, true);
+    return;
+  }
+
+  if (action === "toggle-day-complete" && snapshot?.active_trip) {
+    const dayId = Number(el.dataset.dayId);
+    const next = await callAppTool("app_toggle_day_complete", {
+      trip_id: snapshot.active_trip.id,
+      day_id: dayId,
+    });
+    if (next) {
+      applySnapshot(next, true);
+      showToast("日程完成状态已同步");
+    }
+    return;
+  }
+
+  if (action === "check-watch" && snapshot?.active_trip) {
+    const wid = Number(el.dataset.watchId);
+    busyWatchId = wid;
+    render();
+    try {
+      const next = await callAppTool("app_check_watch", {
+        watch_id: wid,
+        trip_id: snapshot.active_trip.id,
+      });
+      if (next) {
+        applySnapshot(next, true);
+        showToast("已刷新多平台实时报价");
+      }
+    } finally {
+      busyWatchId = null;
+      render();
+    }
+    return;
+  }
+
+  if (action === "ask-ocr" && snapshot?.active_trip && isConnected && hostCaps?.message) {
+    const rid = el.dataset.receiptId;
+    await app.sendMessage({
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text: `请识别行程 #${snapshot.active_trip.id} 里待确认的小票 #${rid} 并帮我入账。`,
+        },
+      ],
+    });
+    showToast("已发送给 Personal Agent 识图");
+    return;
+  }
+
+  if (action === "starter-prompt" && isConnected && hostCaps?.message) {
+    await app.sendMessage({
+      role: "user",
+      content: [{ type: "text", text: "帮我规划一趟 5 天旅行，按天写入 MiniTrip 并附上地图与比价监控。" }],
+    });
+  }
+});
+
+root.addEventListener("change", async (ev) => {
+  const sel = ev.target as HTMLSelectElement | null;
+  if (!sel || sel.dataset.action !== "switch-trip") return;
+  const tid = Number(sel.value);
+  if (!Number.isFinite(tid)) return;
+  const next = await callAppTool("app_load_workspace", { trip_id: tid, view: activeTab });
+  if (next) applySnapshot(next, true);
+});
+
+root.addEventListener("submit", async (ev) => {
+  const form = ev.target as HTMLFormElement | null;
+  if (!form || form.dataset.form !== "confirm-receipt" || !snapshot?.active_trip) return;
+  ev.preventDefault();
+  const rid = Number(form.dataset.receiptId);
+  const fd = new FormData(form);
+  const title = String(fd.get("title") || "").trim();
+  const amount = Number(fd.get("amount"));
+  const currency = String(fd.get("currency") || "CNY").trim().toUpperCase();
+  if (!title || !Number.isFinite(amount) || amount <= 0) {
+    showToast("请填写完整项目名与有效金额");
+    return;
+  }
+  busyReceiptId = rid;
+  render();
+  try {
+    const next = await callAppTool("app_confirm_receipt", {
+      trip_id: snapshot.active_trip.id,
+      receipt_id: rid,
+      title,
+      amount,
+      currency,
+      paid_by: snapshot.active_trip.members[0] || "我",
+      split_between: snapshot.active_trip.members,
+    });
+    if (next) {
+      applySnapshot(next, true);
+      showToast(`已入账：${title} (${currency} ${fmtNum(amount)})`);
+    }
+  } finally {
+    busyReceiptId = null;
+    render();
+  }
+});
+
+// ============================================================================
+// Register all MCP Apps SDK handlers BEFORE calling app.connect()
+// ============================================================================
+app.ontoolinput = (params) => {
+  const args = (params?.arguments || {}) as Record<string, unknown>;
+  if (typeof args.view === "string") {
+    activeTab = normalizeTab(args.view);
+  }
+};
+
+app.ontoolresult = (result) => {
+  const sc = (result as { structuredContent?: WorkspaceSnapshot } | null)?.structuredContent;
+  if (sc && typeof sc === "object" && "trips" in sc) {
+    applySnapshot(sc, false);
+  }
+};
+
+app.onhostcontextchanged = (ctx) => {
+  applyContext(ctx);
+};
+
+async function boot(): Promise<void> {
+  // Support direct standalone preview if opened outside an MCP iframe
+  const win = window as unknown as { __MINITRIP_PREVIEW_SNAPSHOT__?: WorkspaceSnapshot };
+  if (window.parent === window) {
+    if (win.__MINITRIP_PREVIEW_SNAPSHOT__) {
+      applySnapshot(win.__MINITRIP_PREVIEW_SNAPSHOT__, false);
+      return;
+    }
+    applySnapshot({ trips: [], active_trip: null, view: "itinerary", surface_hint: "workspace" }, false);
+    return;
+  }
+
+  try {
+    await app.connect();
+    isConnected = true;
+    hostCaps = app.getHostCapabilities();
+    applyContext(app.getHostContext());
+
+    // If host opened the pane without pushing an initial toolresult, fetch workspace eagerly
+    window.setTimeout(async () => {
+      if (!snapshot && hostCaps?.serverTools) {
+        const loaded = await callAppTool("app_load_workspace", { view: activeTab });
+        if (loaded) applySnapshot(loaded, false);
+      }
+    }, 600);
+  } catch (err) {
+    console.warn("MiniTrip MCP App connect fallback:", err);
+    if (!snapshot) {
+      applySnapshot({ trips: [], active_trip: null, view: "itinerary", surface_hint: "workspace" }, false);
+    }
+  }
+}
+
+void boot();
