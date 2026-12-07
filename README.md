@@ -38,18 +38,19 @@ Your Agent automatically handles the full loop:
 
 ## Quick Start
 
-### Option 1: Local Single-Process Run (Windows / macOS / Linux, Phone Accessible on Same Wi-Fi)
-- **Windows**: Double-click **`start.bat`** (or run `./start.ps1` in PowerShell)
+### Option 1: Local Single-Process Run (Windows / macOS / Linux)
+- **Windows**: Double-click **`start.bat`** (or run `./start.ps1` in PowerShell for safe local `127.0.0.1`; pass `-Lan` for same-Wi-Fi phone QR pairing: `./start.ps1 -Lan`)
 - **macOS / Linux**:
   ```bash
-  cd frontend && npm install && npm run build
-  cd ../mcp-app && npm install && npm run build   # Prebuilt bundle included; only rebuild if editing MCP App UI
+  cd frontend && npm ci && npm run build
+  cd ../mcp-app && npm ci && npm run build   # Prebuilt bundle included; only rebuild if editing MCP App UI
   cd ../backend && uv sync && uv run playwright install chromium
-  uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
+  # Default safe local-only bind (for same-Wi-Fi phone QR pairing, use BACKEND_HOST=0.0.0.0 --host 0.0.0.0)
+  uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
   ```
 Runs as **1 lightweight Python process** (SQLite WAL mode):
-- Desktop PWA: `http://127.0.0.1:8000`
-- Mobile PWA (same Wi-Fi): `http://<YOUR_LAN_IP>:8000` (Add to Home Screen for full-screen + offline caching)
+- Desktop PWA: `http://127.0.0.1:8000` (auto-trusted locally, zero login)
+- Mobile PWA (same Wi-Fi with `-Lan`): Click **Phone Open** on desktop to scan a 5-min one-time QR code (30-day passwordless cookie), or ask your Agent (`session_notify(action="pair_phone")` / `minitrip pair-phone`)
 - Local Agent MCP (`stdio`): `uv --directory <REPO_PATH>/backend run python mcp_server.py`
 - Shell-First Agent CLI: `uv --directory <REPO_PATH>/backend run minitrip --help`
 

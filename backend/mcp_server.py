@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import contextvars
 import json
 import os
 import re
@@ -27,6 +28,12 @@ from app.services.affiliate import (
 )
 from app.services.bricks import load_bricks_config, save_bricks_config
 from app.services.currency import convert_currency, normalize_currency_code
+from app.services.ledger_service import (
+    convert_receipt_record,
+    create_expense_record,
+    get_trip_and_receipt,
+    update_expense_record,
+)
 from app.services.markdown_io import (
     detect_map_provider,
     export_trip_to_markdown,
@@ -38,6 +45,11 @@ from app.services.workspace_view import (
     build_workspace_snapshot,
     toggle_day_complete_by_id,
     toggle_markdown_task,
+)
+
+# Set to True by FastAPI `/mcp` middleware when serving remote HTTP MCP calls
+REMOTE_HTTP_MCP_CONTEXT: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "minitrip_remote_http_mcp", default=False
 )
 
 ROOT_SKILL_PATH = Path(__file__).resolve().parent.parent / "SKILL.md"
@@ -476,6 +488,13 @@ def add_price_watch(
         "google_flights" if category == "flight" else ("google_hotels" if category == "hotel" else "generic_web")
     )
     norm_curr = normalize_currency_code(currency, fallback="CNY") or "CNY"
+    if target_url and target_url.strip():
+        from app.services.url_guard import UnsafeUrlError, validate_url_scheme_only
+
+        try:
+            target_url = validate_url_scheme_only(target_url)
+        except UnsafeUrlError as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
     merged_extra = _build_watch_extra_params(
         category,
         adults=adults,
@@ -580,6 +599,13 @@ def update_price_watch(
     clear_filter_keys: list[str] | None = None,
 ) -> str:
     init_db()
+    if target_url is not None and target_url.strip():
+        from app.services.url_guard import UnsafeUrlError, validate_url_scheme_only
+
+        try:
+            target_url = validate_url_scheme_only(target_url)
+        except UnsafeUrlError as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
     with SessionLocal() as db:
         watch = db.get(PriceWatch, watch_id)
         if not watch:
@@ -683,6 +709,12 @@ def add_availability_watch(
     provider: str = "web_availability",
 ) -> str:
     init_db()
+    from app.services.url_guard import UnsafeUrlError, validate_url_scheme_only
+
+    try:
+        target_url = validate_url_scheme_only(target_url)
+    except UnsafeUrlError as exc:
+        return json.dumps({"error": str(exc)}, ensure_ascii=False)
     with SessionLocal() as db:
         if not db.get(Trip, trip_id):
             return json.dumps({"error": f"Trip {trip_id} not found"}, ensure_ascii=False)
@@ -823,6 +855,17 @@ def get_pending_price_updates(mark_read: bool = True) -> str:
 
 
 async def open_platform_login_browser(platform_or_url: str = "booking", wait_seconds: int = 120) -> str:
+    if REMOTE_HTTP_MCP_CONTEXT.get() and not settings.allow_remote_browser_login:
+        return json.dumps(
+            {
+                "status": "disabled_on_remote_http",
+                "error": (
+                    "远程 HTTP `/mcp` 模式下默认禁用宿主机弹窗登录以保障安全。"
+                    "请在本地桌面通过 `stdio` / `minitrip session login` 登录，或改用 `import_cookies` 导入 Cookie JSON。"
+                ),
+            },
+            ensure_ascii=False,
+        )
     from app.services.browser_session import open_browser_for_login
 
     result = await open_browser_for_login(platform_or_url=platform_or_url, wait_seconds=wait_seconds)
@@ -884,6 +927,7 @@ def add_expense(
     day_number: int | None = None,
     paid_by: str = "我",
     split_between: list[str] | None = None,
+    split_shares: dict[str, float] | None = None,
     is_booked: bool = False,
     notes: str = "",
 ) -> str:
@@ -892,32 +936,33 @@ def add_expense(
         trip = db.get(Trip, trip_id)
         if not trip:
             return json.dumps({"error": f"Trip {trip_id} not found"}, ensure_ascii=False)
-        participants = split_between or [paid_by]
-        norm_curr = normalize_currency_code(currency, fallback=trip.base_currency) or trip.base_currency
-        exp = Expense(
-            trip_id=trip_id,
-            day_number=day_number,
-            category=category,
-            title=title,
-            amount=amount,
-            currency=norm_curr,
-            paid_by=paid_by,
-            split_between=participants,
-            is_booked=is_booked,
-            notes=notes,
-        )
-        db.add(exp)
-        db.commit()
-        db.refresh(exp)
-        converted = convert_currency(amount, norm_curr, trip.base_currency)
+        try:
+            exp = create_expense_record(
+                db,
+                trip,
+                title=title,
+                amount=amount,
+                currency=currency,
+                category=category,
+                day_number=day_number,
+                paid_by=paid_by,
+                split_between=split_between,
+                split_shares=split_shares,
+                is_booked=is_booked,
+                notes=notes,
+            )
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+        converted = convert_currency(exp.amount, exp.currency, trip.base_currency)
         return json.dumps(
             {
                 "id": exp.id,
                 "title": exp.title,
-                "amount": f"{amount} {norm_curr}",
-                "converted": f"{converted} {trip.base_currency}",
-                "paid_by": paid_by,
-                "split_between": participants,
+                "amount": f"{exp.amount} {exp.currency}",
+                "converted": f"{converted} {trip.base_currency}" if converted is not None else None,
+                "paid_by": exp.paid_by,
+                "split_between": exp.split_between,
+                "members": trip.members,
             },
             ensure_ascii=False,
         )
@@ -933,28 +978,38 @@ def update_expense(
     day_number: int | None = None,
     paid_by: str | None = None,
     split_between: list[str] | None = None,
+    split_shares: dict[str, float] | None = None,
     is_booked: bool | None = None,
     notes: str | None = None,
 ) -> str:
     init_db()
     with SessionLocal() as db:
+        trip = db.get(Trip, trip_id)
+        if not trip:
+            return json.dumps({"error": f"Trip {trip_id} not found"}, ensure_ascii=False)
         exp = db.scalar(select(Expense).where(Expense.id == expense_id, Expense.trip_id == trip_id))
         if not exp:
             return json.dumps({"error": f"Expense {expense_id} not found"}, ensure_ascii=False)
-        for field, val in [
-            ("title", title),
-            ("amount", amount),
-            ("currency", normalize_currency_code(currency) if currency else None),
-            ("category", category),
-            ("day_number", day_number),
-            ("paid_by", paid_by),
-            ("split_between", split_between),
-            ("is_booked", is_booked),
-            ("notes", notes),
-        ]:
-            if val is not None:
-                setattr(exp, field, val)
-        db.commit()
+        try:
+            exp = update_expense_record(
+                db,
+                trip,
+                exp,
+                {
+                    "title": title,
+                    "amount": amount,
+                    "currency": currency,
+                    "category": category,
+                    "day_number": day_number,
+                    "paid_by": paid_by,
+                    "split_between": split_between,
+                    "split_shares": split_shares,
+                    "is_booked": is_booked,
+                    "notes": notes,
+                },
+            )
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
         return json.dumps({"id": exp.id, "title": exp.title, "amount": exp.amount, "notes": exp.notes}, ensure_ascii=False)
 
 
@@ -993,43 +1048,35 @@ def convert_receipt_to_expense(
     day_number: int | None = None,
     paid_by: str = "我",
     split_between: list[str] | None = None,
+    split_shares: dict[str, float] | None = None,
     notes: str = "",
     ai_summary: str = "",
 ) -> str:
     init_db()
     with SessionLocal() as db:
-        trip = db.get(Trip, trip_id)
+        trip, receipt = get_trip_and_receipt(db, trip_id, receipt_id)
         if not trip:
             return json.dumps({"error": f"Trip {trip_id} not found"}, ensure_ascii=False)
-        receipt = db.scalar(
-            select(ReceiptPhoto).where(ReceiptPhoto.id == receipt_id, ReceiptPhoto.trip_id == trip_id)
-        )
         if not receipt:
             return json.dumps({"error": f"Receipt {receipt_id} not found"}, ensure_ascii=False)
-
-        payer = paid_by or receipt.uploaded_by or "我"
-        participants = split_between or [payer]
-        norm_curr = normalize_currency_code(currency, fallback=trip.base_currency) or trip.base_currency
-        exp = Expense(
-            trip_id=trip_id,
-            day_number=day_number if day_number is not None else receipt.day_number,
-            category=category,
-            title=title,
-            amount=amount,
-            currency=norm_curr,
-            paid_by=payer,
-            split_between=participants,
-            is_booked=True,
-            receipt_id=receipt.id,
-            notes=notes or receipt.note,
-        )
-        db.add(exp)
-        db.flush()
-
-        receipt.status = "processed"
-        receipt.expense_id = exp.id
-        receipt.ai_summary = ai_summary or f"{title} · {amount} {norm_curr}"
-        db.commit()
+        try:
+            exp = convert_receipt_record(
+                db,
+                trip,
+                receipt,
+                title=title,
+                amount=amount,
+                currency=currency,
+                category=category,
+                day_number=day_number,
+                paid_by=paid_by,
+                split_between=split_between,
+                split_shares=split_shares,
+                notes=notes,
+                ai_summary=ai_summary,
+            )
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
         return json.dumps(
             {
                 "expense_id": exp.id,
@@ -1037,6 +1084,7 @@ def convert_receipt_to_expense(
                 "title": exp.title,
                 "amount": f"{exp.amount} {exp.currency}",
                 "status": "processed",
+                "members": trip.members,
             },
             ensure_ascii=False,
         )
@@ -1283,10 +1331,13 @@ def add_notification_channel(
     notify_on_bug_deal: bool = True,
     notify_on_verification: bool = True,
 ) -> str:
-    from app.services.notifier import build_apprise_url
+    from app.services.notifier import build_apprise_url, validate_apprise_url
 
     init_db()
-    apprise_url = build_apprise_url(channel_type, credential)
+    try:
+        apprise_url = validate_apprise_url(build_apprise_url(channel_type, credential))
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)}, ensure_ascii=False)
     with SessionLocal() as db:
         ch = NotificationChannel(
             name=name.strip() or channel_type,
@@ -1535,7 +1586,7 @@ def _register_compact_tools(server: _BaseMCPServer, bricks_cfg: dict[str, Any]) 
             tid = trip_id or d.get("trip_id")
             wid = watch_id or d.get("watch_id")
 
-            if act == "add_price" and tid:
+            if act in ("add_price", "add") and tid:
                 allowed = {
                     k: v
                     for k, v in d.items()
@@ -1570,7 +1621,7 @@ def _register_compact_tools(server: _BaseMCPServer, bricks_cfg: dict[str, Any]) 
                     }
                 }
                 raw = update_price_watch(watch_id=int(wid), **allowed)
-            elif act == "add_availability" and tid:
+            elif act in ("add_availability", "availability") and tid:
                 raw = add_availability_watch(
                     trip_id=int(tid),
                     name=str(d.get("name") or "放位监控"),
@@ -1584,7 +1635,7 @@ def _register_compact_tools(server: _BaseMCPServer, bricks_cfg: dict[str, Any]) 
                     interval_minutes=int(d.get("interval_minutes") or 60),
                     provider=str(d.get("provider") or "web_availability"),
                 )
-            elif act == "check_now" and wid:
+            elif act in ("check_now", "check") and wid:
                 raw = await check_price_watch_now(int(wid))
                 if not tid:
                     with SessionLocal() as db:
@@ -1629,7 +1680,7 @@ def _register_compact_tools(server: _BaseMCPServer, bricks_cfg: dict[str, Any]) 
             """Expenses, AA settlement & receipt OCR inbox. action: add_expense | update_expense | list_receipts | convert_receipt. Fields in `data`: title, amount, currency (any 3-letter ISO), category, day_number, paid_by, split_between, is_booked, notes, expense_id, receipt_id, ai_summary."""
             d = data or {}
             act = (action or "list_receipts").strip().lower()
-            if act == "add_expense":
+            if act in ("add_expense", "add"):
                 raw = add_expense(
                     trip_id=trip_id,
                     title=str(d.get("title") or "未命名消费"),
@@ -1682,9 +1733,13 @@ def _register_compact_tools(server: _BaseMCPServer, bricks_cfg: dict[str, Any]) 
 
     @server.tool(name="session_notify", title="Login Sessions & Push Channels")
     async def _session_notify(action: str, data: dict[str, Any] | None = None) -> str:
-        """OTA member session & notification setup. action: login_browser (local desktop) | import_cookies (headless VPS) | add_channel (wecom/serverchan/wxpusher/bark/telegram/email)."""
+        """OTA member session, phone QR pairing & notification setup. action: login_browser (local desktop) | import_cookies (headless VPS) | pair_phone (generate 5-min one-time `#pair=` link for phone) | add_channel (wecom/serverchan/wxpusher/bark/telegram/email)."""
         d = data or {}
         act = (action or "").strip().lower()
+        if act == "pair_phone":
+            from app.services.auth_pairing import build_phone_pair_payload
+
+            return json.dumps(build_phone_pair_payload(), ensure_ascii=False)
         if act == "login_browser":
             return await open_platform_login_browser(
                 platform_or_url=str(d.get("platform_or_url") or "booking"),
@@ -1789,7 +1844,7 @@ mcp, REGISTERED_MODEL_TOOLS = build_mcp_server()
 def main() -> None:
     parser = argparse.ArgumentParser(description="MiniTrip Personal Agent MCP Server")
     parser.add_argument("--transport", choices=["stdio", "streamable-http", "sse"], default="stdio")
-    parser.add_argument("--host", default="0.0.0.0", help="Bind host for HTTP transports")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host for HTTP transports")
     parser.add_argument("--port", type=int, default=8001, help="Bind port for HTTP transports")
     parser.add_argument("--profile", choices=["compact", "full"], default=None, help="MCP tool profile")
     args = parser.parse_args()
@@ -1805,7 +1860,10 @@ def main() -> None:
             streamable_http_path="/mcp",
             stateless_http=True,
             host=args.host,
-            transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+            transport_security=TransportSecuritySettings(
+                enable_dns_rebinding_protection=True,
+                allowed_hosts=["127.0.0.1:*", "127.0.0.1", "localhost:*", "localhost", "[::1]:*"],
+            ),
         )
         uvicorn.run(http_app, host=args.host, port=args.port)
 

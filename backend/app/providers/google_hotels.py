@@ -20,10 +20,12 @@ from app.providers.generic_web import (
 )
 from app.services.browser_session import (
     RenderedPage,
+    render_urls_in_ephemeral_browser,
     render_urls_in_persistent_browser,
     resolve_proxy_url,
 )
 from app.services.fx_live import get_live_rate
+from app.services.url_guard import is_authenticated_ota_url
 
 logger = logging.getLogger(__name__)
 
@@ -1014,7 +1016,20 @@ class GoogleHotelsProvider(GenericWebPriceProvider):
                 "dated_url": dated_url,
             }
 
-        rendered = await render_urls_in_persistent_browser(targets, wait_ms=3000)
+        use_auth_override = (watch.extra_params or {}).get("use_authenticated_profile") is True
+        ota_targets: list[tuple[str, str]] = []
+        guest_targets: list[tuple[str, str]] = []
+        for k, u in targets:
+            if use_auth_override or is_authenticated_ota_url(u):
+                ota_targets.append((k, u))
+            else:
+                guest_targets.append((k, u))
+
+        rendered: dict[str, RenderedPage] = {}
+        if ota_targets:
+            rendered.update(await render_urls_in_persistent_browser(ota_targets, wait_ms=3000))
+        if guest_targets:
+            rendered.update(await render_urls_in_ephemeral_browser(guest_targets, wait_ms=3000))
 
         ok_quotes: list[dict[str, Any]] = []
         non_ok_quotes: list[dict[str, Any]] = []
@@ -1138,8 +1153,21 @@ class GoogleHotelsProvider(GenericWebPriceProvider):
             norm_price = orig_price
             if orig_curr != target_curr:
                 rate, _, _ = get_live_rate(orig_curr, target_curr)
-                if rate > 0:
-                    norm_price = round(orig_price * rate, 2)
+                if rate is None or rate <= 0:
+                    non_ok_quotes.append(
+                        {
+                            "platform": plat_name,
+                            "platform_code": plat_code,
+                            "price": None,
+                            "currency": target_curr,
+                            "url": dated_url,
+                            "status": "error",
+                            "note": f"暂缺 {orig_curr}→{target_curr} 汇率，已跳过假换算",
+                            "is_lowest": False,
+                        }
+                    )
+                    continue
+                norm_price = round(orig_price * rate, 2)
 
             best_result_by_key[key] = res
             ok_quotes.append(
@@ -1161,13 +1189,16 @@ class GoogleHotelsProvider(GenericWebPriceProvider):
         if not ok_quotes:
             if any(q["status"] == "sold_out" for q in non_ok_quotes):
                 reasons = "；".join(q["note"] for q in non_ok_quotes if q["status"] == "sold_out")
-                raise NoMatchingInventoryError(reasons)
-            if non_ok_quotes and all(q["status"] == "verification_required" for q in non_ok_quotes):
-                raise VerificationRequiredError(
+                err: Exception = NoMatchingInventoryError(reasons)
+            elif non_ok_quotes and all(q["status"] == "verification_required" for q in non_ok_quotes):
+                err = VerificationRequiredError(
                     "全部已绑平台均触发验证提示，MiniTrip 遵循合规原则不绕过验证，已暂停并通知你人工查看。"
                 )
-            summary_err = "；".join(f"{q['platform']}: {q['note']}" for q in non_ok_quotes) or "未获取到有效报价"
-            raise RuntimeError(summary_err)
+            else:
+                summary_err = "；".join(f"{q['platform']}: {q['note']}" for q in non_ok_quotes) or "未获取到有效报价"
+                err = RuntimeError(summary_err)
+            setattr(err, "platform_quotes", non_ok_quotes)
+            raise err
 
         ok_quotes.sort(key=lambda q: float(q["price"]))
         ok_quotes[0]["is_lowest"] = True

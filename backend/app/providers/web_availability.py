@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import hashlib
-import httpx
 from bs4 import BeautifulSoup
 
 from app.models import PriceWatch
 from app.providers.base import BasePriceProvider, ProviderResult, VerificationRequiredError
 from app.providers.generic_web import _detect_verification, _infer_platform_from_url, render_html_with_playwright
 from app.services.browser_session import resolve_proxy_url
+from app.services.url_guard import UnsafeUrlError, safe_http_get
 
 
 class WebAvailabilityProvider(BasePriceProvider):
@@ -37,13 +37,16 @@ class WebAvailabilityProvider(BasePriceProvider):
             ),
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8,ja;q=0.7",
         }
-        client_kwargs = {"follow_redirects": True, "timeout": 20.0, "headers": headers}
         proxy_url = resolve_proxy_url()
-        if proxy_url:
-            client_kwargs["proxy"] = proxy_url
+        use_auth_profile = True if (watch.extra_params or {}).get("use_authenticated_profile") is True else None
 
-        async with httpx.AsyncClient(**client_kwargs) as client:
-            resp = await client.get(watch.target_url)
+        resp = await safe_http_get(
+            watch.target_url,
+            headers=headers,
+            timeout=20.0,
+            proxy_url=proxy_url,
+        )
+        effective_url = str(resp.url) or watch.target_url
 
         html = resp.text
         if _detect_verification(html, resp.status_code):
@@ -57,13 +60,17 @@ class WebAvailabilityProvider(BasePriceProvider):
         text = (target_node or soup).get_text(" ", strip=True)
 
         # If static HTML is a JS-rendered SPA shell (very little visible text), auto-render with Playwright
+        # Non-OTA sites default to a clean cookie-free guest context unless explicitly opted in.
         if len(text) < 120:
             try:
-                html, pw_text = await render_html_with_playwright(watch.target_url)
+                html, pw_text = await render_html_with_playwright(
+                    effective_url,
+                    use_persistent_profile=use_auth_profile,
+                )
                 soup = BeautifulSoup(html, "html.parser")
                 target_node = soup.select_one(watch.selector_hint.strip()) if watch.selector_hint else None
                 text = target_node.get_text(" ", strip=True) if target_node else pw_text
-            except VerificationRequiredError:
+            except (VerificationRequiredError, UnsafeUrlError):
                 raise
             except Exception:
                 pass

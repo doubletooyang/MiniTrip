@@ -1,16 +1,30 @@
 from __future__ import annotations
 
+import json
+import logging
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+
 from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.orm import sessionmaker
 
 from app.config import settings
 from app.models import Base
 
+logger = logging.getLogger(__name__)
+
+CURRENT_SCHEMA_VERSION = 6
+
 engine = create_engine(
     settings.sqlalchemy_database_url,
     connect_args={"check_same_thread": False, "timeout": 15},
     future=True,
 )
+
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_DB_URLS: set[str] = set()
 
 
 @event.listens_for(engine, "connect")
@@ -39,57 +53,159 @@ def get_db():
         db.close()
 
 
-def _schema_needs_v2_reset() -> bool:
-    insp = inspect(engine)
-    if "trips" not in insp.get_table_names():
-        return False
-    trip_cols = {c["name"] for c in insp.get_columns("trips")}
-    snap_cols = (
-        {c["name"] for c in insp.get_columns("price_snapshots")}
-        if "price_snapshots" in insp.get_table_names()
-        else set()
-    )
-    return "members" not in trip_cols or "platform_code" not in snap_cols
+def _get_user_version(bind_engine) -> int:
+    with bind_engine.connect() as conn:
+        val = conn.execute(text("PRAGMA user_version")).scalar()
+        return int(val or 0)
 
 
-def _ensure_v4_availability_columns() -> None:
-    """Losslessly adds availability-monitoring columns to an existing minitrip.db."""
-    insp = inspect(engine)
-    if "price_watches" not in insp.get_table_names():
-        return
-    cols = {c["name"] for c in insp.get_columns("price_watches")}
-    alter_statements = []
-    if "watch_mode" not in cols:
-        alter_statements.append("ALTER TABLE price_watches ADD COLUMN watch_mode VARCHAR(20) DEFAULT 'price'")
-    if "watch_keyword" not in cols:
-        alter_statements.append("ALTER TABLE price_watches ADD COLUMN watch_keyword VARCHAR(240) DEFAULT ''")
-    if "trigger_when" not in cols:
-        alter_statements.append("ALTER TABLE price_watches ADD COLUMN trigger_when VARCHAR(20) DEFAULT 'disappears'")
-    if "is_available" not in cols:
-        alter_statements.append("ALTER TABLE price_watches ADD COLUMN is_available BOOLEAN")
-    if "last_state_text" not in cols:
-        alter_statements.append("ALTER TABLE price_watches ADD COLUMN last_state_text VARCHAR(300)")
-    if alter_statements:
-        with engine.begin() as conn:
-            for stmt in alter_statements:
-                conn.execute(text(stmt))
+def _set_user_version(bind_engine, version: int) -> None:
+    with bind_engine.begin() as conn:
+        conn.execute(text(f"PRAGMA user_version = {int(version)}"))
 
 
-def _ensure_v6_trip_local_currency() -> None:
-    """Losslessly adds `local_currency` column to `trips` for unrestricted global 160+ ISO currency support."""
-    insp = inspect(engine)
-    if "trips" not in insp.get_table_names():
-        return
-    cols = {c["name"] for c in insp.get_columns("trips")}
-    if "local_currency" not in cols:
-        with engine.begin() as conn:
-            conn.execute(text("ALTER TABLE trips ADD COLUMN local_currency VARCHAR(10)"))
+def _backup_sqlite_file(bind_engine) -> Path | None:
+    """Create a WAL-consistent online SQLite backup via `sqlite3.Connection.backup()`.
+    Unlike `shutil.copy2`, this captures all recently committed transactions still residing
+    in the `-wal` file into a single self-contained backup file.
+    """
+    db_path_str = getattr(bind_engine.url, "database", None)
+    if not db_path_str or db_path_str == ":memory:":
+        return None
+    db_file = Path(db_path_str)
+    if not db_file.is_file() or db_file.stat().st_size == 0:
+        return None
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    backup_path = db_file.with_name(f"{db_file.name}.bak.{ts}")
+    src_conn: sqlite3.Connection | None = None
+    dst_conn: sqlite3.Connection | None = None
+    try:
+        src_conn = sqlite3.connect(str(db_file), timeout=15.0)
+        dst_conn = sqlite3.connect(str(backup_path), timeout=15.0)
+        src_conn.backup(dst_conn)
+        dst_conn.commit()
+        logger.info("Created WAL-consistent SQLite backup prior to schema migration: %s", backup_path)
+        return backup_path
+    except Exception as exc:
+        logger.warning("Failed to back up SQLite DB before migration: %s", exc)
+        if dst_conn is not None:
+            try:
+                dst_conn.close()
+                dst_conn = None
+            except Exception:
+                pass
+        try:
+            backup_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return None
+    finally:
+        if dst_conn is not None:
+            try:
+                dst_conn.close()
+            except Exception:
+                pass
+        if src_conn is not None:
+            try:
+                src_conn.close()
+            except Exception:
+                pass
 
 
-def init_db() -> None:
-    if _schema_needs_v2_reset():
-        Base.metadata.drop_all(bind=engine)
-    Base.metadata.create_all(bind=engine)
-    _ensure_v4_availability_columns()
-    _ensure_v6_trip_local_currency()
-    settings.resolved_receipts_dir.mkdir(parents=True, exist_ok=True)
+def _sql_default_literal(col) -> str | None:
+    """Derive a safe constant SQLite DEFAULT clause for a missing column when possible."""
+    default = col.default
+    if default is None:
+        return None
+
+    val = None
+    if getattr(default, "is_scalar", False):
+        val = default.arg
+    elif getattr(default, "is_callable", False):
+        try:
+            arg_fn = default.arg
+            val = arg_fn(None)
+        except TypeError:
+            try:
+                val = default.arg()
+            except Exception:
+                return None
+        except Exception:
+            return None
+    else:
+        return None
+
+    if val is None or isinstance(val, datetime):
+        # SQLite `ALTER TABLE ADD COLUMN` does not permit non-constant timestamp defaults;
+        # leave nullable so existing rows remain valid without failing ALTER TABLE.
+        return None
+    if isinstance(val, bool):
+        return "1" if val else "0"
+    if isinstance(val, (int, float)):
+        return str(val)
+    if isinstance(val, (list, dict)):
+        encoded = json.dumps(val, ensure_ascii=False).replace("'", "''")
+        return f"'{encoded}'"
+    if isinstance(val, str):
+        escaped = val.replace("'", "''")
+        return f"'{escaped}'"
+    return None
+
+
+def _collect_lossless_alter_statements(bind_engine) -> list[str]:
+    """Reflect ALL tables and columns from SQLAlchemy `Base.metadata` against the live SQLite
+    database and generate lossless `ALTER TABLE ADD COLUMN` statements for EVERY missing column.
+    NEVER drops tables or deletes user data.
+    """
+    insp = inspect(bind_engine)
+    existing_tables = set(insp.get_table_names())
+    stmts: list[str] = []
+
+    for table in Base.metadata.sorted_tables:
+        if table.name not in existing_tables:
+            continue
+        existing_cols = {c["name"] for c in insp.get_columns(table.name)}
+        for col in table.columns:
+            if col.name in existing_cols or col.primary_key:
+                continue
+            sql_type = col.type.compile(dialect=bind_engine.dialect)
+            default_lit = _sql_default_literal(col)
+            default_clause = f" DEFAULT {default_lit}" if default_lit is not None else ""
+            stmts.append(f'ALTER TABLE "{table.name}" ADD COLUMN "{col.name}" {sql_type}{default_clause}')
+
+    return stmts
+
+
+def reset_init_db_cache() -> None:
+    with _INIT_LOCK:
+        _INITIALIZED_DB_URLS.clear()
+
+
+def init_db(*, force: bool = False, bind_engine=None) -> None:
+    """Idempotent lossless database initializer & `PRAGMA user_version` migrator.
+    - Runs once per process per engine URL (unless `force=True`).
+    - Automatically creates a WAL-consistent `.bak` copy before applying any `ALTER TABLE`.
+    - Reflects ALL SQLAlchemy models so legacy databases missing ANY column are healed cleanly.
+    - Never drops existing tables.
+    """
+    target_engine = bind_engine or engine
+    cache_key = f"{id(target_engine)}:{target_engine.url}"
+    with _INIT_LOCK:
+        if not force and cache_key in _INITIALIZED_DB_URLS:
+            return
+
+        current_ver = _get_user_version(target_engine)
+        pending_alters = _collect_lossless_alter_statements(target_engine)
+
+        if pending_alters:
+            _backup_sqlite_file(target_engine)
+            with target_engine.begin() as conn:
+                for stmt in pending_alters:
+                    conn.execute(text(stmt))
+
+        Base.metadata.create_all(bind=target_engine)
+
+        if current_ver < CURRENT_SCHEMA_VERSION:
+            _set_user_version(target_engine, CURRENT_SCHEMA_VERSION)
+
+        _INITIALIZED_DB_URLS.add(cache_key)

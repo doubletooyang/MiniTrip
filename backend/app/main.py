@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,9 +17,20 @@ from pydantic import BaseModel
 from app.config import settings
 from app.database import init_db
 from app.routers import expenses, notifications, receipts, trips, watches
+from app.services.auth_pairing import (
+    PAIRED_SESSION_TTL_SECONDS,
+    build_phone_pair_payload,
+    claim_pair_code,
+    detect_all_local_ips,
+    detect_lan_ip,
+    issue_paired_session_cookie,
+    verify_paired_session_cookie,
+)
 from app.services.bricks import load_bricks_config
 from app.services.scheduler import start_scheduler, stop_scheduler
 from app.services.updater import check_for_updates, get_current_version
+
+logger = logging.getLogger(__name__)
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 ROOT_DIR = BACKEND_DIR.parent
@@ -28,14 +41,90 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from mcp.server.transport_security import TransportSecuritySettings  # noqa: E402
-from mcp_server import APP_URI, REGISTERED_MODEL_TOOLS, mcp as mcp_server_instance  # noqa: E402
+from mcp_server import (  # noqa: E402
+    APP_URI,
+    REGISTERED_MODEL_TOOLS,
+    REMOTE_HTTP_MCP_CONTEXT,
+    mcp as mcp_server_instance,
+)
 
-# Single-process Streamable HTTP MCP endpoint (`/mcp`) — works directly for remote mobile/cloud Personal Agents!
+
+_PROXY_FORWARDING_HEADERS = (
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+    "forwarded",
+    "cf-connecting-ip",
+    "true-client-ip",
+)
+_LOOPBACK_PEER_IPS = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
+
+
+def _build_allowed_hosts() -> list[str]:
+    hosts: list[str] = [
+        "127.0.0.1:*",
+        "127.0.0.1",
+        "localhost:*",
+        "localhost",
+        "[::1]:*",
+        "[::1]",
+        "testserver",
+        "testserver:*",
+    ]
+    for lan_ip in detect_all_local_ips():
+        hosts.extend([f"{lan_ip}:*", lan_ip])
+    pub = (settings.public_base_url or "").strip()
+    if pub:
+        parsed = urlsplit(pub if "://" in pub else f"https://{pub}")
+        if parsed.hostname:
+            hosts.extend([parsed.hostname.lower(), f"{parsed.hostname.lower()}:*"])
+    for raw in (settings.allowed_hosts or "").split(","):
+        h = raw.strip().lower()
+        if h:
+            hosts.append(h)
+            if ":" not in h:
+                hosts.append(f"{h}:*")
+    return list(dict.fromkeys(hosts))
+
+
+def _normalize_host_only(raw_host: str) -> str:
+    """Extract lowercase hostname (preserving brackets for IPv6) without port."""
+    h = raw_host.strip().lower()
+    if h.startswith("["):
+        end = h.find("]")
+        if end != -1:
+            return h[: end + 1]
+        return h
+    if ":" in h:
+        return h.rsplit(":", 1)[0]
+    return h
+
+
+def _is_allowed_host_header(raw_host: str | None) -> bool:
+    """Global Host header validation protecting ALL routes (/api/*, /mcp, /) against DNS rebinding."""
+    if not raw_host or not raw_host.strip():
+        return False
+    host_full = raw_host.strip().lower()
+    host_only = _normalize_host_only(host_full)
+    for pattern in _build_allowed_hosts():
+        pat = pattern.lower()
+        if pat == host_full:
+            return True
+        if pat.endswith(":*") and host_only == pat[:-2]:
+            return True
+    return False
+
+
+# Single-process Streamable HTTP MCP endpoint (`/mcp`) with DNS rebinding protection enabled!
 _mcp_http_app = mcp_server_instance.streamable_http_app(
     streamable_http_path="/mcp",
     stateless_http=True,
-    host="0.0.0.0",
-    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    host=settings.backend_host or "127.0.0.1",
+    transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=_build_allowed_hosts(),
+    ),
 )
 
 SESSION_COOKIE_NAME = "minitrip_session"
@@ -45,7 +134,8 @@ def _session_cookie_digest(secret: str) -> str:
     return hmac.new(secret.encode("utf-8"), b"minitrip-web-session-v1", hashlib.sha256).hexdigest()
 
 
-def _extract_bearer_or_query_token(request: Request) -> str:
+def _extract_header_token(request: Request) -> str:
+    """Extract auth token strictly from HTTP headers (never URL query params to avoid log/history leaks)."""
     auth = request.headers.get("authorization") or ""
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
@@ -53,28 +143,103 @@ def _extract_bearer_or_query_token(request: Request) -> str:
         val = (request.headers.get(hdr) or "").strip()
         if val:
             return val
-    return (request.query_params.get("token") or "").strip()
+    return ""
+
+
+def _has_proxy_forwarding_headers(request: Request) -> bool:
+    return any((request.headers.get(h) or "").strip() for h in _PROXY_FORWARDING_HEADERS)
+
+
+def _is_trusted_local_request(request: Request) -> bool:
+    """Trust direct loopback requests from the same computer (desktop browser, local CLI, local Agent)
+    so `-Lan` mode stays zero-login locally. Automatically disabled when PUBLIC_BASE_URL is configured
+    or any reverse-proxy forwarding header is present.
+    """
+    if (settings.public_base_url or "").strip():
+        return False
+    if _has_proxy_forwarding_headers(request):
+        return False
+    peer = (request.client.host if request.client else "").strip().lower()
+    return peer in _LOOPBACK_PEER_IPS
+
+
+def _is_web_auth_required() -> bool:
+    return bool(
+        settings.effective_web_token
+        or settings.is_non_loopback_bind
+        or (settings.public_base_url or "").strip()
+    )
+
+
+def _is_remote_network_peer(request: Request) -> bool:
+    """Return True if the TCP peer IP is an actual non-loopback network host (e.g. 192.168.x.x).
+    Guarantees remote LAN/WAN clients NEVER bypass auth even if uvicorn was started with
+    `--host 0.0.0.0` without setting `BACKEND_HOST=0.0.0.0`.
+    """
+    peer = (request.client.host if request.client else "").strip().lower()
+    if not peer or peer in _LOOPBACK_PEER_IPS or peer == "testclient":
+        return False
+    return True
 
 
 def _is_web_authenticated(request: Request) -> bool:
     secret = settings.effective_web_token
-    if not secret:
-        return True
     cookie_val = (request.cookies.get(SESSION_COOKIE_NAME) or "").strip()
-    if cookie_val and hmac.compare_digest(cookie_val, _session_cookie_digest(secret)):
+
+    if secret:
+        # Explicit ACCESS_TOKEN mode (VPS/Docker/password-protected): always require token or paired cookie
+        if cookie_val and (
+            hmac.compare_digest(cookie_val, _session_cookie_digest(secret))
+            or verify_paired_session_cookie(cookie_val)
+        ):
+            return True
+        supplied = _extract_header_token(request)
+        if supplied and hmac.compare_digest(supplied, secret):
+            return True
+        return False
+
+    # Any real remote network IP (e.g. LAN phone / hotel Wi-Fi stranger) ALWAYS requires a paired cookie,
+    # regardless of BACKEND_HOST setting!
+    if _is_remote_network_peer(request):
+        return bool(cookie_val and verify_paired_session_cookie(cookie_val))
+
+    # Pure local loopback binding without PUBLIC_BASE_URL or reverse-proxy headers: zero-login locally
+    if (
+        not settings.is_non_loopback_bind
+        and not (settings.public_base_url or "").strip()
+        and not _has_proxy_forwarding_headers(request)
+    ):
         return True
-    supplied = _extract_bearer_or_query_token(request)
-    if supplied and hmac.compare_digest(supplied, secret):
+
+    # LAN (`0.0.0.0`) or proxied/public mode without ACCESS_TOKEN:
+    # 1) Direct local computer (127.0.0.1 / ::1) is auto-trusted without typing any password
+    if _is_trusted_local_request(request):
+        return True
+    # 2) Same-Wi-Fi phones authenticate silently via 30-day HttpOnly paired cookie from QR `#pair=...`
+    if cookie_val and verify_paired_session_cookie(cookie_val):
         return True
     return False
 
 
 def _is_mcp_authenticated(request: Request) -> bool:
     secret = settings.effective_mcp_token
-    if not secret:
+    if secret:
+        supplied = _extract_header_token(request)
+        return bool(supplied and hmac.compare_digest(supplied, secret))
+
+    # Any real remote network peer without MCP_AUTH_TOKEN / ACCESS_TOKEN is ALWAYS rejected
+    if _is_remote_network_peer(request):
+        return False
+
+    if (
+        not settings.is_non_loopback_bind
+        and not (settings.public_base_url or "").strip()
+        and not _has_proxy_forwarding_headers(request)
+    ):
         return True
-    supplied = _extract_bearer_or_query_token(request)
-    return bool(supplied and hmac.compare_digest(supplied, secret))
+
+    # In `-Lan` mode without MCP_AUTH_TOKEN, allow ONLY direct local loopback calls; block LAN strangers!
+    return _is_trusted_local_request(request)
 
 
 @asynccontextmanager
@@ -97,20 +262,22 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-_cors_origins = ["*"]
-_cors_credentials = False
+_cors_origins = [
+    "http://127.0.0.1:3000",
+    "http://localhost:3000",
+    f"http://127.0.0.1:{settings.backend_port}",
+    f"http://localhost:{settings.backend_port}",
+]
+_lan_ip_cors = detect_lan_ip()
+if _lan_ip_cors:
+    _cors_origins.append(f"http://{_lan_ip_cors}:{settings.backend_port}")
 if settings.public_base_url and settings.public_base_url.strip():
-    _cors_origins = [settings.public_base_url.strip().rstrip("/")]
-    _cors_credentials = True
-elif not settings.effective_web_token:
-    # Local zero-auth mode: allow localhost dev ports cleanly
-    _cors_origins = ["http://127.0.0.1:3000", "http://localhost:3000", "http://127.0.0.1:8000", "http://localhost:8000"]
-    _cors_credentials = True
+    _cors_origins.append(settings.public_base_url.strip().rstrip("/"))
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=_cors_origins,
-    allow_credentials=_cors_credentials,
+    allow_origins=list(dict.fromkeys(_cors_origins)),
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -118,22 +285,52 @@ app.add_middleware(
 
 @app.middleware("http")
 async def optional_access_gate(request: Request, call_next):
+    # 0. Global DNS rebinding protection: validate Host header on ALL routes (/api/*, /mcp, /)
+    if not _is_allowed_host_header(request.headers.get("host")):
+        return JSONResponse(
+            status_code=421,
+            content={"detail": "Invalid Host header (blocked by DNS rebinding protection)"},
+        )
+
     path = request.url.path
     if request.method == "OPTIONS":
         return await call_next(request)
 
-    # 1. Optional remote MCP authentication (`MCP_AUTH_TOKEN` or fallback `ACCESS_TOKEN`)
+    # 0b. Cross-site CSRF guard on state-changing requests (blocks evil tabs doing no-cors/form POST to localhost)
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        origin = (request.headers.get("origin") or "").strip()
+        if origin and origin.lower() != "null":
+            origin_parsed = urlsplit(origin)
+            origin_host = origin_parsed.netloc or origin_parsed.hostname or ""
+            if not _is_allowed_host_header(origin_host):
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Cross-origin state-changing request rejected"},
+                )
+
+    # 1. Remote `/mcp` authentication (local loopback auto-trusted unless ACCESS_TOKEN/MCP_AUTH_TOKEN or proxied)
     if path == "/mcp" or path.startswith("/mcp/"):
         if not _is_mcp_authenticated(request):
             return JSONResponse(
                 status_code=401,
                 content={"detail": "MCP authentication required (provide Authorization: Bearer <token>)"},
             )
-        return await call_next(request)
+        ctx_tok = REMOTE_HTTP_MCP_CONTEXT.set(True)
+        try:
+            return await call_next(request)
+        finally:
+            REMOTE_HTTP_MCP_CONTEXT.reset(ctx_tok)
 
-    # 2. Optional Web / REST API authentication (`ACCESS_TOKEN` — zero friction locally when unset!)
+    # 2. Web / REST API authentication (local loopback auto-trusted; phones pair via 1-time QR `#pair=`)
     if path.startswith("/api/"):
-        if path in ("/api/health", "/api/version", "/api/auth/status", "/api/auth/login", "/api/auth/logout"):
+        if path in (
+            "/api/health",
+            "/api/version",
+            "/api/auth/status",
+            "/api/auth/login",
+            "/api/auth/logout",
+            "/api/auth/pair/claim",
+        ):
             return await call_next(request)
         if not _is_web_authenticated(request):
             return JSONResponse(
@@ -159,12 +356,23 @@ class LoginRequest(BaseModel):
     token: str
 
 
+class PairClaimRequest(BaseModel):
+    code: str
+
+
 @app.get("/api/auth/status")
 def auth_status(request: Request):
+    authenticated = _is_web_authenticated(request)
+    trusted_local = _is_trusted_local_request(request) and not settings.effective_web_token
+    lan_enabled = bool(settings.is_non_loopback_bind or (settings.public_base_url or "").strip())
     return {
-        "auth_required": bool(settings.effective_web_token),
-        "authenticated": _is_web_authenticated(request),
-        "mcp_auth_required": bool(settings.effective_mcp_token),
+        "auth_required": _is_web_auth_required(),
+        "authenticated": authenticated,
+        "trusted_local": trusted_local,
+        "can_pair_phone": authenticated,
+        "lan_enabled": lan_enabled,
+        "password_login_enabled": bool(settings.effective_web_token),
+        "mcp_auth_required": bool(settings.effective_mcp_token or settings.is_non_loopback_bind),
     }
 
 
@@ -172,20 +380,54 @@ def auth_status(request: Request):
 def auth_login(payload: LoginRequest, request: Request, response: Response):
     secret = settings.effective_web_token
     if not secret:
-        return {"authenticated": True, "auth_required": False}
+        if _is_web_authenticated(request):
+            return {"authenticated": True, "auth_required": _is_web_auth_required()}
+        raise HTTPException(
+            status_code=401,
+            detail="当前局域网模式未启用口令登录，请在电脑端点击「手机打开」扫码配对。",
+        )
     if not hmac.compare_digest(payload.token.strip(), secret):
         raise HTTPException(status_code=401, detail="访问口令不正确")
     is_https = request.url.scheme == "https" or (request.headers.get("x-forwarded-proto") or "").lower() == "https"
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=_session_cookie_digest(secret),
-        max_age=60 * 60 * 24 * 30,
+        max_age=PAIRED_SESSION_TTL_SECONDS,
         httponly=True,
         secure=is_https,
         samesite="lax",
         path="/",
     )
     return {"authenticated": True, "auth_required": True}
+
+
+@app.post("/api/auth/pair")
+def auth_create_pair(request: Request):
+    """Mint a 5-minute single-use `#pair=...` QR URL for phone pairing.
+    Protected by the `/api/*` auth middleware so only the trusted local computer
+    or an already-authenticated session can generate pairing codes.
+    """
+    return build_phone_pair_payload(request_host=request.headers.get("host"))
+
+
+@app.post("/api/auth/pair/claim")
+def auth_claim_pair(payload: PairClaimRequest, request: Request, response: Response):
+    """Exchange a single-use pairing code (read by the frontend from `#pair=...` fragment)
+    for a 30-day HttpOnly paired-device session cookie.
+    """
+    if not claim_pair_code(payload.code):
+        raise HTTPException(status_code=401, detail="配对链接已失效或已被使用，请在电脑端重新扫码")
+    is_https = request.url.scheme == "https" or (request.headers.get("x-forwarded-proto") or "").lower() == "https"
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=issue_paired_session_cookie(PAIRED_SESSION_TTL_SECONDS),
+        max_age=PAIRED_SESSION_TTL_SECONDS,
+        httponly=True,
+        secure=is_https,
+        samesite="lax",
+        path="/",
+    )
+    return {"authenticated": True, "auth_required": _is_web_auth_required()}
 
 
 @app.post("/api/auth/logout")

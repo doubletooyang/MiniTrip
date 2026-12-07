@@ -1,0 +1,44 @@
+name: MiniTrip CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.6.14"
+      - name: Install Python & dependencies
+        working-directory: backend
+        run: uv sync --frozen --extra dev
+      - name: Run pytest
+        working-directory: backend
+        run: uv run pytest -q
+
+  frontend-and-mcp-app:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Type-check & build frontend PWA
+        working-directory: frontend
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm run build
+      - name: Type-check & build MCP App bundle
+        working-directory: mcp-app
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm run build
+      - name: Verify prebuilt MCP App bundle is committed in sync
+        run: git diff --exit-code backend/app/mcp_app_dist/app.html

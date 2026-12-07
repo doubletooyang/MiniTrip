@@ -1,6 +1,6 @@
 [project]
 name = "minitrip-backend"
-version = "0.6.0"
+version = "0.6.1"
 description = "MiniTrip: Lightweight self-hosted travel workspace for Personal Agents — itinerary, maps, multi-platform price/availability monitor, multi-currency AA ledger, receipt inbox, and MCP server."
 requires-python = ">=3.10"
 dependencies = [
@@ -17,13 +17,10 @@ dependencies = [
     "python-multipart>=0.0.12",
     "flights>=0.11.1",
     "playwright>=1.65.3",
+    "regex>=2026.9.29",
 ]
 
 [project.optional-dependencies]
-scrapers = [
-    "fast-flights>=2.2",
-    "playwright>=1.49.0",
-]
 dev = [
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
@@ -31,6 +28,9 @@ dev = [
 
 [project.scripts]
 minitrip = "cli:main"
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"
 
 [build-system]
 requires = ["hatchling"]

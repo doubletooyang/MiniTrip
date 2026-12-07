@@ -58,34 +58,23 @@ def _sync_day_number_metadata(trip: Trip, ordered_days: list[TripDay]) -> None:
 
 @router.get("", response_model=list[TripSummaryRead])
 def list_trips(db: Session = Depends(get_db)):
-    trips = list(db.scalars(select(Trip).order_by(Trip.updated_at.desc())))
+    trips = list(
+        db.scalars(
+            select(Trip)
+            .options(
+                selectinload(Trip.days),
+                selectinload(Trip.price_watches),
+                selectinload(Trip.receipts),
+            )
+            .order_by(Trip.updated_at.desc())
+        )
+    )
     result: list[TripSummaryRead] = []
     for t in trips:
-        day_count = db.scalar(select(func.count(TripDay.id)).where(TripDay.trip_id == t.id)) or 0
-        completed_count = (
-            db.scalar(
-                select(func.count(TripDay.id)).where(
-                    TripDay.trip_id == t.id, TripDay.is_completed.is_(True)
-                )
-            )
-            or 0
-        )
-        watch_count = (
-            db.scalar(
-                select(func.count(PriceWatch.id)).where(
-                    PriceWatch.trip_id == t.id, PriceWatch.is_active.is_(True)
-                )
-            )
-            or 0
-        )
-        pending_receipts = (
-            db.scalar(
-                select(func.count(ReceiptPhoto.id)).where(
-                    ReceiptPhoto.trip_id == t.id, ReceiptPhoto.status == "pending"
-                )
-            )
-            or 0
-        )
+        day_count = len(t.days)
+        completed_count = sum(1 for d in t.days if d.is_completed)
+        watch_count = sum(1 for w in t.price_watches if w.is_active)
+        pending_receipts = sum(1 for r in t.receipts if r.status == "pending")
         result.append(
             TripSummaryRead(
                 id=t.id,
@@ -255,12 +244,36 @@ def create_day(trip_id: int, payload: TripDayCreate, db: Session = Depends(get_d
     return day
 
 
+def _to_utc_naive(dt: datetime) -> datetime:
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
 @router.patch("/{trip_id}/days/{day_id}", response_model=TripDayRead)
 def update_day(trip_id: int, day_id: int, payload: TripDayUpdate, db: Session = Depends(get_db)):
     day = db.scalar(select(TripDay).where(TripDay.id == day_id, TripDay.trip_id == trip_id))
     if not day:
         raise HTTPException(status_code=404, detail="Day not found")
     updates = payload.model_dump(exclude_unset=True)
+    expected_updated_at = updates.pop("expected_updated_at", None)
+    if expected_updated_at is not None and day.updated_at is not None:
+        server_utc = _to_utc_naive(day.updated_at)
+        expected_utc = _to_utc_naive(expected_updated_at)
+        if (server_utc - expected_utc).total_seconds() > 0.5:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "day_conflict",
+                    "message": "服务端已有更新版本的行程内容（可能由电脑端或 Agent 修改）",
+                    "server_updated_at": day.updated_at.isoformat(),
+                    "server_day": {
+                        "title": day.title,
+                        "content_md": day.content_md,
+                        "updated_at": day.updated_at.isoformat(),
+                    },
+                },
+            )
     if "content_md" in updates and updates["content_md"] is not None:
         clean_md, m_prov, m_url = strip_bare_map_links(updates["content_md"])
         updates["content_md"] = clean_md

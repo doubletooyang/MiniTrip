@@ -117,6 +117,10 @@ def main(argv: list[str] | None = None) -> int:
     p_wa.add_argument("trip_id", type=int)
     p_wa.add_argument("--json", required=True, dest="payload_json", help="JSON object or @file.json")
 
+    p_wav = s_w.add_parser("add-availability", help="Add webpage slot/ticket availability watcher")
+    p_wav.add_argument("trip_id", type=int)
+    p_wav.add_argument("--json", required=True, dest="payload_json", help="JSON object or @file.json")
+
     p_wu = s_w.add_parser("update")
     p_wu.add_argument("watch_id", type=int)
     p_wu.add_argument("--json", required=True, dest="payload_json", help="JSON object or @file.json")
@@ -177,6 +181,11 @@ def main(argv: list[str] | None = None) -> int:
     p_sn.add_argument("--name", required=True)
     p_sn.add_argument("--type", required=True, dest="channel_type")
     p_sn.add_argument("--credential", required=True)
+
+    s_s.add_parser("pair-phone", help="Generate a 5-min one-time `#pair=` link for same-Wi-Fi phone access")
+
+    # Top-level shorthand alias for phone pairing
+    sub.add_parser("pair-phone", help="Generate a 5-min one-time `#pair=` link for same-Wi-Fi phone access")
 
     # --- bricks ---
     p_b = sub.add_parser("bricks", help="Read or patch bricks.json")
@@ -258,6 +267,8 @@ def main(argv: list[str] | None = None) -> int:
     elif args.domain == "watch":
         if args.action == "add":
             _print_out(mcp_server.add_price_watch(trip_id=args.trip_id, **_load_json_arg(args.payload_json)))
+        elif args.action == "add-availability":
+            _print_out(mcp_server.add_availability_watch(trip_id=args.trip_id, **_load_json_arg(args.payload_json)))
         elif args.action == "update":
             _print_out(mcp_server.update_price_watch(watch_id=args.watch_id, **_load_json_arg(args.payload_json)))
         elif args.action == "check":
@@ -307,6 +318,15 @@ def main(argv: list[str] | None = None) -> int:
             _print_out(asyncio.run(mcp_server.import_platform_cookies(raw, default_domain=args.domain)))
         elif args.action == "add-channel":
             _print_out(mcp_server.add_notification_channel(args.name, args.channel_type, args.credential))
+        elif args.action == "pair-phone":
+            from app.services.auth_pairing import build_phone_pair_payload
+
+            _print_out(build_phone_pair_payload())
+
+    elif args.domain == "pair-phone":
+        from app.services.auth_pairing import build_phone_pair_payload
+
+        _print_out(build_phone_pair_payload())
 
     elif args.domain == "bricks":
         if args.action == "get":

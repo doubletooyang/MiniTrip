@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from datetime import datetime, timezone
@@ -118,8 +119,11 @@ def _refresh_usd_rates_sync() -> dict[str, Any]:
     return _FX_CACHE
 
 
-def get_live_rate(from_currency: str, to_currency: str) -> tuple[float, str, str]:
-    """Returns (rate: 1 from_currency = rate to_currency, updated_date, source['live'|'fallback'])."""
+def get_live_rate(from_currency: str, to_currency: str) -> tuple[float | None, str, str]:
+    """Returns `(rate, updated_date, source['live'|'fallback'|'unavailable'])`.
+    When either currency is missing from both live and offline fallback tables, returns
+    `(None, updated_date, 'unavailable')` instead of fabricating a misleading `1.0` rate.
+    """
     src = (from_currency or "CNY").upper()
     dst = (to_currency or "CNY").upper()
     if src == "RMB":
@@ -134,8 +138,13 @@ def get_live_rate(from_currency: str, to_currency: str) -> tuple[float, str, str
     r_src = rates.get(src)
     r_dst = rates.get(dst)
     if not r_src or not r_dst:
-        return 1.0, cache["updated_date"], "fallback"
+        return None, cache["updated_date"], "unavailable"
     return round(r_dst / r_src, 6), cache["updated_date"], cache["source"]
+
+
+async def get_live_rate_async(from_currency: str, to_currency: str) -> tuple[float | None, str, str]:
+    """Non-blocking wrapper for async endpoints and background scheduler tasks."""
+    return await asyncio.to_thread(get_live_rate, from_currency, to_currency)
 
 
 def get_trip_fx_reference(base_currency: str, local_currency: str | None) -> dict[str, Any] | None:
@@ -148,6 +157,8 @@ def get_trip_fx_reference(base_currency: str, local_currency: str | None) -> dic
     local = local_currency.upper()
     rate_1, updated_date, source = get_live_rate(local, base)
     inverse_1, _, _ = get_live_rate(base, local)
+    if rate_1 is None or rate_1 <= 0 or inverse_1 is None or inverse_1 <= 0:
+        return None
 
     unit = 10000 if local in ("VND", "IDR", "IRR", "LAK") else (100 if local in ("JPY", "KRW", "ISK", "HUF", "CLP", "COP") else 1)
     converted_unit = round(rate_1 * unit, 2 if unit >= 100 else 4)

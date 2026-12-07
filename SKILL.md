@@ -28,7 +28,7 @@ description: >-
    - 拉库 → 自检依赖 → **以后台守护进程方式**拉起单进程服务 → 请求 `http://127.0.0.1:8000/api/health` 确认返回 `"status": "ok"` → 按你的宿主能力静默配好 **Compact MCP** 或记住用 **`minitrip` CLI**。
    - 全程不要让用户自己贴 JSON、改配置或抄命令。
 2. **Step 2 · 装好即主动破冰引导规划（绝不干等！）**
-   - 装配验活成功后，立即发一条简洁友好的欢迎消息，附上电脑网址（`http://127.0.0.1:8000`）与同 Wi-Fi 手机网址（`http://<局域网IP>:8000`，提示可添加到主屏幕离线看），**紧接着用轻松自然的问题主动开启聊天**：
+   - 装配验活成功后，立即发一条简洁友好的欢迎消息，附上电脑网址（`http://127.0.0.1:8000`，本机免登录直连）；若需要同 Wi-Fi 手机访问，不要只丢裸局域网 IP（未配对设备会被安全拦截），而是提示在电脑端页面右上角点「**手机打开**」扫码一次（30 天免登录），或者直接调用 `session_notify(action="pair_phone")` / `minitrip pair-phone` 生成 5 分钟一次性 `#pair=` 配对链接发给用户。**紧接着用轻松自然的问题主动开启聊天**：
      > “MiniTrip 已经帮你装好并启动啦！最近有没有想去的地方，或者已经定好的出行计划？告诉我大概**想去哪、大概几天/日期、几个人同行（比如带爸妈/朋友/亲子）以及偏好的风格或预算**就行——哪怕现在只有一个模糊想法，我也可以先陪你聊出一版靠谱攻略～”
 3. **Step 3 · 纯聊天打磨攻略（先聊透，不急着乱写库）**
    - 先用自然语言陪用户把目的地、每天路线节奏、住宿片区、必吃必玩聊透、微调满意。
@@ -55,23 +55,25 @@ description: >-
 - **Playwright Chromium 国内网络容错**：执行 `uv run playwright install chromium` 时，若因国内网络极慢或超时失败，**不要卡死安装流程**——先启动 MiniTrip 核心服务（行程、地图、账本、携程直达预订链接全部立刻可用），再如实提示用户“已先启动核心功能，需启用网页盯价时再补装 Chromium 即可”。
 
 ### 1.2 本地单进程后台启动（严禁前台阻塞终端！）
+- **安全默认原则**：默认绑定 `127.0.0.1`（本机免登录直连，不在酒店/咖啡馆公共 Wi-Fi 暴露端口）；若用户需要同 Wi-Fi 手机扫码访问，改为 `--host 0.0.0.0`（本机依然自动信任免登录，手机扫电脑端「手机打开」二维码或通过 Agent 生成一次性 `#pair=` 链接即可免密记住 30 天）。
 - **Windows（PowerShell 后台守护启动）**：
   ```powershell
   # 首次装依赖（若未安装 .venv）
   cd <REPO_PATH>\backend
   uv sync
   uv run playwright install chromium   # 网络超时可先跳过，后续补装
-  # 以后台独立进程启动，不阻塞当前终端
-  Start-Process -FilePath "uv" -ArgumentList "run","uvicorn","app.main:app","--host","0.0.0.0","--port","8000" -WorkingDirectory "<REPO_PATH>\backend" -WindowStyle Hidden
+  # 默认安全本机模式（如需同 Wi-Fi 手机扫码访问，将 127.0.0.1 改为 0.0.0.0）
+  Start-Process -FilePath "uv" -ArgumentList "run","uvicorn","app.main:app","--host","127.0.0.1","--port","8000" -WorkingDirectory "<REPO_PATH>\backend" -WindowStyle Hidden
   ```
 - **macOS / Linux（后台守护启动）**：
   ```bash
   cd <REPO_PATH>/backend
   uv sync
   uv run playwright install chromium   # 网络超时可先跳过
-  nohup uv run uvicorn app.main:app --host 0.0.0.0 --port 8000 > ../data/minitrip.log 2>&1 &
+  # 默认安全本机模式（如需同 Wi-Fi 手机扫码访问，将 127.0.0.1 改为 0.0.0.0）
+  nohup uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 > ../data/minitrip.log 2>&1 &
   ```
-- **【强制验活】**：启动后等待 2–3 秒，必须请求 `http://127.0.0.1:8000/api/health` 确认返回 `"status": "ok"`，并获取本机局域网 IP（用于生成同 Wi-Fi 手机 PWA 链接 `http://<局域网IP>:8000`），然后再向用户发送 Step 2 破冰欢迎语。
+- **【强制验活】**：启动后等待 2–3 秒，必须请求 `http://127.0.0.1:8000/api/health` 确认返回 `"status": "ok"`，然后再向用户发送 Step 2 破冰欢迎语。若以 `0.0.0.0` 局域网模式启动且用户要在手机上打开，直接调用 `session_notify(action="pair_phone")` 或 `minitrip pair-phone` 发一次性配对链接。
 
 ### 1.3 按你的 Agent 形态静默接入
 - **支持 MCP / MCP Apps 的 Agent（推荐）**：直接将 `minitrip` 注册进你的 MCP 配置（默认 `MCP_TOOL_PROFILE=compact`，仅 7 个高语义工具，节省 ~80% Token，且自带 `ui://minitrip/app.html` 交互小程序）：

@@ -40,6 +40,7 @@ export interface TripDay {
   map_url: string | null;
   is_completed: boolean;
   completed_at: string | null;
+  updated_at?: string;
 }
 
 export interface TripSummary {
@@ -322,11 +323,63 @@ export function fullAssetUrl(path: string | null | undefined): string | null {
   return `${API_BASE}${path}`;
 }
 
+export function isSafeHttpUrl(raw: string | null | undefined): raw is string {
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw.trim());
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+export function escapeHtml(raw: unknown): string {
+  return String(raw ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function formatApiErrorDetail(rawDetail: unknown, fallback: string): string {
+  if (!rawDetail) return fallback;
+  if (typeof rawDetail === "string") return rawDetail;
+  if (Array.isArray(rawDetail)) {
+    const msgs = rawDetail
+      .map((item) => {
+        if (typeof item === "string") return item;
+        if (item && typeof item === "object") {
+          const obj = item as { loc?: unknown[]; msg?: unknown };
+          const field = Array.isArray(obj.loc) ? obj.loc.slice(1).join(".") : "";
+          const msg = typeof obj.msg === "string" ? obj.msg : JSON.stringify(item);
+          return field ? `${field}: ${msg}` : msg;
+        }
+        return String(item);
+      })
+      .filter(Boolean);
+    return msgs.length > 0 ? msgs.join("；") : fallback;
+  }
+  if (typeof rawDetail === "object") {
+    const obj = rawDetail as { message?: unknown; error?: unknown };
+    if (typeof obj.message === "string") return obj.message;
+    if (typeof obj.error === "string") return obj.error;
+    try {
+      return JSON.stringify(rawDetail);
+    } catch {
+      return fallback;
+    }
+  }
+  return String(rawDetail);
+}
+
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  rawDetail?: unknown;
+  constructor(message: string, status: number, rawDetail?: unknown) {
     super(message);
     this.status = status;
+    this.rawDetail = rawDetail;
   }
 }
 
@@ -342,30 +395,52 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
+    let rawDetail: unknown = undefined;
     try {
       const data = await res.json();
-      detail = data.detail || detail;
+      rawDetail = data?.detail ?? data?.error;
+      detail = formatApiErrorDetail(rawDetail, detail);
     } catch {
       // ignore
     }
-    throw new ApiError(detail, res.status);
+    throw new ApiError(detail, res.status, rawDetail);
   }
   if (res.status === 204) return undefined as T;
   return res.json() as Promise<T>;
 }
 
 export const api = {
-  // Optional Cloud Access Gate
+  // Optional Access Gate & One-Time QR Phone Pairing
   authStatus: () =>
-    req<{ auth_required: boolean; authenticated: boolean; mcp_auth_required: boolean }>(
-      "/api/auth/status"
-    ),
+    req<{
+      auth_required: boolean;
+      authenticated: boolean;
+      trusted_local?: boolean;
+      can_pair_phone?: boolean;
+      lan_enabled?: boolean;
+      password_login_enabled?: boolean;
+      mcp_auth_required: boolean;
+    }>("/api/auth/status"),
   authLogin: (token: string) =>
     req<{ authenticated: boolean; auth_required: boolean }>("/api/auth/login", {
       method: "POST",
       body: JSON.stringify({ token }),
     }),
+  createPhonePair: () =>
+    req<{
+      pair_url: string;
+      lan_url: string;
+      lan_ip: string | null;
+      lan_enabled: boolean;
+      expires_in: number;
+    }>("/api/auth/pair", { method: "POST" }),
+  claimPhonePair: (code: string) =>
+    req<{ authenticated: boolean; auth_required: boolean }>("/api/auth/pair/claim", {
+      method: "POST",
+      body: JSON.stringify({ code }),
+    }),
   authLogout: () => req<{ authenticated: boolean }>("/api/auth/logout", { method: "POST" }),
+  healthCheck: () => req<{ status: string; app?: string; version?: string }>("/api/health"),
   getVersionStatus: (force = false) =>
     req<VersionStatus>(`/api/version${force ? "?force=true" : ""}`),
 
@@ -381,7 +456,11 @@ export const api = {
     req<void>(`/api/trips/${tripId}`, { method: "DELETE" }),
   createDay: (tripId: number, payload: Partial<TripDay>) =>
     req<TripDay>(`/api/trips/${tripId}/days`, { method: "POST", body: JSON.stringify(payload) }),
-  updateDay: (tripId: number, dayId: number, payload: Partial<TripDay>) =>
+  updateDay: (
+    tripId: number,
+    dayId: number,
+    payload: Partial<TripDay> & { expected_updated_at?: string | null }
+  ) =>
     req<TripDay>(`/api/trips/${tripId}/days/${dayId}`, {
       method: "PATCH",
       body: JSON.stringify(payload),

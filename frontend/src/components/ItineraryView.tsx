@@ -16,9 +16,19 @@ import {
   Heading2,
   CheckSquare,
   List,
+  CloudOff,
+  AlertCircle,
+  RefreshCw,
 } from "lucide-react";
-import { api, TripDay } from "@/lib/api";
+import { api, ApiError, TripDay } from "@/lib/api";
 import { markdownToTiptapHtml, tiptapJsonToMarkdown } from "@/lib/markdownBridge";
+import {
+  enqueuePendingDayEdit,
+  forceOverwritePendingDayEdit,
+  getPendingDayEdit,
+  PendingDayEdit,
+  removePendingDayEdit,
+} from "@/lib/offlineQueue";
 
 const CHECK_SVG = `<svg viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg" class="task-check-icon"><path d="M2.75 7.3L5.6 10.15L11.25 4.25" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
@@ -121,8 +131,12 @@ interface Props {
   tripId: number;
   day: TripDay;
   canDelete: boolean;
+  isOffline?: boolean;
   onRefresh: () => Promise<void>;
   onDeleteDay: (day: TripDay) => Promise<void>;
+  onLocalDayChange?: (dayId: number, patch: { title?: string; content_md?: string }) => void;
+  onPendingQueueChange?: () => void;
+  onAuthExpired?: () => void;
 }
 
 interface FloatingPos {
@@ -134,35 +148,225 @@ export default function ItineraryView({
   tripId,
   day,
   canDelete,
+  isOffline = false,
   onRefresh,
   onDeleteDay,
+  onLocalDayChange,
+  onPendingQueueChange,
+  onAuthExpired,
 }: Props) {
-  const [title, setTitle] = useState(day.title);
-  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved">("idle");
+  const initialDraft = typeof window !== "undefined" ? getPendingDayEdit(tripId, day.id) : null;
+  const [title, setTitle] = useState(initialDraft?.title ?? day.title);
+  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "queued" | "error">(
+    initialDraft
+      ? initialDraft.syncStatus === "conflict" || initialDraft.syncStatus === "failed"
+        ? "error"
+        : "queued"
+      : "idle"
+  );
+  const [saveError, setSaveError] = useState<string | null>(initialDraft?.lastError ?? null);
+  const [draftIssue, setDraftIssue] = useState<PendingDayEdit | null>(
+    initialDraft && (initialDraft.syncStatus === "conflict" || initialDraft.syncStatus === "failed")
+      ? initialDraft
+      : null
+  );
+  const [resolvingIssue, setResolvingIssue] = useState(false);
   const [bubblePos, setBubblePos] = useState<FloatingPos | null>(null);
 
   const canvasWrapRef = useRef<HTMLDivElement | null>(null);
   const titleAreaRef = useRef<HTMLTextAreaElement | null>(null);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingBufferRef = useRef<{
+    tripId: number;
+    dayId: number;
+    baseUpdatedAt: string | null;
+    patch: { title?: string; content_md?: string };
+  } | null>(null);
   const lastDayIdRef = useRef<number>(day.id);
-  const lastSavedMdRef = useRef<string>(day.content_md || "");
+  const dayUpdatedAtRef = useRef<string | null>(day.updated_at ?? null);
+  const lastSavedMdRef = useRef<string>(initialDraft?.content_md ?? day.content_md ?? "");
   const isHydratingRef = useRef<boolean>(false);
 
-  const scheduleAutoSave = (nextPatch: { title?: string; content_md?: string }) => {
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    setSaveState("saving");
-    saveTimerRef.current = setTimeout(async () => {
-      try {
-        if (nextPatch.content_md !== undefined) {
-          lastSavedMdRef.current = nextPatch.content_md;
+  const persistPatch = async (
+    targetTripId: number,
+    targetDayId: number,
+    patch: { title?: string; content_md?: string },
+    baseUpdatedAt: string | null = dayUpdatedAtRef.current
+  ) => {
+    const offlineNow =
+      isOffline || (typeof navigator !== "undefined" && navigator.onLine === false);
+
+    if (offlineNow) {
+      enqueuePendingDayEdit(targetTripId, targetDayId, patch, { baseUpdatedAt });
+      if (patch.content_md !== undefined && targetDayId === lastDayIdRef.current) {
+        lastSavedMdRef.current = patch.content_md;
+      }
+      onPendingQueueChange?.();
+      if (targetDayId === lastDayIdRef.current) {
+        setSaveError(null);
+        setDraftIssue(null);
+        setSaveState("queued");
+      }
+      return;
+    }
+
+    if (targetDayId === lastDayIdRef.current) {
+      setSaveState("saving");
+      setSaveError(null);
+    }
+
+    try {
+      const updated = await api.updateDay(targetTripId, targetDayId, patch);
+      removePendingDayEdit(targetTripId, targetDayId);
+      onPendingQueueChange?.();
+      if (targetDayId === lastDayIdRef.current) {
+        if (updated?.updated_at) {
+          dayUpdatedAtRef.current = updated.updated_at;
         }
-        await api.updateDay(tripId, day.id, nextPatch);
+        if (patch.content_md !== undefined) {
+          lastSavedMdRef.current = patch.content_md;
+        }
+        setSaveError(null);
+        setDraftIssue(null);
         setSaveState("saved");
         setTimeout(() => setSaveState((s) => (s === "saved" ? "idle" : s)), 1400);
-      } catch {
-        setSaveState("idle");
       }
+    } catch (err) {
+      const isNetworkOrServer = !(err instanceof ApiError) || err.status >= 500;
+      const isNotFound = err instanceof ApiError && err.status === 404;
+      const isPermanentClientErr =
+        err instanceof ApiError &&
+        err.status >= 400 &&
+        err.status < 500 &&
+        err.status !== 401 &&
+        err.status !== 404 &&
+        err.status !== 408 &&
+        err.status !== 429;
+
+      if (!isNotFound) {
+        enqueuePendingDayEdit(targetTripId, targetDayId, patch, {
+          baseUpdatedAt,
+          syncStatus: isPermanentClientErr ? "failed" : "pending",
+          lastError: (err as Error).message || null,
+        });
+        onPendingQueueChange?.();
+      }
+      if (err instanceof ApiError && err.status === 401) {
+        onAuthExpired?.();
+        return;
+      }
+      if (targetDayId === lastDayIdRef.current) {
+        if (isNetworkOrServer) {
+          if (patch.content_md !== undefined) {
+            lastSavedMdRef.current = patch.content_md;
+          }
+          setSaveError(null);
+          setDraftIssue(null);
+          setSaveState("queued");
+        } else {
+          setSaveError((err as Error).message || "保存失败，内容已暂存本地");
+          setDraftIssue(getPendingDayEdit(targetTripId, targetDayId));
+          setSaveState("error");
+        }
+      }
+    }
+  };
+
+  const flushBufferedNow = () => {
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const buf = pendingBufferRef.current;
+    if (!buf) return;
+    pendingBufferRef.current = null;
+    void persistPatch(buf.tripId, buf.dayId, buf.patch, buf.baseUpdatedAt);
+  };
+
+  const scheduleAutoSave = (nextPatch: { title?: string; content_md?: string }) => {
+    // Keep parent state and offline cache updated immediately so switching days never loses typing
+    onLocalDayChange?.(day.id, nextPatch);
+
+    const prev = pendingBufferRef.current;
+    if (prev && prev.tripId === tripId && prev.dayId === day.id) {
+      pendingBufferRef.current = {
+        tripId,
+        dayId: day.id,
+        baseUpdatedAt: prev.baseUpdatedAt,
+        patch: { ...prev.patch, ...nextPatch },
+      };
+    } else {
+      if (prev) {
+        // Flush any buffered edit from a previous day before replacing buffer
+        void persistPatch(prev.tripId, prev.dayId, prev.patch, prev.baseUpdatedAt);
+      }
+      pendingBufferRef.current = {
+        tripId,
+        dayId: day.id,
+        baseUpdatedAt: dayUpdatedAtRef.current,
+        patch: { ...nextPatch },
+      };
+    }
+
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    setSaveError(null);
+    setDraftIssue(null);
+    setSaveState(
+      isOffline || (typeof navigator !== "undefined" && navigator.onLine === false)
+        ? "queued"
+        : "saving"
+    );
+
+    saveTimerRef.current = setTimeout(() => {
+      saveTimerRef.current = null;
+      const buf = pendingBufferRef.current;
+      if (!buf) return;
+      pendingBufferRef.current = null;
+      void persistPatch(buf.tripId, buf.dayId, buf.patch, buf.baseUpdatedAt);
     }, 500);
+  };
+
+  const handleRetrySave = async () => {
+    const draft = getPendingDayEdit(tripId, day.id);
+    const patch: { title?: string; content_md?: string } = {
+      title: draft?.title ?? title,
+      content_md:
+        draft?.content_md ?? (editor ? tiptapJsonToMarkdown(editor.getJSON()) : day.content_md),
+    };
+    await persistPatch(tripId, day.id, patch, draft?.baseUpdatedAt ?? dayUpdatedAtRef.current);
+  };
+
+  const handleForceOverwriteConflict = async () => {
+    setResolvingIssue(true);
+    try {
+      await forceOverwritePendingDayEdit(tripId, day.id);
+      setDraftIssue(null);
+      setSaveError(null);
+      setSaveState("saved");
+      onPendingQueueChange?.();
+      await onRefresh();
+    } catch (err) {
+      setSaveError((err as Error).message || "覆盖保存失败");
+      setSaveState("error");
+    } finally {
+      setResolvingIssue(false);
+    }
+  };
+
+  const handleDiscardLocalDraft = async () => {
+    setResolvingIssue(true);
+    try {
+      removePendingDayEdit(tripId, day.id);
+      setDraftIssue(null);
+      setSaveError(null);
+      setSaveState("idle");
+      editor?.commands.blur();
+      lastSavedMdRef.current = "";
+      onPendingQueueChange?.();
+      await onRefresh();
+    } finally {
+      setResolvingIssue(false);
+    }
   };
 
   const editor = useEditor({
@@ -181,7 +385,7 @@ export default function ItineraryView({
         placeholder: "这是一张白纸：让你的 Personal Agent 写入行程，或者直接点击这里输入与微调…",
       }),
     ],
-    content: markdownToTiptapHtml(day.content_md || ""),
+    content: markdownToTiptapHtml(initialDraft?.content_md ?? day.content_md ?? ""),
     onUpdate: ({ editor: ed }) => {
       if (isHydratingRef.current) return;
       const md = tiptapJsonToMarkdown(ed.getJSON());
@@ -210,22 +414,50 @@ export default function ItineraryView({
   });
 
   useEffect(() => {
-    setTitle(day.title);
+    const isDaySwitched = lastDayIdRef.current !== day.id;
+    if (isDaySwitched) {
+      flushBufferedNow();
+    }
+    if (day.updated_at) {
+      dayUpdatedAtRef.current = day.updated_at;
+    }
+
+    const draft = getPendingDayEdit(tripId, day.id);
+    const effectiveTitle = draft?.title ?? day.title;
+    const effectiveMd = draft?.content_md ?? day.content_md ?? "";
+
+    setTitle(effectiveTitle);
+    if (draft && (draft.syncStatus === "conflict" || draft.syncStatus === "failed")) {
+      setDraftIssue(draft);
+      setSaveError(draft.lastError ?? null);
+      setSaveState("error");
+    } else if (!draft) {
+      setDraftIssue(null);
+      if ((saveState === "queued" || saveState === "error") && !pendingBufferRef.current) {
+        setSaveState("idle");
+        setSaveError(null);
+      }
+    } else if (draft && isDaySwitched) {
+      setDraftIssue(null);
+      setSaveState("queued");
+      setSaveError(null);
+    }
+
     if (!editor) return;
 
-    const incomingMd = (day.content_md || "").trim();
-    const isDaySwitched = lastDayIdRef.current !== day.id;
+    const incomingMd = effectiveMd.trim();
     const changedExternally = !editor.isFocused && incomingMd !== lastSavedMdRef.current.trim();
 
     if (isDaySwitched || changedExternally) {
       isHydratingRef.current = true;
-      editor.commands.setContent(markdownToTiptapHtml(day.content_md || ""));
+      editor.commands.setContent(markdownToTiptapHtml(effectiveMd));
       isHydratingRef.current = false;
       lastDayIdRef.current = day.id;
-      lastSavedMdRef.current = day.content_md || "";
+      lastSavedMdRef.current = effectiveMd;
       setBubblePos(null);
     }
-  }, [day.id, day.title, day.content_md, editor]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tripId, day.id, day.title, day.content_md, day.updated_at, editor]);
 
   useEffect(() => {
     if (titleAreaRef.current) {
@@ -235,14 +467,35 @@ export default function ItineraryView({
   }, [title, day.id]);
 
   useEffect(() => {
-    return () => {
-      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    const handlePageHide = () => {
+      const buf = pendingBufferRef.current;
+      if (buf) {
+        enqueuePendingDayEdit(buf.tripId, buf.dayId, buf.patch, {
+          baseUpdatedAt: buf.baseUpdatedAt,
+        });
+      }
     };
+    window.addEventListener("pagehide", handlePageHide);
+    return () => {
+      window.removeEventListener("pagehide", handlePageHide);
+      flushBufferedNow();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleToggleComplete = async () => {
-    await api.toggleDayComplete(tripId, day.id);
-    await onRefresh();
+    try {
+      setSaveError(null);
+      await api.toggleDayComplete(tripId, day.id);
+      await onRefresh();
+    } catch (err) {
+      setSaveError(
+        isOffline || (typeof navigator !== "undefined" && navigator.onLine === false)
+          ? "离线状态暂不支持切换整天完成状态，请联网后再试"
+          : `状态更新失败：${(err as Error).message}`
+      );
+      setSaveState("error");
+    }
   };
 
   return (
@@ -270,6 +523,26 @@ export default function ItineraryView({
           )}
           {saveState === "saved" && (
             <span className="text-[11px] text-[#2F6F5E]">已自动保存</span>
+          )}
+          {saveState === "queued" && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
+              <CloudOff className="h-3 w-3" />
+              已暂存本地 · 联网自动同步
+            </span>
+          )}
+          {saveState === "error" && (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-[#E7C2B0] bg-[#FDF0E9] px-2.5 py-0.5 text-[10px] font-semibold text-[#9A4720]">
+              <AlertCircle className="h-3 w-3 shrink-0" />
+              <span>{saveError || "保存失败（已暂存本地）"}</span>
+              <button
+                type="button"
+                onClick={handleRetrySave}
+                className="inline-flex items-center gap-0.5 underline hover:text-[#6B2D10] cursor-pointer"
+              >
+                <RefreshCw className="h-2.5 w-2.5" />
+                重试
+              </button>
+            </span>
           )}
         </div>
 
@@ -306,6 +579,47 @@ export default function ItineraryView({
           )}
         </div>
       </div>
+
+      {draftIssue && (
+        <div className="mt-4 rounded-xl border border-[#E7C2B0] bg-[#FDF5EF] p-3.5 text-xs text-[#8C3D18] space-y-2">
+          <div className="font-bold">
+            {draftIssue.syncStatus === "conflict"
+              ? "⚠️ 检测到版本冲突：你离线期间电脑端或 Agent 也修改了这一天"
+              : "⚠️ 离线草稿未能同步到服务端（已停止自动重试）"}
+          </div>
+          {draftIssue.lastError && <div className="text-[11px] opacity-90">{draftIssue.lastError}</div>}
+          {draftIssue.syncStatus === "conflict" && draftIssue.serverConflict && (
+            <div className="rounded-lg border border-[#E8DFD1] bg-white/80 p-2.5 text-[11px] text-[#5C4D40]">
+              <div className="font-semibold text-[#2C2621]">
+                服务端最新版标题：{draftIssue.serverConflict.title}
+              </div>
+              <div className="mt-1 line-clamp-3 whitespace-pre-wrap opacity-85">
+                {draftIssue.serverConflict.content_md || "（无正文）"}
+              </div>
+            </div>
+          )}
+          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+            <button
+              type="button"
+              disabled={resolvingIssue}
+              onClick={
+                draftIssue.syncStatus === "conflict" ? handleForceOverwriteConflict : handleRetrySave
+              }
+              className="rounded-lg bg-[#C96A3B] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#B2562A] disabled:opacity-50 cursor-pointer"
+            >
+              {draftIssue.syncStatus === "conflict" ? "保留本机修改（覆盖服务端）" : "重试保存"}
+            </button>
+            <button
+              type="button"
+              disabled={resolvingIssue}
+              onClick={handleDiscardLocalDraft}
+              className="rounded-lg border border-[#DFD3C3] bg-white px-3 py-1.5 text-[11px] font-semibold text-[#5C4D40] hover:bg-[#F3ECE1] disabled:opacity-50 cursor-pointer"
+            >
+              {draftIssue.syncStatus === "conflict" ? "放弃本地草稿（使用服务端最新版）" : "放弃此条草稿"}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Auto-Wrapping Editable Day Title */}
       <textarea

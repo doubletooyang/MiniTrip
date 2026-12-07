@@ -15,6 +15,7 @@ from app.schemas import (
     MemberRenameRequest,
 )
 from app.services.currency import list_supported_currencies, prioritized_currencies
+from app.services.ledger_service import create_expense_record, update_expense_record
 from app.services.split_calc import compute_multi_currency_splits
 
 router = APIRouter(prefix="/api/trips/{trip_id}/expenses", tags=["budget"])
@@ -204,21 +205,10 @@ def create_expense(trip_id: int, payload: ExpenseCreate, db: Session = Depends(g
     trip = db.get(Trip, trip_id)
     if not trip:
         raise HTTPException(status_code=404, detail="Trip not found")
-    data = payload.model_dump()
-    data["currency"] = (data.get("currency") or trip.base_currency or "CNY").upper()
-    if not data.get("split_between"):
-        data["split_between"] = [data.get("paid_by") or "我"]
-    exp = Expense(trip_id=trip_id, **data)
-    db.add(exp)
-
-    existing_members = list(trip.members or ["我"])
-    for m in [exp.paid_by, *(exp.split_between or [])]:
-        if m and m not in existing_members:
-            existing_members.append(m)
-    trip.members = existing_members
-
-    db.commit()
-    db.refresh(exp)
+    try:
+        exp = create_expense_record(db, trip, **payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return _to_read(exp, trip.base_currency)
 
 
@@ -232,13 +222,10 @@ def update_expense(
     exp = db.scalar(select(Expense).where(Expense.id == expense_id, Expense.trip_id == trip_id))
     if not exp:
         raise HTTPException(status_code=404, detail="Expense not found")
-    updates = payload.model_dump(exclude_unset=True)
-    if "currency" in updates and updates["currency"]:
-        updates["currency"] = updates["currency"].upper()
-    for k, v in updates.items():
-        setattr(exp, k, v)
-    db.commit()
-    db.refresh(exp)
+    try:
+        exp = update_expense_record(db, trip, exp, payload.model_dump(exclude_unset=True))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return _to_read(exp, trip.base_currency)
 
 

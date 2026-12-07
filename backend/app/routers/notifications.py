@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -60,11 +61,11 @@ def delete_channel(channel_id: int, db: Session = Depends(get_db)):
 
 
 @router.post("/channels/{channel_id}/test")
-def send_test_notification(channel_id: int, db: Session = Depends(get_db)):
+async def send_test_notification(channel_id: int, db: Session = Depends(get_db)):
     ch = db.get(NotificationChannel, channel_id)
     if not ch:
         raise HTTPException(status_code=404, detail="Notification channel not found")
-    ok, message = test_single_channel(ch)
+    ok, message = await asyncio.to_thread(test_single_channel, ch)
     return {"success": ok, "message": message}
 
 

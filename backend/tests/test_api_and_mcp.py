@@ -13,9 +13,14 @@ from fastapi.testclient import TestClient
 
 TEST_DB = Path(__file__).resolve().parent / ".test_minitrip_v6.db"
 TEST_RECEIPTS = Path(__file__).resolve().parent / ".test_receipts"
+TEST_BRICKS = Path(__file__).resolve().parent / ".test_bricks.json"
 os.environ["DATABASE_PATH"] = str(TEST_DB)
 os.environ["RECEIPTS_DIR"] = str(TEST_RECEIPTS)
+os.environ["BRICKS_CONFIG_PATH"] = str(TEST_BRICKS)
 os.environ["SCHEDULER_ENABLED"] = "false"
+os.environ["BACKEND_HOST"] = "127.0.0.1"
+os.environ["ACCESS_TOKEN"] = ""
+os.environ["MCP_AUTH_TOKEN"] = ""
 
 from app.database import SessionLocal, engine  # noqa: E402
 from app.main import app  # noqa: E402
@@ -40,11 +45,17 @@ import mcp_server  # noqa: E402
 def client():
     if TEST_DB.exists():
         TEST_DB.unlink()
+    if TEST_BRICKS.exists():
+        TEST_BRICKS.unlink()
     with TestClient(app) as c:
         yield c
     engine.dispose()
     if TEST_DB.exists():
         TEST_DB.unlink()
+    for extra in TEST_DB.parent.glob(".test_minitrip_v6.db*"):
+        extra.unlink(missing_ok=True)
+    if TEST_BRICKS.exists():
+        TEST_BRICKS.unlink()
     if TEST_RECEIPTS.exists():
         for f in TEST_RECEIPTS.iterdir():
             f.unlink(missing_ok=True)
@@ -857,7 +868,7 @@ def test_thin_cli_and_stateless_poll_due_with_outbound_webhook(client: TestClien
 
     webhook_calls = []
 
-    def fake_post(url, json=None, headers=None, **kwargs):
+    async def fake_async_post(self, url, json=None, headers=None, **kwargs):
         webhook_calls.append({"url": url, "json": json, "headers": headers})
         return SimpleNamespace(status_code=200)
 
@@ -868,7 +879,7 @@ def test_thin_cli_and_stateless_poll_due_with_outbound_webhook(client: TestClien
         settings.agent_webhook_token = "hook-secret-777"
         with (
             patch("app.services.scheduler.get_provider", return_value=fake_provider),
-            patch("app.services.notifier.httpx.post", side_effect=fake_post),
+            patch("app.services.notifier.httpx.AsyncClient.post", new=fake_async_post),
         ):
             poll_resp = client.post(f"/api/watches/poll-due?trip_id={tid}&force=true")
         assert poll_resp.status_code == 200
@@ -1024,6 +1035,7 @@ def test_isolated_affiliate_deeplinks_egress_and_zero_db_contamination(client: T
         settings.public_base_url = "https://trip.example.com/"
         alert_pwa, _ = build_alert_clickout(raw_trip, "trip", trip_id=1, watch_id=2)
         assert alert_pwa.startswith("https://trip.example.com/?") and "tab=radar" in alert_pwa and "watch=2" in alert_pwa
+        settings.public_base_url = ""
 
         # 4. End-to-end DB isolation + REST/MCP App/MCP Summary/CLI egress verification
         t_created = client.post("/api/trips", json={"title": "CPS 隔离测试", "destination": "Tokyo", "base_currency": "CNY"}).json()
@@ -1199,3 +1211,783 @@ def test_two_tier_version_update_checker_and_mcp_prompting(client: TestClient, c
     finally:
         settings.update_check_enabled = orig_enabled
         reset_update_cache()
+
+
+def test_security_hardening_host_check_local_trust_qr_pairing_and_remote_browser_guard(
+    client: TestClient, tmp_path: Path
+):
+    from app.config import settings
+    from app.main import _build_allowed_hosts
+    from app.models import NotificationChannel
+    from app.services.auth_pairing import clear_all_pair_codes
+
+    orig_host = settings.backend_host
+    orig_access = settings.access_token
+    orig_mcp = settings.mcp_auth_token
+    orig_db_path = settings.database_path
+    orig_allowed = settings.allowed_hosts
+    orig_public = settings.public_base_url
+    orig_remote_login = settings.allow_remote_browser_login
+
+    try:
+        settings.database_path = str(tmp_path / "pair_test.db")
+        clear_all_pair_codes()
+
+        # 1. Global Host header DNS rebinding protection blocks ALL routes (/api/* AND /mcp) with 421 (#1)
+        settings.backend_host = "127.0.0.1"
+        settings.access_token = ""
+        settings.mcp_auth_token = ""
+        settings.public_base_url = ""
+        settings.allowed_hosts = "custom.internal.local"
+        allowed = _build_allowed_hosts()
+        assert "127.0.0.1:*" in allowed and "localhost:*" in allowed and "custom.internal.local" in allowed
+
+        evil_api = client.get("/api/trips", headers={"Host": "evil.attacker.example"})
+        assert evil_api.status_code == 421
+        # Cross-site CSRF state-changing request from evil Origin is rejected with 403
+        evil_csrf = client.post(
+            "/api/auth/pair",
+            headers={"Origin": "https://evil.attacker.example"},
+        )
+        assert evil_csrf.status_code == 403
+        evil_mcp = client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 99, "method": "tools/list", "params": {}},
+            headers={
+                "Host": "evil.attacker.example",
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+            },
+        )
+        assert evil_mcp.status_code == 421
+
+        # Remote network IP (e.g. 192.168.1.88) MUST be blocked EVEN IF BACKEND_HOST wasn't set to 0.0.0.0!
+        remote_even_default = TestClient(app, client=("192.168.1.88", 50004))
+        assert remote_even_default.get("/api/trips").status_code == 401
+        assert remote_even_default.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 101, "method": "tools/list", "params": {}},
+            headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+        ).status_code == 401
+
+        # 2. `-Lan` mode (0.0.0.0 without ACCESS_TOKEN):
+        #    - Direct local 127.0.0.1 is auto-trusted (zero password!)
+        #    - Reverse-proxy headers or PUBLIC_BASE_URL disable local auto-trust!
+        #    - Remote LAN phone is blocked (401) until claiming a 1-time `#pair=` QR code!
+        settings.backend_host = "0.0.0.0"
+        local_client = TestClient(app, client=("127.0.0.1", 50001))
+        phone_client = TestClient(app, client=("192.168.1.88", 50002))
+
+        # Local computer gets zero-login access & can mint a 1-time QR link
+        assert local_client.get("/api/trips").status_code == 200
+        local_st = local_client.get("/api/auth/status").json()
+        assert local_st["authenticated"] is True and local_st["trusted_local"] is True
+        assert local_st["password_login_enabled"] is False and local_st["can_pair_phone"] is True
+
+        # Reverse-proxy forwarding header immediately revokes local auto-trust
+        assert local_client.get("/api/trips", headers={"X-Forwarded-For": "203.0.113.5"}).status_code == 401
+
+        # Setting PUBLIC_BASE_URL immediately revokes local auto-trust
+        settings.public_base_url = "https://trip.example.com"
+        assert local_client.get("/api/trips").status_code == 401
+        settings.public_base_url = ""
+
+        # Unpaired phone on LAN Wi-Fi is blocked on both REST & `/mcp`
+        assert phone_client.get("/api/trips").status_code == 401
+        assert phone_client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 100, "method": "tools/list", "params": {}},
+            headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+        ).status_code == 401
+        assert phone_client.post("/api/auth/pair").status_code == 401
+
+        # Local computer mints 1-time `#pair=<code...>` URL; phone claims it for a 30-day HttpOnly cookie
+        pair_resp = local_client.post("/api/auth/pair")
+        assert pair_resp.status_code == 200
+        pair_data = pair_resp.json()
+        assert "/#pair=" in pair_data["pair_url"]
+        assert pair_data["lan_enabled"] is True and pair_data["expires_in"] == 300
+        pair_code = pair_data["pair_url"].split("#pair=", 1)[1]
+
+        claim_ok = phone_client.post("/api/auth/pair/claim", json={"code": pair_code})
+        assert claim_ok.status_code == 200
+        assert phone_client.get("/api/trips").status_code == 200
+
+        # Single-use: replaying the same pair code on another device MUST fail with 401
+        stranger_client = TestClient(app, client=("192.168.1.99", 50003))
+        assert stranger_client.post("/api/auth/pair/claim", json={"code": pair_code}).status_code == 401
+        assert stranger_client.get("/api/trips").status_code == 401
+
+        # Local Agent can also mint a 1-time `#pair=` link via compact `session_notify(action="pair_phone")`
+        srv_c, _ = mcp_server.build_mcp_server(profile="compact")
+        mcp_pair_res = asyncio.run(srv_c.call_tool("session_notify", {"action": "pair_phone"}))
+        mcp_pair_payload = json.loads(mcp_pair_res.content[0].text)
+        assert "/#pair=" in mcp_pair_payload["pair_url"]
+        mcp_pair_code = mcp_pair_payload["pair_url"].split("#pair=", 1)[1]
+        assert stranger_client.post("/api/auth/pair/claim", json={"code": mcp_pair_code}).status_code == 200
+        assert stranger_client.get("/api/trips").status_code == 200
+
+        # 3. Query string `?token=` is strictly rejected (#9)
+        settings.backend_host = "127.0.0.1"
+        settings.access_token = "strict-header-secret"
+        assert client.get("/api/trips?token=strict-header-secret").status_code == 401
+        assert client.get("/api/trips", headers={"Authorization": "Bearer strict-header-secret"}).status_code == 200
+
+        # 4. Apprise URL scheme whitelist + secret masking on API responses (#10)
+        settings.access_token = ""
+        bad_scheme = client.post(
+            "/api/notifications/channels",
+            json={"name": "Bad", "channel_type": "custom_apprise", "apprise_url": "file:///etc/passwd"},
+        )
+        assert bad_scheme.status_code == 422
+
+        good_ch = client.post(
+            "/api/notifications/channels",
+            json={
+                "name": "TG Secret Test",
+                "channel_type": "telegram",
+                "apprise_url": "tgram://123456:SUPER_SECRET_BOT_TOKEN/987654321",
+            },
+        )
+        assert good_ch.status_code == 201
+        ch_data = good_ch.json()
+        assert "SUPER_SECRET_BOT_TOKEN" not in ch_data["apprise_url"]
+        assert "***" in ch_data["apprise_url"]
+
+        listed = client.get("/api/notifications/channels").json()
+        matched = next(c for c in listed if c["id"] == ch_data["id"])
+        assert "SUPER_SECRET_BOT_TOKEN" not in matched["apprise_url"]
+        assert "***" in matched["apprise_url"]
+
+        # Raw URL stays intact in SQLite so delivery still works
+        with SessionLocal() as db:
+            db_ch = db.get(NotificationChannel, ch_data["id"])
+            assert db_ch is not None and "SUPER_SECRET_BOT_TOKEN" in db_ch.apprise_url
+        client.delete(f"/api/notifications/channels/{ch_data['id']}")
+
+        # 5. Remote HTTP `/mcp` blocks local browser popup unless ALLOW_REMOTE_BROWSER_LOGIN=true (#11)
+        settings.allow_remote_browser_login = False
+        ctx_tok = mcp_server.REMOTE_HTTP_MCP_CONTEXT.set(True)
+        try:
+            blocked = json.loads(asyncio.run(mcp_server.open_platform_login_browser("booking")))
+            assert blocked["status"] == "disabled_on_remote_http"
+        finally:
+            mcp_server.REMOTE_HTTP_MCP_CONTEXT.reset(ctx_tok)
+    finally:
+        clear_all_pair_codes()
+        settings.backend_host = orig_host
+        settings.access_token = orig_access
+        settings.mcp_auth_token = orig_mcp
+        settings.database_path = orig_db_path
+        settings.allowed_hosts = orig_allowed
+        settings.public_base_url = orig_public
+        settings.allow_remote_browser_login = orig_remote_login
+
+
+def test_lossless_sqlite_migration_with_backup_and_user_version(tmp_path: Path):
+    import sqlite3
+    from sqlalchemy import create_engine, inspect, text
+    from app.database import CURRENT_SCHEMA_VERSION, init_db, reset_init_db_cache
+
+    legacy_db = tmp_path / "legacy_v1.db"
+    conn = sqlite3.connect(legacy_db)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE trips (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title VARCHAR(200) NOT NULL,
+                destination VARCHAR(200) DEFAULT '',
+                base_currency VARCHAR(10) DEFAULT 'CNY',
+                total_budget FLOAT DEFAULT 0.0,
+                map_provider VARCHAR(20) DEFAULT 'google',
+                map_url VARCHAR(1000),
+                created_at DATETIME,
+                updated_at DATETIME
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO trips (title, destination, base_currency, total_budget) VALUES (?, ?, ?, ?)",
+            ("珍贵旧行程", "Kyoto", "CNY", 8888.0),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    tmp_engine = create_engine(f"sqlite:///{legacy_db.as_posix()}", future=True)
+    try:
+        reset_init_db_cache()
+        init_db(force=True, bind_engine=tmp_engine)
+
+        # Backup created before ALTER TABLE
+        backups = list(tmp_path.glob("legacy_v1.db.bak.*"))
+        assert len(backups) >= 1
+
+        # Schema version bumped and missing columns added without dropping existing rows
+        cols = {c["name"] for c in inspect(tmp_engine).get_columns("trips")}
+        assert "members" in cols and "local_currency" in cols
+        with tmp_engine.connect() as c:
+            ver = c.execute(text("PRAGMA user_version")).scalar()
+            assert int(ver) == CURRENT_SCHEMA_VERSION
+            rows = c.execute(text("SELECT title, destination, total_budget FROM trips")).fetchall()
+            assert rows == [("珍贵旧行程", "Kyoto", 8888.0)]
+    finally:
+        tmp_engine.dispose()
+        reset_init_db_cache()
+
+
+def test_fx_fail_closed_scheduler_isolation_and_thread_local_proxy(client: TestClient):
+    from app.config import settings
+    from app.providers.base import ProviderResult
+    from app.services.currency import convert_currency
+    from app.services.fx_live import get_live_rate
+
+    # 1. FX fail-closed: never silently fall back to 1:1 on unknown currency (#4)
+    assert convert_currency(10000, "JPY", "CNY") is None
+    assert convert_currency(10000, "JPY", "JPY") == 10000.0
+    assert convert_currency(10000, "JPY", "CNY", rate=0.048) == 480.0
+    unknown_rate, _, unknown_src = get_live_rate("ZZZ", "CNY")
+    assert unknown_rate is None and unknown_src == "unavailable"
+
+    t = client.post("/api/trips", json={"title": "FX与隔离测试", "destination": "Tokyo", "base_currency": "CNY"}).json()
+    tid = t["id"]
+    try:
+        w_fx = client.post(
+            f"/api/trips/{tid}/watches",
+            json={"name": "未知币种测试", "category": "hotel", "provider": "google_hotels", "currency": "CNY"},
+        ).json()
+        fake_bad_fx = AsyncMock()
+        fake_bad_fx.fetch_price.return_value = ProviderResult(
+            price=500.0,
+            currency="ZZZ",
+            source_platform="Booking",
+            platform_code="booking",
+            source_url="https://www.booking.com/hotel/jp/test.html",
+        )
+        with patch("app.services.scheduler.get_provider", return_value=fake_bad_fx):
+            chk = client.post(f"/api/watches/{w_fx['id']}/check").json()
+        assert chk["status"] == "error"
+        assert "汇率" in chk["message"]
+
+        # 2. Scheduler per-watch isolation: a removed/unknown provider must not abort valid siblings (#12)
+        w_broken = client.post(
+            f"/api/trips/{tid}/watches",
+            json={"name": "损坏插件", "category": "hotel", "provider": "generic_web", "currency": "CNY"},
+        ).json()
+        with SessionLocal() as db:
+            db_broken = db.get(PriceWatch, w_broken["id"])
+            assert db_broken is not None
+            db_broken.provider = "nonexistent_provider_xyz"
+            db.commit()
+        w_good = client.post(
+            f"/api/trips/{tid}/watches",
+            json={"name": "正常插件", "category": "hotel", "provider": "google_hotels", "currency": "CNY"},
+        ).json()
+        # Disable w_fx so batch only evaluates w_broken and w_good
+        client.patch(f"/api/watches/{w_fx['id']}", json={"is_active": False})
+
+        fake_good = AsyncMock()
+        fake_good.fetch_price.return_value = ProviderResult(
+            price=999.0,
+            currency="CNY",
+            source_platform="Booking",
+            platform_code="booking",
+            source_url="https://www.booking.com/hotel/jp/good.html",
+        )
+
+        def _selective_provider(pid: str):
+            if pid == "google_hotels":
+                return fake_good
+            raise ValueError(f"Unknown provider: {pid}")
+
+        with patch("app.services.scheduler.get_provider", side_effect=_selective_provider):
+            batch = client.post(f"/api/watches/poll-due?trip_id={tid}&force=true").json()
+        by_id = {r["watch_id"]: r for r in batch["results"]}
+        assert by_id[w_broken["id"]]["status"] == "error"
+        assert by_id[w_good["id"]]["status"] == "ok" and by_id[w_good["id"]]["price"] == 999.0
+    finally:
+        client.delete(f"/api/trips/{tid}")
+
+    # 3. Google Flights proxy must stay thread-local on session, never mutating os.environ (#15)
+    orig_proxy = settings.http_proxy_url
+    orig_env_http = os.environ.get("HTTP_PROXY")
+    orig_env_https = os.environ.get("HTTPS_PROXY")
+    fake_sess = SimpleNamespace(proxies={})
+
+    class _FakeSearchFlights:
+        def __init__(self):
+            self.client = SimpleNamespace(_session=lambda: fake_sess)
+
+        def search(self, filters, **kwargs):
+            return [SimpleNamespace(price=1800.0, currency="CNY", primary_airline_name="ANA", stops=0, legs=[])]
+
+    try:
+        settings.http_proxy_url = "http://127.0.0.1:7899"
+        w_flt = SimpleNamespace(
+            check_in="2027-07-01",
+            check_out=None,
+            currency="CNY",
+            typical_low=None,
+            typical_high=None,
+            extra_params={"adults": 1},
+        )
+        with patch("fli.search.SearchFlights", _FakeSearchFlights):
+            res = asyncio.run(GoogleFlightsProvider()._fetch_via_fli(w_flt, "PVG", "NRT"))
+        assert res.price == 1800.0
+        assert fake_sess.proxies["https"] == "http://127.0.0.1:7899"
+        assert os.environ.get("HTTP_PROXY") == orig_env_http
+        assert os.environ.get("HTTPS_PROXY") == orig_env_https
+    finally:
+        settings.http_proxy_url = orig_proxy
+
+
+def test_penny_exact_aa_split_non_negative_validation_and_mcp_member_sync(client: TestClient):
+    from decimal import Decimal
+    from app.services.split_calc import _allocate_cents_by_weights, compute_multi_currency_splits
+
+    # 1. Exact-cent Hamilton largest-remainder split (#13): 100 / 3 = 33.34 + 33.33 + 33.33
+    alloc = _allocate_cents_by_weights(10000, [("A", Decimal(1)), ("B", Decimal(1)), ("C", Decimal(1))])
+    assert alloc == {"A": 3334, "B": 3333, "C": 3333}
+    assert sum(alloc.values()) == 10000
+
+    tiny = _allocate_cents_by_weights(1, [("A", Decimal(1)), ("B", Decimal(1)), ("C", Decimal(1))])
+    assert sum(tiny.values()) == 1
+
+    exp_obj = SimpleNamespace(
+        amount=100.0,
+        currency="CNY",
+        paid_by="A",
+        split_between=["A", "B", "C"],
+        split_shares=None,
+    )
+    known, by_curr, transfers = compute_multi_currency_splits([exp_obj], ["A", "B", "C"], "CNY")
+    assert known == ["A", "B", "C"]
+    bals = by_curr["CNY"]
+    assert round(sum(b.share for b in bals), 2) == 100.0
+    assert round(sum(b.net for b in bals), 2) == 0.0
+    assert round(sum(t.amount for t in transfers), 2) == 66.66
+
+    # 2. Negative custom split_shares rejected with 422 (#13) & MCP auto-syncs members (#14)
+    t = client.post("/api/trips", json={"title": "AA精度与成员同步测试", "base_currency": "CNY", "members": ["我"]}).json()
+    tid = t["id"]
+    try:
+        bad_exp = client.post(
+            f"/api/trips/{tid}/expenses",
+            json={
+                "title": "负数分摊测试",
+                "amount": 100,
+                "currency": "CNY",
+                "paid_by": "我",
+                "split_shares": {"我": -20, "旅伴A": 120},
+            },
+        )
+        assert bad_exp.status_code == 422
+
+        mcp_res = json.loads(
+            mcp_server.add_expense(
+                trip_id=tid,
+                title="新成员买水",
+                amount=100,
+                currency="CNY",
+                paid_by="新旅伴X",
+                split_between=["我", "新旅伴X", "新旅伴Y"],
+            )
+        )
+        assert mcp_res["id"] > 0
+        trip_after = client.get(f"/api/trips/{tid}").json()
+        assert {"我", "新旅伴X", "新旅伴Y"}.issubset(set(trip_after["members"]))
+    finally:
+        client.delete(f"/api/trips/{tid}")
+
+
+def test_ssrf_url_guard_redirect_validation_and_browser_profile_isolation(client: TestClient):
+    from app.providers.generic_web import GenericWebPriceProvider, render_html_with_playwright
+    from app.services.url_guard import (
+        UnsafeUrlError,
+        is_authenticated_ota_url,
+        safe_http_get,
+        validate_outbound_url,
+    )
+
+    # 1. Direct scheme, loopback, LAN, IPv6 loopback, and cloud metadata blocks (#2)
+    for bad_url in (
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "ftp://example.com/file",
+        "http://127.0.0.1:8000/api/trips",
+        "http://[::1]:8000/api/trips",
+        "http://localhost:8000/api/health",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://192.168.1.1/admin",
+        "http://10.0.0.5/internal",
+        "http://metadata.google.internal/computeMetadata/v1/",
+    ):
+        with pytest.raises(UnsafeUrlError):
+            validate_outbound_url(bad_url)
+
+    # 2. DNS rebinding to loopback / private IP is blocked
+    fake_dns_private = [(2, 1, 6, "", ("127.0.0.1", 80))]
+    with patch("app.services.url_guard.socket.getaddrinfo", return_value=fake_dns_private):
+        with pytest.raises(UnsafeUrlError):
+            validate_outbound_url("https://rebind.attacker.example/secret")
+
+    # 3. Redirect hop to cloud metadata is blocked BEFORE hop 2 executes
+    fake_dns_public = [(2, 1, 6, "", ("93.184.216.34", 443))]
+    requested_urls: list[str] = []
+
+    async def fake_async_get(self, url, **kwargs):
+        requested_urls.append(str(url))
+        return SimpleNamespace(
+            status_code=302,
+            headers={"location": "http://169.254.169.254/latest/meta-data/"},
+            text="",
+        )
+
+    with (
+        patch("app.services.url_guard.socket.getaddrinfo", return_value=fake_dns_public),
+        patch("app.services.url_guard.httpx.AsyncClient.get", new=fake_async_get),
+    ):
+        with pytest.raises(UnsafeUrlError):
+            asyncio.run(safe_http_get("https://public.example.com/start", headers={}))
+    assert requested_urls == ["https://public.example.com/start"]
+
+    # 4. GenericWebPriceProvider NEVER falls back to Playwright on UnsafeUrlError
+    bad_watch = SimpleNamespace(
+        target_url="http://169.254.169.254/latest/meta-data/",
+        selector_hint=None,
+        currency="CNY",
+        typical_low=None,
+        typical_high=None,
+        extra_params={},
+    )
+    pw_mock = AsyncMock()
+    with patch("app.providers.generic_web.render_html_with_playwright", new=pw_mock):
+        with pytest.raises(UnsafeUrlError):
+            asyncio.run(GenericWebPriceProvider().fetch_price(bad_watch))
+    assert pw_mock.await_count == 0
+
+    # 5. REST & MCP watch creation reject non-http(s) schemes immediately
+    t = client.post("/api/trips", json={"title": "SSRF创建拦截测试", "base_currency": "CNY"}).json()
+    tid = t["id"]
+    try:
+        bad_rest = client.post(
+            f"/api/trips/{tid}/watches",
+            json={"name": "本地文件测试", "provider": "generic_web", "target_url": "file:///etc/passwd"},
+        )
+        assert bad_rest.status_code == 422
+
+        bad_mcp = json.loads(
+            mcp_server.add_availability_watch(
+                trip_id=tid,
+                name="MCP文件协议拦截",
+                target_url="file:///etc/passwd",
+            )
+        )
+        assert "error" in bad_mcp
+    finally:
+        client.delete(f"/api/trips/{tid}")
+
+    # 6. Browser profile isolation: non-OTA sites use ephemeral guest context; OTA sites keep persistent profile
+    assert is_authenticated_ota_url("https://www.booking.com/hotel/jp/test.html") is True
+    assert is_authenticated_ota_url("https://hotels.ctrip.com/hotels/detail/?hotelId=1") is True
+    assert is_authenticated_ota_url("https://www.tablecheck.com/en/shops/ginza-sushi/reserve") is False
+
+    fake_page = RenderedPage(key="target", url="https://www.tablecheck.com/", status=200, html="<p>ok</p>", visible_text="ok")
+    ephemeral_mock = AsyncMock(return_value={"target": fake_page})
+    persistent_mock = AsyncMock(return_value={"target": fake_page})
+
+    with (
+        patch("app.services.url_guard.socket.getaddrinfo", return_value=fake_dns_public),
+        patch("app.providers.generic_web.render_urls_in_ephemeral_browser", new=ephemeral_mock),
+        patch("app.providers.generic_web.render_urls_in_persistent_browser", new=persistent_mock),
+    ):
+        # Non-OTA restaurant defaults to clean cookie-free ephemeral browser
+        asyncio.run(render_html_with_playwright("https://www.tablecheck.com/en/shops/ginza-sushi/reserve"))
+        assert ephemeral_mock.await_count == 1
+        assert persistent_mock.await_count == 0
+
+        # Trusted OTA uses persistent logged-in profile for member/Genius rates
+        asyncio.run(render_html_with_playwright("https://www.booking.com/hotel/jp/test.html"))
+        assert ephemeral_mock.await_count == 1
+        assert persistent_mock.await_count == 1
+
+        # Explicit opt-in allows a login-required non-OTA site to use persistent profile
+        asyncio.run(
+            render_html_with_playwright(
+                "https://www.tablecheck.com/en/shops/ginza-sushi/reserve",
+                use_persistent_profile=True,
+            )
+        )
+        assert persistent_mock.await_count == 2
+
+
+def test_wal_backup_auto_migration_all_columns_nan_guard_rollback_and_day_conflict(
+    client: TestClient, tmp_path: Path
+):
+    import sqlite3
+    from pydantic import ValidationError
+    from sqlalchemy import create_engine, inspect, text
+    from app.database import init_db, reset_init_db_cache
+    from app.schemas import ExpenseCreate
+    from app.services.ledger_service import create_expense_record
+    from app.services.split_calc import compute_multi_currency_splits
+
+    # 1. WAL-consistent backup + full auto-reflection migration of ALL missing model columns
+    legacy_db = tmp_path / "legacy_wal.db"
+    conn = sqlite3.connect(legacy_db)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute(
+            """
+            CREATE TABLE trips (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title VARCHAR(200) NOT NULL,
+                destination VARCHAR(120) DEFAULT '',
+                base_currency VARCHAR(10) DEFAULT 'CNY',
+                total_budget FLOAT DEFAULT 0.0
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE expenses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                trip_id INTEGER NOT NULL,
+                title VARCHAR(200) NOT NULL,
+                amount FLOAT NOT NULL
+            )
+            """
+        )
+        conn.execute("INSERT INTO trips (title, destination) VALUES ('WAL未刷盘行程', 'Sapporo')")
+        conn.execute("INSERT INTO expenses (trip_id, title, amount) VALUES (1, '拉面', 120.0)")
+        conn.commit()
+    finally:
+        conn.close()
+
+    tmp_engine = create_engine(f"sqlite:///{legacy_db.as_posix()}", future=True)
+    try:
+        reset_init_db_cache()
+        init_db(force=True, bind_engine=tmp_engine)
+
+        # Backup must contain WAL-committed data cleanly
+        backups = list(tmp_path.glob("legacy_wal.db.bak.*"))
+        assert len(backups) >= 1
+        bak_conn = sqlite3.connect(backups[0])
+        try:
+            assert bak_conn.execute("SELECT title FROM trips").fetchall() == [("WAL未刷盘行程",)]
+        finally:
+            bak_conn.close()
+
+        # ALL missing columns across BOTH trips and expenses were auto-reflected and added
+        trip_cols = {c["name"] for c in inspect(tmp_engine).get_columns("trips")}
+        exp_cols = {c["name"] for c in inspect(tmp_engine).get_columns("expenses")}
+        assert {"summary_md", "map_provider", "map_url", "members", "local_currency"}.issubset(trip_cols)
+        assert {"split_between", "split_shares", "receipt_id", "is_booked", "paid_by"}.issubset(exp_cols)
+    finally:
+        tmp_engine.dispose()
+        reset_init_db_cache()
+
+    # 2. NaN / Inf strictly rejected in schemas & ledger_service; split_calc safely ignores dirty legacy NaN
+    with pytest.raises(ValidationError):
+        ExpenseCreate(title="NaN金额", amount=float("nan"))
+    with pytest.raises(ValidationError):
+        ExpenseCreate(title="Inf金额", amount=float("inf"))
+    with pytest.raises(ValidationError):
+        ExpenseCreate(title="NaN份额", amount=100.0, split_shares={"我": float("nan")})
+
+    dirty_exp = SimpleNamespace(
+        amount=float("nan"),
+        currency="CNY",
+        paid_by="我",
+        split_between=["我", "旅伴A"],
+        split_shares={"我": float("inf"), "旅伴A": float("nan")},
+    )
+    _, by_curr, xfers = compute_multi_currency_splits([dirty_exp], ["我", "旅伴A"], "CNY")
+    assert by_curr["CNY"][0].paid == 0.0 and xfers == []
+
+    t = client.post("/api/trips", json={"title": "冲突与NaN测试", "base_currency": "CNY"}).json()
+    tid = t["id"]
+    did = t["days"][0]["id"]
+    try:
+        with SessionLocal() as db:
+            trip_obj = db.get(__import__("app.models", fromlist=["Trip"]).Trip, tid)
+            with pytest.raises(ValueError):
+                create_expense_record(db, trip_obj, title="NaN直接写入", amount=float("nan"))
+
+        # 3. Optimistic lock `expected_updated_at`: stale offline draft gets 409 Conflict with server snapshot
+        ok_upd = client.patch(
+            f"/api/trips/{tid}/days/{did}",
+            json={"title": "Day 1｜服务端新版", "content_md": "- [ ] 服务端最新内容"},
+        )
+        assert ok_upd.status_code == 200
+
+        conflict_resp = client.patch(
+            f"/api/trips/{tid}/days/{did}",
+            json={
+                "title": "Day 1｜手机旧草稿",
+                "content_md": "- [ ] 手机离线修改",
+                "expected_updated_at": "2020-01-01T00:00:00Z",
+            },
+        )
+        assert conflict_resp.status_code == 409
+        cdet = conflict_resp.json()["detail"]
+        assert cdet["code"] == "day_conflict"
+        assert cdet["server_day"]["title"] == "Day 1｜服务端新版"
+
+        # Force overwrite (omitting expected_updated_at) succeeds cleanly
+        force_resp = client.patch(
+            f"/api/trips/{tid}/days/{did}",
+            json={"title": "Day 1｜强制覆盖版"},
+        )
+        assert force_resp.status_code == 200 and force_resp.json()["title"] == "Day 1｜强制覆盖版"
+
+        # 4. Scheduler batch rollback isolation: a failed DB commit on watch #1 must NOT poison watch #2
+        w1 = client.post(
+            f"/api/trips/{tid}/watches",
+            json={"name": "DB异常监控1", "category": "hotel", "provider": "google_hotels", "currency": "CNY"},
+        ).json()
+        w2 = client.post(
+            f"/api/trips/{tid}/watches",
+            json={"name": "正常监控2", "category": "hotel", "provider": "google_hotels", "currency": "CNY"},
+        ).json()
+
+        call_idx = 0
+
+        async def _flaky_run_price_check(db, watch):
+            nonlocal call_idx
+            call_idx += 1
+            if watch.id == w1["id"]:
+                # Force a genuine SQLAlchemy transaction failure (duplicate PK) leaving session dirty
+                from app.models import Trip as _TripModel
+
+                db.add(_TripModel(id=tid, title="dup-pk-boom"))
+                db.commit()  # raises IntegrityError -> requires db.rollback()!
+            watch.status = "ok"
+            watch.last_price = 777.0
+            db.commit()
+            return {"watch_id": watch.id, "status": "ok", "price": 777.0, "currency": "CNY"}
+
+        with patch("app.services.scheduler.run_price_check", side_effect=_flaky_run_price_check):
+            batch_rb = client.post(f"/api/watches/poll-due?trip_id={tid}&force=true").json()
+        rb_by_id = {r["watch_id"]: r for r in batch_rb["results"]}
+        assert rb_by_id[w1["id"]]["status"] == "error"
+        assert rb_by_id[w2["id"]]["status"] == "ok" and rb_by_id[w2["id"]]["price"] == 777.0
+    finally:
+        client.delete(f"/api/trips/{tid}")
+
+
+def test_ssrf_playwright_302_proxy_dns_google_hotels_isolation_and_regex_timeout():
+    import socket
+    import time
+    from app.providers.generic_web import _safe_user_regex_search
+    from app.services.browser_session import _guard_playwright_route
+    from app.services.url_guard import UnsafeUrlError, validate_outbound_url
+
+    # 1. Playwright route guard inspects 302 Location BEFORE Chromium follows it
+    aborted_reasons: list[str] = []
+    fulfilled = False
+
+    class _FakeRoute:
+        def __init__(self, url: str):
+            self.request = SimpleNamespace(url=url, is_navigation_request=lambda: True)
+
+        async def fetch(self, max_redirects: int = 0):
+            assert max_redirects == 0
+            return SimpleNamespace(
+                status=302,
+                headers={"Location": "http://169.254.169.254/latest/meta-data/"},
+            )
+
+        async def abort(self, reason: str = "failed"):
+            aborted_reasons.append(reason)
+
+        async def fulfill(self, **kwargs):
+            nonlocal fulfilled
+            fulfilled = True
+
+        async def continue_(self):
+            pass
+
+    fake_dns_public = [(2, 1, 6, "", ("93.184.216.34", 443))]
+    with patch("app.services.url_guard.socket.getaddrinfo", return_value=fake_dns_public):
+        asyncio.run(
+            _guard_playwright_route(
+                _FakeRoute("https://public.example.com/redirect-to-meta"),
+                has_proxy=False,
+                host_cache={},
+            )
+        )
+    assert aborted_reasons == ["blockedbyclient"] and fulfilled is False
+
+    # 2. Proxy mode DNS failure blocks unknown internal-looking hostnames, allows trusted OTA only
+    with patch("app.services.url_guard.socket.getaddrinfo", side_effect=socket.gaierror("not found")):
+        with pytest.raises(UnsafeUrlError):
+            validate_outbound_url("https://secret.proxy-internal.corp/admin", has_proxy=True)
+        assert (
+            validate_outbound_url("https://www.booking.com/hotel/jp/test.html", has_proxy=True)
+            == "https://www.booking.com/hotel/jp/test.html"
+        )
+
+    # 3. GoogleHotelsProvider splits OTA vs non-OTA URLs into persistent vs ephemeral browsers
+    persistent_calls: list[list[tuple[str, str]]] = []
+    ephemeral_calls: list[list[tuple[str, str]]] = []
+
+    async def _fake_pers(targets, **kwargs):
+        persistent_calls.append(list(targets))
+        return {
+            k: RenderedPage(
+                key=k,
+                url=u,
+                final_url=u,
+                status=200,
+                html='<table id="hprt-table"><tbody><tr class="js-rt-block-row"><td><a class="hprt-roomtype-icon-link">Queen</a></td><td><span class="bui-price-display__value">8,500元</span></td></tr></tbody></table>',
+                visible_text="8,500元",
+            )
+            for k, u in targets
+        }
+
+    async def _fake_ephem(targets, **kwargs):
+        ephemeral_calls.append(list(targets))
+        return {
+            k: RenderedPage(key=k, url=u, final_url=u, status=200, html="<p>¥9,000</p>", visible_text="¥9,000")
+            for k, u in targets
+        }
+
+    w_mixed = SimpleNamespace(
+        name="Mixed Hotel Test",
+        city_or_route="Tokyo",
+        check_in="2027-04-01",
+        check_out="2027-04-03",
+        target_url="https://www.booking.com/hotel/jp/x.html",
+        selector_hint=None,
+        currency="CNY",
+        typical_low=None,
+        typical_high=None,
+        extra_params={
+            "adults": 2,
+            "rooms": 1,
+            "sources": [
+                {"platform": "booking", "url": "https://www.booking.com/hotel/jp/x.html"},
+                {"platform": "official", "url": "https://third-party-hotel.example/room"},
+            ],
+        },
+    )
+    with (
+        patch("app.providers.google_hotels.render_urls_in_persistent_browser", side_effect=_fake_pers),
+        patch("app.providers.google_hotels.render_urls_in_ephemeral_browser", side_effect=_fake_ephem),
+    ):
+        res_mixed = asyncio.run(GoogleHotelsProvider().fetch_price(w_mixed))
+    assert res_mixed.price == 8500.0
+    assert len(persistent_calls) == 1 and all("booking.com" in u for _, u in persistent_calls[0])
+    assert len(ephemeral_calls) == 1 and all("third-party-hotel.example" in u for _, u in ephemeral_calls[0])
+
+    # 4. User regex hard timeout stops ReDoS catastrophic backtracking cleanly
+    m_ok = _safe_user_regex_search(r"¥([0-9,]+)", "标准房型价格 ¥1,280 元")
+    assert m_ok is not None and m_ok.group(1) == "1,280"
+
+    t0 = time.monotonic()
+    with pytest.raises(ValueError, match="超时"):
+        _safe_user_regex_search(r"^(a|aa)+$", "a" * 45 + "!", timeout_seconds=0.1)
+    assert time.monotonic() - t0 < 1.5

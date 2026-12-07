@@ -108,11 +108,20 @@ def list_supported_currencies() -> list[str]:
     return list(SUPPORTED_CURRENCIES)
 
 
-def convert_currency(amount: float, from_currency: str, to_currency: str = "CNY", rate: float | None = None) -> float:
+def convert_currency(
+    amount: float,
+    from_currency: str,
+    to_currency: str = "CNY",
+    rate: float | None = None,
+) -> float | None:
+    """Convert `amount` between ISO currencies.
+    Returns `None` when converting across distinct currencies without a valid positive FX rate
+    (never silently pretends 10,000 JPY == 10,000 CNY).
+    """
     src = normalize_currency_code(from_currency) or "CNY"
     dst = normalize_currency_code(to_currency) or "CNY"
     if src == dst:
         return round(amount, 2)
     if rate is not None and rate > 0:
         return round(amount * rate, 2)
-    return round(amount, 2)
+    return None

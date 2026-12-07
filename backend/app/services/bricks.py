@@ -4,7 +4,7 @@ import copy
 import json
 from typing import Any
 
-from app.config import settings
+from app.config import ROOT_DIR, settings
 
 
 DEFAULT_BRICKS_CONFIG: dict[str, Any] = {
@@ -54,7 +54,12 @@ def _deep_merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
 def load_bricks_config() -> dict[str, Any]:
     path = settings.resolved_bricks_config_path
     if not path.exists():
-        return copy.deepcopy(DEFAULT_BRICKS_CONFIG)
+        # Fall back to repo-root template `bricks.json` when using a custom writable data path (e.g. Docker `/data/bricks.json`)
+        fallback = ROOT_DIR / "bricks.json"
+        if fallback != path and fallback.exists():
+            path = fallback
+        else:
+            return copy.deepcopy(DEFAULT_BRICKS_CONFIG)
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(raw, dict):

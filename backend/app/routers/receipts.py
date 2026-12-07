@@ -12,6 +12,7 @@ from app.database import get_db
 from app.models import Expense, ReceiptPhoto, Trip
 from app.schemas import ExpenseRead, ReceiptConvertRequest, ReceiptPhotoRead
 from app.services.currency import convert_currency
+from app.services.ledger_service import convert_receipt_record, get_trip_and_receipt
 
 router = APIRouter(tags=["receipts"])
 
@@ -120,38 +121,18 @@ def convert_receipt_to_expense(
     payload: ReceiptConvertRequest,
     db: Session = Depends(get_db),
 ):
-    trip = db.get(Trip, trip_id)
+    trip, receipt = get_trip_and_receipt(db, trip_id, receipt_id)
     if not trip:
         raise HTTPException(status_code=404, detail="Trip not found")
-    receipt = db.scalar(
-        select(ReceiptPhoto).where(ReceiptPhoto.id == receipt_id, ReceiptPhoto.trip_id == trip_id)
-    )
     if not receipt:
         raise HTTPException(status_code=404, detail="Receipt not found")
 
-    exp = Expense(
-        trip_id=trip_id,
-        day_number=payload.day_number if payload.day_number is not None else receipt.day_number,
-        category=payload.category,
-        title=payload.title,
-        amount=payload.amount,
-        currency=payload.currency.upper(),
-        paid_by=payload.paid_by or receipt.uploaded_by or "我",
-        split_between=payload.split_between or [payload.paid_by or "我"],
-        split_shares=payload.split_shares or {},
-        is_booked=payload.is_booked,
-        receipt_id=receipt.id,
-        notes=payload.notes or receipt.note,
-    )
-    db.add(exp)
-    db.flush()
+    try:
+        exp = convert_receipt_record(db, trip, receipt, **payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    receipt.status = "processed"
-    receipt.expense_id = exp.id
-    receipt.ai_summary = payload.ai_summary or f"{exp.title} · {exp.amount} {exp.currency}"
-    db.commit()
-    db.refresh(exp)
-
+    converted = convert_currency(exp.amount, exp.currency, trip.base_currency)
     return ExpenseRead(
         id=exp.id,
         trip_id=exp.trip_id,
@@ -168,7 +149,7 @@ def convert_receipt_to_expense(
         receipt_image_url=f"/api/receipts/{receipt.id}/image",
         notes=exp.notes,
         created_at=exp.created_at,
-        amount_in_base=convert_currency(exp.amount, exp.currency, trip.base_currency),
+        amount_in_base=converted if converted is not None else 0.0,
     )
 
 

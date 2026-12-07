@@ -2,7 +2,7 @@
 
 import React, { useEffect, useMemo, useState } from "react";
 import { ExternalLink, Map as MapIcon, Navigation, Check, Link2, Trash2 } from "lucide-react";
-import { api, MapProvider, TripDay, TripDetail } from "@/lib/api";
+import { api, isSafeHttpUrl, MapProvider, TripDay, TripDetail } from "@/lib/api";
 
 interface Props {
   trip: TripDetail;
@@ -49,12 +49,28 @@ function detectProviderFromUrl(url: string): MapProvider | null {
 }
 
 function buildEmbedUrl(provider: MapProvider, url: string | null): string | null {
-  if (!url) return null;
+  if (!url || !isSafeHttpUrl(url)) return null;
   const trimmed = url.trim();
   if (provider === "google") {
-    const mid = trimmed.match(/[?&]mid=([A-Za-z0-9_-]+)/);
-    if (mid) return `https://www.google.com/maps/d/embed?mid=${mid[1]}`;
-    if (trimmed.includes("/maps/embed")) return trimmed;
+    try {
+      const parsed = new URL(trimmed);
+      const host = parsed.hostname.toLowerCase();
+      const isGoogleMapsHost =
+        host === "www.google.com" ||
+        host === "google.com" ||
+        host === "maps.google.com" ||
+        host.endsWith(".google.com");
+      if (!isGoogleMapsHost) return null;
+      const mid = parsed.searchParams.get("mid");
+      if (mid && /^[A-Za-z0-9_-]+$/.test(mid)) {
+        return `https://www.google.com/maps/d/embed?mid=${mid}`;
+      }
+      if (parsed.pathname.startsWith("/maps/embed")) {
+        return trimmed;
+      }
+    } catch {
+      return null;
+    }
   }
   return null;
 }
@@ -229,24 +245,28 @@ export default function MapPanel({ trip, activeDayNumber, onRefresh }: Props) {
                 {scopeDay === null || isInheritingTripMap ? "总行程" : `Day ${scopeDay}`} ·{" "}
                 {currentProviderMeta.label}
               </span>
-              <a
-                href={effectiveUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1 font-semibold text-[#2F6F5E] hover:underline"
-              >
-                在 {currentProviderMeta.label} 中打开
-                <ExternalLink className="h-3.5 w-3.5" />
-              </a>
+              {isSafeHttpUrl(effectiveUrl) && (
+                <a
+                  href={effectiveUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-semibold text-[#2F6F5E] hover:underline"
+                >
+                  在 {currentProviderMeta.label} 中打开
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </a>
+              )}
             </div>
             <iframe
               src={embedUrl}
               className="h-[540px] w-full border-0"
               loading="lazy"
+              sandbox="allow-scripts allow-same-origin allow-popups"
+              referrerPolicy="no-referrer"
               title="Trip Map"
             />
           </div>
-        ) : effectiveUrl ? (
+        ) : isSafeHttpUrl(effectiveUrl) ? (
           <div className="flex flex-col items-center justify-center px-6 py-16 text-center">
             <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-[#FBF8F3] border border-[#E8DFD1]">
               <Navigation className="h-6 w-6 text-[#C96A3B]" />
@@ -262,7 +282,7 @@ export default function MapPanel({ trip, activeDayNumber, onRefresh }: Props) {
             <a
               href={effectiveUrl}
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className={`mt-5 inline-flex items-center gap-2 rounded-xl px-5 py-2.5 text-xs font-semibold shadow-xs transition hover:opacity-90 ${currentProviderMeta.accent}`}
             >
               打开 {currentProviderMeta.label}

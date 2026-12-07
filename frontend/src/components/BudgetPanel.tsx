@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import * as echarts from "echarts";
+import { echarts } from "@/lib/echartsSlim";
 import {
   Plus,
   Trash2,
@@ -20,6 +20,7 @@ import {
 import {
   api,
   BudgetSummary,
+  escapeHtml,
   Expense,
   fullAssetUrl,
   ReceiptPhoto,
@@ -224,6 +225,16 @@ export default function BudgetPanel({
   // Inline editable total budget
   const [editingBudget, setEditingBudget] = useState(false);
   const [budgetInput, setBudgetInput] = useState(String(summary?.total_budget ?? 0));
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const runSafeWrite = async (fn: () => Promise<void>) => {
+    setActionError(null);
+    try {
+      await fn();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "操作失败，请稍后重试");
+    }
+  };
 
   // Member add & click-to-rename inline
   const [newMemberName, setNewMemberName] = useState("");
@@ -300,7 +311,11 @@ export default function BudgetPanel({
 
     const chart = echarts.init(pieRef.current);
     chart.setOption({
-      tooltip: { trigger: "item", formatter: `{b}: {c} ${chartCurr} ({d}%)` },
+      tooltip: {
+        trigger: "item",
+        formatter: (p: { name?: string; value?: number; percent?: number }) =>
+          `${escapeHtml(p?.name)}: ${escapeHtml(p?.value)} ${escapeHtml(chartCurr)} (${escapeHtml(p?.percent)}%)`,
+      },
       color: ["#C96A3B", "#2F6F5E", "#E09F3E", "#3B6FB6", "#9E6B52", "#6A8D73", "#A89B8D"],
       series: [
         {
@@ -433,36 +448,47 @@ export default function BudgetPanel({
 
   const handleSaveTotalBudget = async () => {
     const val = Number(budgetInput);
-    if (Number.isNaN(val) || val < 0) return;
-    await api.updateTrip(tripId, { total_budget: val });
-    setEditingBudget(false);
-    await onRefresh();
+    if (Number.isNaN(val) || val < 0) {
+      setActionError("预算金额不能为负数");
+      return;
+    }
+    await runSafeWrite(async () => {
+      await api.updateTrip(tripId, { total_budget: val });
+      setEditingBudget(false);
+      await onRefresh();
+    });
   };
 
   const handleAddMember = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = newMemberName.trim();
     if (!trimmed) return;
-    const next = Array.from(new Set([...allMembers, trimmed]));
-    await api.updateTrip(tripId, { members: next });
-    setNewMemberName("");
-    setShowAddMember(false);
-    await onRefresh();
+    await runSafeWrite(async () => {
+      const next = Array.from(new Set([...allMembers, trimmed]));
+      await api.updateTrip(tripId, { members: next });
+      setNewMemberName("");
+      setShowAddMember(false);
+      await onRefresh();
+    });
   };
 
   const handleCommitRename = async (oldName: string) => {
     const nextName = renameDraft.trim();
     setRenamingMember(null);
     if (!nextName || nextName === oldName) return;
-    await api.renameMember(tripId, oldName, nextName);
-    await onRefresh();
+    await runSafeWrite(async () => {
+      await api.renameMember(tripId, oldName, nextName);
+      await onRefresh();
+    });
   };
 
   const handleRemoveMember = async (name: string) => {
     if (allMembers.length <= 1) return;
-    const next = allMembers.filter((m) => m !== name);
-    await api.updateTrip(tripId, { members: next });
-    await onRefresh();
+    await runSafeWrite(async () => {
+      const next = allMembers.filter((m) => m !== name);
+      await api.updateTrip(tripId, { members: next });
+      await onRefresh();
+    });
   };
 
   const handleAddExpense = async (e: React.FormEvent) => {
@@ -477,21 +503,23 @@ export default function BudgetPanel({
       form.convertedBaseVal,
       form.notes
     );
-    await api.createExpense(tripId, {
-      title: form.title.trim(),
-      category: form.category,
-      day_number: form.day_number || null,
-      amount: resolved.amount,
-      currency: resolved.currency,
-      paid_by: form.paid_by,
-      split_between: form.split_between.length ? form.split_between : [form.paid_by],
-      is_booked: form.is_booked,
-      notes: resolved.notes,
+    await runSafeWrite(async () => {
+      await api.createExpense(tripId, {
+        title: form.title.trim(),
+        category: form.category,
+        day_number: form.day_number || null,
+        amount: resolved.amount,
+        currency: resolved.currency,
+        paid_by: form.paid_by,
+        split_between: form.split_between.length ? form.split_between : [form.paid_by],
+        is_booked: form.is_booked,
+        notes: resolved.notes,
+      });
+      setForm({ ...form, title: "", amount: "", rateVal: "", convertedBaseVal: "", notes: "" });
+      setAddCustomCurrMode(false);
+      setShowAddExpense(false);
+      await onRefresh();
     });
-    setForm({ ...form, title: "", amount: "", rateVal: "", convertedBaseVal: "", notes: "" });
-    setAddCustomCurrMode(false);
-    setShowAddExpense(false);
-    await onRefresh();
   };
 
   const openEditModal = (exp: Expense) => {
@@ -525,24 +553,27 @@ export default function BudgetPanel({
       editDraft.convertedBaseVal,
       editDraft.notes
     );
-    await api.updateExpense(tripId, editingExp.id, {
-      title: editDraft.title.trim(),
-      category: editDraft.category,
-      day_number: editDraft.day_number || null,
-      amount: resolved.amount,
-      currency: resolved.currency,
-      paid_by: editDraft.paid_by,
-      split_between: editDraft.split_between.length ? editDraft.split_between : [editDraft.paid_by],
-      is_booked: editDraft.is_booked,
-      notes: resolved.notes,
+    await runSafeWrite(async () => {
+      await api.updateExpense(tripId, editingExp.id, {
+        title: editDraft.title.trim(),
+        category: editDraft.category,
+        day_number: editDraft.day_number || null,
+        amount: resolved.amount,
+        currency: resolved.currency,
+        paid_by: editDraft.paid_by,
+        split_between: editDraft.split_between.length ? editDraft.split_between : [editDraft.paid_by],
+        is_booked: editDraft.is_booked,
+        notes: resolved.notes,
+      });
+      setEditingExp(null);
+      await onRefresh();
     });
-    setEditingExp(null);
-    await onRefresh();
   };
 
   const handleUploadReceipts = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
     if (files.length === 0) return;
+    setActionError(null);
     try {
       for (let i = 0; i < files.length; i++) {
         setUploadStatus(files.length > 1 ? `上传中 (${i + 1}/${files.length})…` : "上传中…");
@@ -553,6 +584,8 @@ export default function BudgetPanel({
         });
       }
       await onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "上传小票失败");
     } finally {
       setUploadStatus(null);
       e.target.value = "";
@@ -560,8 +593,10 @@ export default function BudgetPanel({
   };
 
   const handleClearAllReceipts = async () => {
-    await api.clearPendingReceipts(tripId);
-    await onRefresh();
+    await runSafeWrite(async () => {
+      await api.clearPendingReceipts(tripId);
+      await onRefresh();
+    });
   };
 
   const toggleSplitMember = (list: string[], member: string): string[] =>
@@ -571,6 +606,19 @@ export default function BudgetPanel({
 
   return (
     <div className="space-y-4">
+      {actionError && (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-[#E7C2B0] bg-[#FDF0E9] px-4 py-2.5 text-xs text-[#9A4720]">
+          <span>⚠️ {actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="rounded px-1.5 py-0.5 font-semibold hover:bg-[#F7DFD2] cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
       {/* Subtle Daily Live Reference FX Strip (Reference only — never auto-converts unconverted ledger items!) */}
       {fxInfo?.reference && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#EFE7DB] bg-white/90 px-4 py-2 text-xs text-[#6B5F54]">

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import math
 from datetime import datetime
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from app.services.notifier import mask_apprise_url, validate_apprise_url
 
 
 # --- TripDay ---
@@ -29,6 +32,7 @@ class TripDayUpdate(BaseModel):
     map_provider: str | None = None
     map_url: str | None = None
     is_completed: bool | None = None
+    expected_updated_at: datetime | None = None
 
 
 class TripDayRead(TripDayBase):
@@ -48,7 +52,7 @@ class TripBase(BaseModel):
     end_date: str | None = None
     base_currency: str = "CNY"
     local_currency: str | None = None
-    total_budget: float = 0.0
+    total_budget: float = Field(default=0.0, ge=0, allow_inf_nan=False)
     summary_md: str = ""
     map_provider: str = "google"
     map_url: str | None = None
@@ -66,7 +70,7 @@ class TripUpdate(BaseModel):
     end_date: str | None = None
     base_currency: str | None = None
     local_currency: str | None = None
-    total_budget: float | None = None
+    total_budget: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     summary_md: str | None = None
     map_provider: str | None = None
     map_url: str | None = None
@@ -125,9 +129,21 @@ class ReceiptPhotoRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+def _check_non_negative_shares(v: dict[str, float] | None) -> dict[str, float] | None:
+    if v is None:
+        return None
+    for member, val in v.items():
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise ValueError(f"成员 {member} 的分摊份额必须为有限数字（不能为 NaN 或无穷大）")
+        if fval < 0:
+            raise ValueError(f"成员 {member} 的分摊份额不能为负数")
+    return v
+
+
 class ReceiptConvertRequest(BaseModel):
     title: str
-    amount: float = Field(ge=0)
+    amount: float = Field(ge=0, allow_inf_nan=False)
     currency: str = "CNY"
     category: str = "other"
     day_number: int | None = None
@@ -138,13 +154,18 @@ class ReceiptConvertRequest(BaseModel):
     notes: str = ""
     ai_summary: str = ""
 
+    @field_validator("split_shares")
+    @classmethod
+    def _validate_receipt_shares(cls, v: dict[str, float]) -> dict[str, float]:
+        return _check_non_negative_shares(v) or {}
+
 
 # --- Expense & Multi-Member Settlement ---
 class ExpenseBase(BaseModel):
     day_number: int | None = None
     category: str = "other"
     title: str
-    amount: float = Field(ge=0)
+    amount: float = Field(ge=0, allow_inf_nan=False)
     currency: str = "CNY"
     paid_by: str = "我"
     split_between: list[str] = Field(default_factory=lambda: ["我"])
@@ -152,6 +173,11 @@ class ExpenseBase(BaseModel):
     is_booked: bool = False
     receipt_id: int | None = None
     notes: str = ""
+
+    @field_validator("split_shares")
+    @classmethod
+    def _validate_expense_shares(cls, v: dict[str, float]) -> dict[str, float]:
+        return _check_non_negative_shares(v) or {}
 
 
 class ExpenseCreate(ExpenseBase):
@@ -162,7 +188,7 @@ class ExpenseUpdate(BaseModel):
     day_number: int | None = None
     category: str | None = None
     title: str | None = None
-    amount: float | None = Field(default=None, ge=0)
+    amount: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     currency: str | None = None
     paid_by: str | None = None
     split_between: list[str] | None = None
@@ -170,6 +196,11 @@ class ExpenseUpdate(BaseModel):
     is_booked: bool | None = None
     receipt_id: int | None = None
     notes: str | None = None
+
+    @field_validator("split_shares")
+    @classmethod
+    def _validate_update_shares(cls, v: dict[str, float] | None) -> dict[str, float] | None:
+        return _check_non_negative_shares(v)
 
 
 class ExpenseRead(ExpenseBase):
@@ -264,7 +295,14 @@ class PriceWatchBase(BaseModel):
 
 
 class PriceWatchCreate(PriceWatchBase):
-    pass
+    @field_validator("target_url")
+    @classmethod
+    def _validate_target_url_scheme(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return None
+        from app.services.url_guard import validate_url_scheme_only
+
+        return validate_url_scheme_only(v)
 
 
 class PriceWatchUpdate(BaseModel):
@@ -291,6 +329,15 @@ class PriceWatchUpdate(BaseModel):
     typical_high: float | None = None
     interval_minutes: int | None = Field(default=None, ge=15, le=10080)
     is_active: bool | None = None
+
+    @field_validator("target_url")
+    @classmethod
+    def _validate_target_url_scheme(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return None
+        from app.services.url_guard import validate_url_scheme_only
+
+        return validate_url_scheme_only(v)
 
 
 class PriceWatchRead(PriceWatchBase):
@@ -360,6 +407,11 @@ class NotificationChannelCreate(BaseModel):
     notify_on_bug_deal: bool = True
     notify_on_verification: bool = True
 
+    @field_validator("apprise_url")
+    @classmethod
+    def _validate_url(cls, v: str) -> str:
+        return validate_apprise_url(v)
+
 
 class NotificationChannelUpdate(BaseModel):
     name: str | None = None
@@ -370,11 +422,28 @@ class NotificationChannelUpdate(BaseModel):
     notify_on_bug_deal: bool | None = None
     notify_on_verification: bool | None = None
 
+    @field_validator("apprise_url")
+    @classmethod
+    def _validate_url(cls, v: str | None) -> str | None:
+        return validate_apprise_url(v) if v is not None else None
 
-class NotificationChannelRead(NotificationChannelCreate):
+
+class NotificationChannelRead(BaseModel):
     id: int
+    name: str
+    channel_type: str
+    apprise_url: str
+    is_enabled: bool = True
+    notify_on_drop: bool = True
+    notify_on_bug_deal: bool = True
+    notify_on_verification: bool = True
     created_at: datetime
     model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("apprise_url", mode="after")
+    @classmethod
+    def _mask_secret_url(cls, v: str) -> str:
+        return mask_apprise_url(v)
 
 
 class AlertLogRead(BaseModel):

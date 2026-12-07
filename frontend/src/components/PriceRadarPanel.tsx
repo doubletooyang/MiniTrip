@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import * as echarts from "echarts";
+import { echarts, LinearGradient } from "@/lib/echartsSlim";
 import {
   Flame,
   RefreshCw,
@@ -24,7 +24,7 @@ import {
   TrendingDown,
   TrendingUp,
 } from "lucide-react";
-import { api, PlatformQuote, PriceWatch, ProviderInfo, TripDay } from "@/lib/api";
+import { api, escapeHtml, isSafeHttpUrl, PlatformQuote, PriceWatch, ProviderInfo, TripDay } from "@/lib/api";
 
 interface Props {
   tripId: number;
@@ -220,11 +220,16 @@ function PriceLineChart({ watch, compact = false }: { watch: PriceWatch; compact
             const idx = params[0]?.dataIndex ?? 0;
             const snap = snapshots[idx];
             if (!snap) return "";
+            const safeLabel = escapeHtml(labels[idx]);
+            const safePrice = escapeHtml(snap.price.toLocaleString());
+            const safeCurr = escapeHtml(snap.currency);
+            const safePlatform = escapeHtml(snap.source_platform);
+            const safeNote = snap.note ? escapeHtml(snap.note) : "";
             return `<div style="padding:3px 5px;">
-              <div style="font-weight:700;margin-bottom:4px;">${labels[idx]}</div>
-              <div>当次最低：<b>${snap.price.toLocaleString()} ${snap.currency}</b></div>
-              <div style="color:#F5C79E;font-size:11px;margin-top:2px;">平台：${snap.source_platform}</div>
-              ${snap.note ? `<div style="color:#E6DEC8;font-size:11px;margin-top:3px;">${snap.note}</div>` : ""}
+              <div style="font-weight:700;margin-bottom:4px;">${safeLabel}</div>
+              <div>当次最低：<b>${safePrice} ${safeCurr}</b></div>
+              <div style="color:#F5C79E;font-size:11px;margin-top:2px;">平台：${safePlatform}</div>
+              ${safeNote ? `<div style="color:#E6DEC8;font-size:11px;margin-top:3px;">${safeNote}</div>` : ""}
             </div>`;
           },
         },
@@ -254,7 +259,7 @@ function PriceLineChart({ watch, compact = false }: { watch: PriceWatch; compact
             data: seriesData,
             lineStyle: { color: "#6E5A4B", width: 2 },
             areaStyle: {
-              color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+              color: new LinearGradient(0, 0, 0, 1, [
                 { offset: 0, color: "rgba(201, 106, 59, 0.13)" },
                 { offset: 1, color: "rgba(201, 106, 59, 0.01)" },
               ]),
@@ -373,31 +378,36 @@ export default function PriceRadarPanel({
     e.preventDefault();
     if (!newWatch.name.trim()) return;
     const isAvail = newWatch.watch_mode === "availability";
-    const created = await api.createWatch(tripId, {
-      name: newWatch.name.trim(),
-      watch_mode: newWatch.watch_mode,
-      category: newWatch.category,
-      provider: newWatch.provider,
-      day_number: newWatch.day_number || null,
-      city_or_route: newWatch.city_or_route,
-      check_in: newWatch.check_in || null,
-      check_out: newWatch.check_out || null,
-      room_or_cabin: newWatch.room_or_cabin,
-      target_url: newWatch.target_url || null,
-      selector_hint: newWatch.selector_hint || null,
-      watch_keyword: isAvail ? newWatch.watch_keyword : "",
-      trigger_when: newWatch.trigger_when,
-      currency: newWatch.currency,
-      target_price: !isAvail && newWatch.target_price ? Number(newWatch.target_price) : null,
-      drop_percent_threshold: Number(newWatch.drop_percent_threshold),
-      bug_deal_percent_threshold: Number(newWatch.bug_deal_percent_threshold),
-      interval_minutes: Number(newWatch.interval_minutes),
-    });
-    setSelectedWatchId(created.id);
-    setExpandedMobileId(created.id);
-    setShowAddForm(false);
-    setNewWatch({ ...newWatch, name: "", city_or_route: "", room_or_cabin: "", target_url: "", selector_hint: "" });
-    await onRefresh();
+    try {
+      const created = await api.createWatch(tripId, {
+        name: newWatch.name.trim(),
+        watch_mode: newWatch.watch_mode,
+        category: newWatch.category,
+        provider: newWatch.provider,
+        day_number: newWatch.day_number || null,
+        city_or_route: newWatch.city_or_route,
+        check_in: newWatch.check_in || null,
+        check_out: newWatch.check_out || null,
+        room_or_cabin: newWatch.room_or_cabin,
+        target_url: newWatch.target_url || null,
+        selector_hint: newWatch.selector_hint || null,
+        watch_keyword: isAvail ? newWatch.watch_keyword : "",
+        trigger_when: newWatch.trigger_when,
+        currency: newWatch.currency,
+        target_price: !isAvail && newWatch.target_price ? Number(newWatch.target_price) : null,
+        drop_percent_threshold: Number(newWatch.drop_percent_threshold),
+        bug_deal_percent_threshold: Number(newWatch.bug_deal_percent_threshold),
+        interval_minutes: Number(newWatch.interval_minutes),
+      });
+      setSelectedWatchId(created.id);
+      setExpandedMobileId(created.id);
+      setShowAddForm(false);
+      setNewWatch({ ...newWatch, name: "", city_or_route: "", room_or_cabin: "", target_url: "", selector_hint: "" });
+      setCheckFeedback(null);
+      await onRefresh();
+    } catch (err) {
+      setCheckFeedback(`⚠️ 新建监控失败：${(err as Error).message}`);
+    }
   };
 
   const openEditSource = (w: PriceWatch) => {
@@ -413,16 +423,20 @@ export default function PriceRadarPanel({
 
   const handleSaveSource = async (e: React.FormEvent, watchId: number) => {
     e.preventDefault();
-    await api.updateWatch(watchId, {
-      provider: sourceDraft.provider,
-      target_url: sourceDraft.target_url.trim() || null,
-      selector_hint: sourceDraft.selector_hint.trim() || null,
-      target_price: sourceDraft.target_price ? Number(sourceDraft.target_price) : null,
-      watch_keyword: sourceDraft.watch_keyword,
-    });
-    setEditingSourceId(null);
-    setCheckFeedback("✅ 已更新数据源与目标链接");
-    await onRefresh();
+    try {
+      await api.updateWatch(watchId, {
+        provider: sourceDraft.provider,
+        target_url: sourceDraft.target_url.trim() || null,
+        selector_hint: sourceDraft.selector_hint.trim() || null,
+        target_price: sourceDraft.target_price ? Number(sourceDraft.target_price) : null,
+        watch_keyword: sourceDraft.watch_keyword,
+      });
+      setEditingSourceId(null);
+      setCheckFeedback("✅ 已更新数据源与目标链接");
+      await onRefresh();
+    } catch (err) {
+      setCheckFeedback(`⚠️ 更新数据源失败：${(err as Error).message}`);
+    }
   };
 
   const renderDetailBody = (w: PriceWatch, compact: boolean) => {
@@ -475,7 +489,7 @@ export default function PriceRadarPanel({
               <Settings2 className="h-3.5 w-3.5" />
               数据源
             </button>
-            {directUrl && (
+            {isSafeHttpUrl(directUrl) && (
               <a
                 href={directUrl}
                 target="_blank"
@@ -650,7 +664,7 @@ export default function PriceRadarPanel({
                     );
 
                     const quoteHref = q.booking_url || q.url;
-                    return quoteHref ? (
+                    return isSafeHttpUrl(quoteHref) ? (
                       <a
                         key={`${q.platform_code}-${idx}`}
                         href={quoteHref}
@@ -1147,10 +1161,14 @@ export default function PriceRadarPanel({
 
                     <button
                       onClick={async () => {
-                        if (selectedWatchId === w.id) setSelectedWatchId(null);
-                        if (expandedMobileId === w.id) setExpandedMobileId(null);
-                        await api.deleteWatch(w.id);
-                        await onRefresh();
+                        try {
+                          if (selectedWatchId === w.id) setSelectedWatchId(null);
+                          if (expandedMobileId === w.id) setExpandedMobileId(null);
+                          await api.deleteWatch(w.id);
+                          await onRefresh();
+                        } catch (err) {
+                          setCheckFeedback(`⚠️ 删除监控失败：${(err as Error).message}`);
+                        }
                       }}
                       className="p-0.5 text-[#C7B9A8] hover:text-[#C96A3B] cursor-pointer"
                       title="删除监控"

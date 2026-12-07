@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import inspect
 import logging
+import sys
 from pathlib import Path
 
 from app.providers.base import BasePriceProvider
@@ -26,7 +27,11 @@ def _discover_custom_providers() -> list[BasePriceProvider]:
             continue
         mod_name = f"app.providers.custom.{py_file.stem}"
         try:
-            mod = importlib.import_module(mod_name)
+            importlib.invalidate_caches()
+            if mod_name in sys.modules:
+                mod = importlib.reload(sys.modules[mod_name])
+            else:
+                mod = importlib.import_module(mod_name)
             for _name, obj in inspect.getmembers(mod, inspect.isclass):
                 if (
                     issubclass(obj, BasePriceProvider)

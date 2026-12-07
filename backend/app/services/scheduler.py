@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import random
 from datetime import date, datetime, timedelta, timezone
@@ -15,33 +16,73 @@ from app.providers import get_provider
 from app.providers.base import NoMatchingInventoryError, VerificationRequiredError
 from app.services.affiliate import build_alert_clickout, build_booking_url
 from app.services.anomaly import evaluate_price_change
-from app.services.notifier import dispatch_alert, emit_agent_webhook
+from app.services.fx_live import get_live_rate_async
+from app.services.notifier import dispatch_alert_async, emit_agent_webhook_async
 
 logger = logging.getLogger(__name__)
 scheduler = AsyncIOScheduler()
 
+# Concurrency locks prevent duplicate checks / duplicate push alerts when Scheduler,
+# REST API, MCP, and CLI trigger polling simultaneously.
+_POLL_LOCK = asyncio.Lock()
+_WATCH_LOCKS: dict[int, asyncio.Lock] = {}
+
+
+def _get_watch_lock(watch_id: int) -> asyncio.Lock:
+    lock = _WATCH_LOCKS.get(watch_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _WATCH_LOCKS[watch_id] = lock
+    return lock
+
 
 async def run_price_check(db: Session, watch: PriceWatch) -> dict:
-    """Executes a single polite price check, stores winning lowest-price OTA platform + URL,
-    evaluates 3-tier alerts, and dispatches Apprise notifications if needed.
+    """Executes a single polite price check under a per-watch async lock, stores winning
+    lowest-price OTA platform + URL, evaluates 3-tier alerts, and dispatches notifications
+    without blocking the FastAPI event loop.
     """
+    async with _get_watch_lock(watch.id):
+        return await _run_price_check_locked(db, watch)
+
+
+def _attach_fallback_quotes_from_exc(watch: PriceWatch, exc: Exception) -> None:
+    fallback_quotes = getattr(exc, "platform_quotes", None)
+    if not (isinstance(fallback_quotes, list) and fallback_quotes):
+        return
+    next_extra = dict(watch.extra_params or {})
+    next_extra["last_platform_quotes"] = fallback_quotes
+    watch.extra_params = next_extra
+    if not watch.last_platform_url:
+        first_q = next((q for q in fallback_quotes if isinstance(q, dict) and q.get("url")), None)
+        if first_q:
+            watch.last_platform_url = first_q.get("url")
+            watch.last_platform = first_q.get("platform")
+            watch.last_platform_code = first_q.get("platform_code")
+
+
+async def _run_price_check_locked(db: Session, watch: PriceWatch) -> dict:
     now = datetime.now(timezone.utc)
-    provider = get_provider(watch.provider)
 
     try:
+        provider = get_provider(watch.provider)
         result = await provider.fetch_price(watch)
     except VerificationRequiredError as exc:
+        _attach_fallback_quotes_from_exc(watch, exc)
         watch.status = "paused_verification"
         watch.is_active = False
         watch.last_error = str(exc)
         watch.last_checked_at = now
         db.commit()
 
-        dispatch_alert(
-            db,
+        verif_clickout = build_booking_url(
+            watch.last_platform_url or watch.target_url,
+            watch.last_platform_code,
+            source="alert",
+        )
+        await dispatch_alert_async(
             severity="verification",
             title=f"⚠️ 监控已暂停（需人工验证）：{watch.name}",
-            message=f"{exc}\n\n请手动检查后恢复监控：{watch.last_platform_url or watch.target_url or '无链接'}",
+            message=f"{exc}\n\n请手动检查后恢复监控：{verif_clickout or '无链接'}",
             watch_id=watch.id,
         )
         return {
@@ -51,11 +92,17 @@ async def run_price_check(db: Session, watch: PriceWatch) -> dict:
             "currency": watch.currency,
             "platform": watch.last_platform,
             "platform_url": watch.last_platform_url,
+            "booking_url": build_booking_url(
+                watch.last_platform_url or watch.target_url,
+                watch.last_platform_code,
+                source="pwa",
+            ),
             "alert_triggered": True,
             "severity": "verification",
             "message": str(exc),
         }
     except NoMatchingInventoryError as exc:
+        _attach_fallback_quotes_from_exc(watch, exc)
         prev_status = watch.status
         watch.status = "sold_out"
         watch.last_error = str(exc)
@@ -74,7 +121,8 @@ async def run_price_check(db: Session, watch: PriceWatch) -> dict:
                     delivered=False,
                 )
             )
-            emit_agent_webhook(
+            db.commit()
+            await emit_agent_webhook_async(
                 "watch.sold_out",
                 {
                     "watch_id": watch.id,
@@ -83,7 +131,8 @@ async def run_price_check(db: Session, watch: PriceWatch) -> dict:
                     "message": str(exc),
                 },
             )
-        db.commit()
+        else:
+            db.commit()
         return {
             "watch_id": watch.id,
             "status": "sold_out",
@@ -96,6 +145,7 @@ async def run_price_check(db: Session, watch: PriceWatch) -> dict:
             "message": str(exc),
         }
     except Exception as exc:
+        _attach_fallback_quotes_from_exc(watch, exc)
         watch.status = "error"
         watch.last_error = str(exc)
         watch.last_checked_at = now
@@ -107,6 +157,11 @@ async def run_price_check(db: Session, watch: PriceWatch) -> dict:
             "currency": watch.currency,
             "platform": watch.last_platform,
             "platform_url": watch.last_platform_url,
+            "booking_url": build_booking_url(
+                watch.last_platform_url or watch.target_url,
+                watch.last_platform_code,
+                source="pwa",
+            ),
             "alert_triggered": False,
             "severity": None,
             "message": str(exc),
@@ -134,7 +189,6 @@ async def run_price_check(db: Session, watch: PriceWatch) -> dict:
         watch.is_available = now_available
         watch.last_state_text = state_text
 
-        # Record lightweight timeline entry (price=1 available / 0 unavailable) for check log history
         db.add(
             PriceSnapshot(
                 watch_id=watch.id,
@@ -160,8 +214,7 @@ async def run_price_check(db: Session, watch: PriceWatch) -> dict:
                 trip_id=watch.trip_id,
                 watch_id=watch.id,
             )
-            dispatch_alert(
-                db,
+            await dispatch_alert_async(
                 severity="drop",
                 title=f"🎉 [放位/预约提醒] {watch.name}",
                 message=f"{state_text}\n目标日期：{watch.check_in or '未指定'}\n{alert_label}：{alert_url or '无链接'}",
@@ -189,20 +242,32 @@ async def run_price_check(db: Session, watch: PriceWatch) -> dict:
         }
 
     # --- Mode A: Numeric Price Monitor ---
-    # Normalize fetched foreign quote into watch.currency using daily live FX rate
-    # so cross-currency platforms (e.g. Japanese official 2,700 JPY vs Klook 114 CNY) compare apples-to-apples!
     target_curr = (watch.currency or result.currency or "CNY").upper()
     fetched_curr = (result.currency or target_curr).upper()
     normalized_price = float(result.price)
     fx_note_suffix = ""
     if fetched_curr != target_curr:
-        from app.services.fx_live import get_live_rate
-
-        rate, _fx_date, _fx_src = get_live_rate(fetched_curr, target_curr)
-        if rate > 0:
-            raw_orig = result.price
-            normalized_price = round(raw_orig * rate, 2)
-            fx_note_suffix = f" · 原价 {raw_orig:,.0f} {fetched_curr}（按当日参考汇率折算）"
+        rate, _fx_date, _fx_src = await get_live_rate_async(fetched_curr, target_curr)
+        if rate is None or rate <= 0:
+            err_msg = f"暂缺 {fetched_curr}→{target_curr} 汇率，已跳过换算与告警以防误报（原报价 {result.price:,.2f} {fetched_curr}）"
+            watch.status = "error"
+            watch.last_error = err_msg
+            watch.last_checked_at = now
+            db.commit()
+            return {
+                "watch_id": watch.id,
+                "status": "error",
+                "price": watch.last_price,
+                "currency": target_curr,
+                "platform": result.source_platform,
+                "platform_url": resolved_url,
+                "alert_triggered": False,
+                "severity": None,
+                "message": err_msg,
+            }
+        raw_orig = result.price
+        normalized_price = round(raw_orig * rate, 2)
+        fx_note_suffix = f" · 原价 {raw_orig:,.0f} {fetched_curr}（按当日参考汇率折算）"
 
     history = [
         float(p)
@@ -289,8 +354,7 @@ async def run_price_check(db: Session, watch: PriceWatch) -> dict:
         if alert_url:
             detail_lines.append(f"{alert_label}：{alert_url}")
 
-        dispatch_alert(
-            db,
+        await dispatch_alert_async(
             severity=decision.severity,
             title=f"{prefix} {watch.name} → {normalized_price:,.0f} {target_curr} ({result.source_platform})",
             message="\n".join(detail_lines),
@@ -315,7 +379,7 @@ async def run_price_check(db: Session, watch: PriceWatch) -> dict:
             )
         )
         db.commit()
-        emit_agent_webhook(
+        await emit_agent_webhook_async(
             "watch.agent_hint",
             {
                 "watch_id": watch.id,
@@ -360,78 +424,96 @@ async def poll_due_watches_once(
     trip_id: int | None = None,
     force: bool = False,
 ) -> dict:
-    """Stateless single-pass polling entry point.
-    Can be triggered either by MiniTrip's built-in APScheduler OR externally by any 24/7
-    Personal Agent Harness / Cron / GitHub Actions via `POST /api/watches/poll-due`, CLI
-    `minitrip watch poll-due`, or MCP `watch(action='poll_due')`.
-    Returns a structured event batch summarizing alerts, minor agent hints, and sold-out events.
+    """Stateless single-pass polling entry point protected by `_POLL_LOCK`.
+    Each watch is isolated in its own try/except so a single broken watch never aborts the batch.
     """
-    now = datetime.now(timezone.utc)
-    today = date.today()
-    checked_results: list[dict] = []
-    major_alerts: list[dict] = []
-    agent_hints: list[dict] = []
-    sold_out_events: list[dict] = []
-    verification_events: list[dict] = []
-    skipped_not_due = 0
-    expired_count = 0
+    async with _POLL_LOCK:
+        now = datetime.now(timezone.utc)
+        today = date.today()
+        checked_results: list[dict] = []
+        major_alerts: list[dict] = []
+        agent_hints: list[dict] = []
+        sold_out_events: list[dict] = []
+        verification_events: list[dict] = []
+        skipped_not_due = 0
+        expired_count = 0
 
-    with SessionLocal() as db:
-        stmt = select(PriceWatch).where(PriceWatch.is_active.is_(True))
-        if trip_id is not None:
-            stmt = stmt.where(PriceWatch.trip_id == trip_id)
-        active_watches = list(db.scalars(stmt))
+        with SessionLocal() as db:
+            stmt = select(PriceWatch).where(PriceWatch.is_active.is_(True))
+            if trip_id is not None:
+                stmt = stmt.where(PriceWatch.trip_id == trip_id)
+            active_watches = list(db.scalars(stmt))
 
-        for watch in active_watches:
-            if _is_watch_expired(watch, today=today):
-                until_raw = (watch.extra_params or {}).get("active_until")
-                watch.is_active = False
-                watch.status = "expired"
-                watch.last_error = f"监控已到达截止日期 ({until_raw})，已自动停止"
-                db.commit()
-                expired_count += 1
-                logger.info("Auto-expired watch #%s (%s) after %s", watch.id, watch.name, until_raw)
-                continue
-            if watch.provider in ("ctrip_room", "train_12306"):
-                continue
+            for watch in active_watches:
+                w_id = watch.id
+                w_trip_id = watch.trip_id
+                w_name = watch.name
+                try:
+                    if _is_watch_expired(watch, today=today):
+                        until_raw = (watch.extra_params or {}).get("active_until")
+                        watch.is_active = False
+                        watch.status = "expired"
+                        watch.last_error = f"监控已到达截止日期 ({until_raw})，已自动停止"
+                        db.commit()
+                        expired_count += 1
+                        logger.info("Auto-expired watch #%s (%s) after %s", w_id, w_name, until_raw)
+                        continue
 
-            if not force:
-                jitter_min = random.randint(0, max(1, settings.default_jitter_seconds // 60))
-                due_delta = timedelta(minutes=watch.interval_minutes + jitter_min)
-                last_dt = watch.last_checked_at
-                if last_dt is not None and last_dt.tzinfo is None:
-                    last_dt = last_dt.replace(tzinfo=timezone.utc)
-                if last_dt is not None and (now - last_dt) < due_delta:
-                    skipped_not_due += 1
-                    continue
+                    if not force:
+                        jitter_min = random.randint(0, max(1, settings.default_jitter_seconds // 60))
+                        due_delta = timedelta(minutes=watch.interval_minutes + jitter_min)
+                        last_dt = watch.last_checked_at
+                        if last_dt is not None and last_dt.tzinfo is None:
+                            last_dt = last_dt.replace(tzinfo=timezone.utc)
+                        if last_dt is not None and (now - last_dt) < due_delta:
+                            skipped_not_due += 1
+                            continue
 
-            logger.info("Polling price check for watch #%s (%s)", watch.id, watch.name)
-            res = await run_price_check(db, watch)
-            enriched = {**res, "name": watch.name, "trip_id": watch.trip_id}
-            checked_results.append(enriched)
+                    logger.info("Polling price check for watch #%s (%s)", w_id, w_name)
+                    res = await run_price_check(db, watch)
+                    enriched = {**res, "name": w_name, "trip_id": w_trip_id}
+                    checked_results.append(enriched)
 
-            sev = res.get("severity")
-            if res.get("status") == "sold_out":
-                sold_out_events.append(enriched)
-            elif res.get("status") == "paused_verification":
-                verification_events.append(enriched)
-            elif sev in ("drop", "bug_deal"):
-                major_alerts.append(enriched)
-            elif sev == "agent_hint" or "已留给 Personal Agent" in str(res.get("message") or ""):
-                agent_hints.append(enriched)
+                    sev = res.get("severity")
+                    if res.get("status") == "sold_out":
+                        sold_out_events.append(enriched)
+                    elif res.get("status") == "paused_verification":
+                        verification_events.append(enriched)
+                    elif sev in ("drop", "bug_deal"):
+                        major_alerts.append(enriched)
+                    elif sev == "agent_hint" or "已留给 Personal Agent" in str(res.get("message") or ""):
+                        agent_hints.append(enriched)
+                except Exception as exc:
+                    try:
+                        db.rollback()
+                        db.expire_all()
+                    except Exception:
+                        pass
+                    logger.warning("Isolated poll failure on watch #%s (%s): %s", w_id, w_name, exc)
+                    checked_results.append(
+                        {
+                            "watch_id": w_id,
+                            "trip_id": w_trip_id,
+                            "name": w_name,
+                            "status": "error",
+                            "alert_triggered": False,
+                            "severity": None,
+                            "message": str(exc),
+                        }
+                    )
 
-    return {
-        "schema": "minitrip.poll_batch.v1",
-        "checked_at": now.isoformat(),
-        "checked_count": len(checked_results),
-        "skipped_not_due": skipped_not_due,
-        "expired_count": expired_count,
-        "major_alerts": major_alerts,
-        "agent_hints": agent_hints,
-        "sold_out": sold_out_events,
-        "verification_required": verification_events,
-        "results": checked_results,
-    }
+        return {
+            "schema": "minitrip.poll_batch.v1",
+            "checked_at": now.isoformat(),
+            "checked_count": len(checked_results),
+            "skipped_not_due": skipped_not_due,
+            "expired_count": expired_count,
+            "major_alerts": major_alerts,
+            "agent_hints": agent_hints,
+            "sold_out": sold_out_events,
+            "verification_required": verification_events,
+            "results": checked_results,
+        }
 
 
 async def poll_due_watches() -> None:

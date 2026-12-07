@@ -1,16 +1,35 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _detect_cli_bind_host() -> str | None:
+    """Detect explicit `--host <addr>` passed to uvicorn on CLI so running
+    `uvicorn app.main:app --host 0.0.0.0` without setting BACKEND_HOST is still recognized.
+    """
+    argv = sys.argv[1:]
+    for i, arg in enumerate(argv):
+        if arg == "--host" and i + 1 < len(argv):
+            return argv[i + 1].strip().lower()
+        if arg.startswith("--host="):
+            return arg.split("=", 1)[1].strip().lower()
+    return None
 
 
 class Settings(BaseSettings):
     app_name: str = "MiniTrip"
-    backend_host: str = "0.0.0.0"
+    backend_host: str = "127.0.0.1"
     backend_port: int = 8000
+    allowed_hosts: str = ""  # Optional comma-separated extra hosts for MCP DNS rebinding protection
+    allow_remote_browser_login: bool = False  # Keep False on remote HTTP `/mcp` servers
+    allow_private_watch_urls: bool = False  # Keep False to block SSRF to loopback/LAN/cloud metadata IPs
+    authenticated_browser_domains: str = ""  # Optional extra comma-separated domains allowed to reuse persistent browser profile
     database_path: str = str(ROOT_DIR / "data" / "minitrip.db")
     receipts_dir: str = str(ROOT_DIR / "data" / "receipts")
     browser_profile_dir: str = str(ROOT_DIR / "data" / "browser_profile")
@@ -44,14 +63,24 @@ class Settings(BaseSettings):
     booking_aid: str | None = None
 
     @property
+    def is_non_loopback_bind(self) -> bool:
+        host = (self.backend_host or "127.0.0.1").strip().lower()
+        if host not in _LOOPBACK_HOSTS:
+            return True
+        cli_host = _detect_cli_bind_host()
+        return bool(cli_host and cli_host not in _LOOPBACK_HOSTS)
+
+    @property
     def effective_web_token(self) -> str | None:
         val = (self.access_token or "").strip()
         return val or None
 
     @property
     def effective_mcp_token(self) -> str | None:
-        val = (self.mcp_auth_token or self.access_token or "").strip()
-        return val or None
+        val = (self.mcp_auth_token or "").strip()
+        if val:
+            return val
+        return self.effective_web_token
 
     model_config = SettingsConfigDict(
         env_file=str(ROOT_DIR / ".env"),

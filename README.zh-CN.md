@@ -37,18 +37,19 @@
 
 ## 快速启动
 
-### 方式一：本地单进程运行（Windows / macOS / Linux，同 Wi-Fi 手机可访问）
-- **Windows**：双击 **`start.bat`**（或在 PowerShell 运行 `./start.ps1`）
+### 方式一：本地单进程运行（Windows / macOS / Linux）
+- **Windows**：双击 **`start.bat`**（或在 PowerShell 运行 `./start.ps1`，默认安全监听 `127.0.0.1`；如需同 Wi-Fi 手机扫码访问，运行 `./start.ps1 -Lan`）
 - **macOS / Linux**：
   ```bash
-  cd frontend && npm install && npm run build
-  cd ../mcp-app && npm install && npm run build   # 仓库已附预编译 bundle，改 UI 时才需重编
+  cd frontend && npm ci && npm run build
+  cd ../mcp-app && npm ci && npm run build   # 仓库已附预编译 bundle，改 UI 时才需重编
   cd ../backend && uv sync && uv run playwright install chromium
-  uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
+  # 默认安全本机监听（如需同 Wi-Fi 手机扫码访问，改为 BACKEND_HOST=0.0.0.0 uv run uvicorn app.main:app --host 0.0.0.0 --port 8000）
+  uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
   ```
 启动后仅占 **1 个轻量 Python 进程**（SQLite WAL 并发防锁库）：
-- 电脑 PWA：`http://127.0.0.1:8000`
-- 同 Wi-Fi 手机 PWA：`http://<电脑局域网IP>:8000`（添加到主屏幕享全屏 + 双重离线缓存）
+- 电脑 PWA：`http://127.0.0.1:8000`（本机自动信任，免登录直连）
+- 同 Wi-Fi 手机访问（开启 `-Lan` 后）：在电脑端点击右上角「**手机打开**」扫一次 5 分钟有效二维码即可免密记住 30 天（或让 Agent 调用 `session_notify(action="pair_phone")` / `minitrip pair-phone` 发送一次性配对链接）
 - 本机 Agent MCP（`stdio`）：`uv --directory <REPO_PATH>/backend run python mcp_server.py`
 - Shell-first Agent CLI：`uv --directory <REPO_PATH>/backend run minitrip --help`
 

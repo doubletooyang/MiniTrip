@@ -1,4 +1,4 @@
-const CACHE_NAME = "minitrip-pwa-v7";
+const CACHE_NAME = "minitrip-pwa-v11";
 const SHELL_ASSETS = [
   "/",
   "/manifest.json",

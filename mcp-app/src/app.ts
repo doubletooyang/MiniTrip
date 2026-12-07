@@ -166,12 +166,32 @@ let selectedDayId: number | null = null;
 let busyWatchId: number | null = null;
 let busyReceiptId: number | null = null;
 let dismissedOptionalVer: string | null = null;
-let toastMsg: string | null = null;
 let toastTimer: number | null = null;
 let hostCaps: McpUiHostCapabilities | undefined = undefined;
 let isConnected = false;
 
-const app = new App({ name: "MiniTrip", version: "0.7.0" }, {});
+const toastHost = document.createElement("div");
+toastHost.id = "mt-toast-host";
+toastHost.setAttribute("aria-live", "polite");
+toastHost.style.position = "fixed";
+toastHost.style.left = "50%";
+toastHost.style.bottom = "14px";
+toastHost.style.transform = "translateX(-50%)";
+toastHost.style.zIndex = "9999";
+toastHost.style.pointerEvents = "none";
+document.body.appendChild(toastHost);
+
+const app = new App({ name: "MiniTrip", version: "0.6.1" }, {});
+
+function isSafeHttpUrl(raw: unknown): boolean {
+  if (typeof raw !== "string" || !raw.trim()) return false;
+  try {
+    const parsed = new URL(raw.trim());
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
 
 function esc(raw: unknown): string {
   return String(raw ?? "")
@@ -191,12 +211,19 @@ function fmtNum(val: number | null | undefined): string {
 }
 
 function showToast(msg: string): void {
-  toastMsg = msg;
-  render();
+  // Update isolated toast container directly without calling `render()`,
+  // so half-typed receipt forms or scroll positions are NEVER wiped.
+  toastHost.innerHTML = "";
+  const pill = document.createElement("div");
+  pill.className = "mt-toast";
+  const span = document.createElement("span");
+  span.textContent = msg;
+  pill.appendChild(span);
+  toastHost.appendChild(pill);
   if (toastTimer !== null) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => {
-    toastMsg = null;
-    render();
+    toastHost.innerHTML = "";
+    toastTimer = null;
   }, 3200);
 }
 
@@ -742,8 +769,6 @@ function render(): void {
   else if (activeTab === "monitor") bodyHtml = renderMonitorTab(trip);
   else bodyHtml = renderLedgerTab(trip);
 
-  const toastHtml = toastMsg ? `<div class="mt-toast"><span>${esc(toastMsg)}</span></div>` : "";
-
   const upd = snapshot.update_info;
   let updateBannerHtml = "";
   if (upd?.has_update && upd.update_level === "required") {
@@ -795,7 +820,6 @@ function render(): void {
     </div>
 
     ${bodyHtml}
-    ${toastHtml}
 
     <div class="mt-footer">
       <span>MiniTrip MCP App · 交互状态实时写入 SQLite</span>
@@ -852,7 +876,10 @@ root.addEventListener("click", async (ev) => {
 
   if (action === "open-link") {
     const url = el.dataset.url;
-    if (!url) return;
+    if (!url || !isSafeHttpUrl(url)) {
+      showToast("已拦截不安全的非 http/https 链接。");
+      return;
+    }
     if (isConnected && hostCaps?.openLinks) {
       const r = await app.openLink({ url });
       if (r.isError) showToast("宿主拦截了外链跳转。");

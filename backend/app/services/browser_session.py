@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.config import settings
+from app.services.url_guard import UnsafeUrlError, validate_outbound_url_async
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +100,149 @@ class RenderedPage:
     error: str | None = None
 
 
+async def _guard_playwright_route(
+    route,
+    *,
+    has_proxy: bool,
+    host_cache: dict[str, bool],
+    nav_state: dict[str, int] | None = None,
+) -> None:
+    """Inspect Playwright requests AND server-side 3xx redirect hops BEFORE Chromium follows them,
+    blocking SSRF to `file://`, loopback, private LAN, or cloud metadata endpoints.
+    """
+    from urllib.parse import urlsplit
+    import httpx
+
+    req_url = route.request.url or ""
+    parsed = urlsplit(req_url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme in ("data", "blob", "about"):
+        await route.continue_()
+        return
+    if scheme not in ("http", "https"):
+        await route.abort("blockedbyclient")
+        return
+
+    host_key = f"{scheme}://{(parsed.hostname or '').lower()}:{parsed.port or ''}"
+    allowed = host_cache.get(host_key)
+    if allowed is None:
+        try:
+            await validate_outbound_url_async(req_url, has_proxy=has_proxy)
+            allowed = True
+        except UnsafeUrlError:
+            allowed = False
+        host_cache[host_key] = allowed
+    if not allowed:
+        await route.abort("blockedbyclient")
+        return
+
+    # For navigation requests, manually fetch with `max_redirects=0` so HTTP 301/302/303/307/308
+    # redirect targets are SSRF-validated BEFORE Chromium sends any request to the redirect destination.
+    if route.request.is_navigation_request():
+        if nav_state is not None:
+            nav_state["hops"] = nav_state.get("hops", 0) + 1
+            if nav_state["hops"] > 10:
+                await route.abort("blockedbyclient")
+                return
+        try:
+            resp = await route.fetch(max_redirects=0)
+        except Exception:
+            await route.abort("failed")
+            return
+        if resp.status in (301, 302, 303, 307, 308):
+            headers_lower = {k.lower(): v for k, v in (resp.headers or {}).items()}
+            loc = headers_lower.get("location")
+            if loc:
+                next_url = str(httpx.URL(req_url).join(loc))
+                try:
+                    await validate_outbound_url_async(next_url, has_proxy=has_proxy)
+                except UnsafeUrlError:
+                    await route.abort("blockedbyclient")
+                    return
+        await route.fulfill(response=resp)
+        return
+
+    await route.continue_()
+
+
+async def _attach_ssrf_route_guard(page, has_proxy: bool) -> None:
+    """Attach `_guard_playwright_route` to all outbound requests & navigation redirects on a page."""
+    host_cache: dict[str, bool] = {}
+    nav_state: dict[str, int] = {"hops": 0}
+    await page.route(
+        "**/*",
+        lambda route: _guard_playwright_route(
+            route, has_proxy=has_proxy, host_cache=host_cache, nav_state=nav_state
+        ),
+    )
+
+
+async def _fetch_one_in_context(
+    ctx,
+    key: str,
+    url: str,
+    *,
+    wait_ms: int,
+    timeout_ms: int,
+    has_proxy: bool,
+) -> RenderedPage:
+    try:
+        validated_url = await validate_outbound_url_async(url, has_proxy=has_proxy)
+    except UnsafeUrlError as exc:
+        return RenderedPage(key=key, url=url, error=str(exc))
+
+    page = await ctx.new_page()
+    try:
+        await _attach_ssrf_route_guard(page, has_proxy=has_proxy)
+        resp = await page.goto(validated_url, wait_until="domcontentloaded", timeout=timeout_ms)
+        status = resp.status if resp else 200
+        try:
+            await page.wait_for_load_state("networkidle", timeout=7000)
+        except Exception:
+            pass
+        if wait_ms > 0:
+            await page.wait_for_timeout(wait_ms)
+        # Some OTA room tables (e.g., Agoda) lazy-hydrate room pricing on initial scroll
+        if "agoda.com" in (page.url or "").lower():
+            try:
+                await page.evaluate("window.scrollTo(0, 1400)")
+                await page.wait_for_timeout(2200)
+            except Exception:
+                pass
+        final_url = page.url
+        if final_url and not final_url.startswith("about:"):
+            await validate_outbound_url_async(final_url, has_proxy=has_proxy)
+        html = await page.content()
+        title = await page.title()
+        if detect_verification_page(html, status):
+            return RenderedPage(
+                key=key,
+                url=url,
+                final_url=final_url,
+                status=status,
+                title=title,
+                verification_required=True,
+                error=f"目标站点返回人机验证提示（HTTP {status}），MiniTrip 遵循合规原则不绕过验证。",
+            )
+        visible_text = await page.inner_text("body")
+        return RenderedPage(
+            key=key,
+            url=url,
+            final_url=final_url,
+            status=status,
+            html=html,
+            visible_text=visible_text,
+            title=title,
+        )
+    except Exception as exc:
+        return RenderedPage(key=key, url=url, error=str(exc))
+    finally:
+        try:
+            await page.close()
+        except Exception:
+            pass
+
+
 async def render_urls_in_persistent_browser(
     targets: list[tuple[str, str]],
     *,
@@ -106,13 +250,23 @@ async def render_urls_in_persistent_browser(
     timeout_ms: int = 28000,
     locale: str = "zh-CN",
 ) -> dict[str, RenderedPage]:
-    """Render one or multiple URLs concurrently as tabs inside a single persistent Chromium
-    profile (`data/browser_profile/`).
+    """Render one or multiple trusted OTA URLs concurrently as tabs inside MiniTrip's
+    persistent Chromium profile (`data/browser_profile/`).
     - Reuses saved session cookies / optional user logins (Booking Genius, Agoda VIP, Ctrip/Trip.com)
       to prevent anonymous A/B price inflation.
     - Immediately closes the browser after scraping so steady-state RAM stays near zero.
-    - NEVER bypasses CAPTCHAs; flags `verification_required=True` if a site gates access.
+    - Enforces SSRF URL & redirect protection; NEVER bypasses CAPTCHAs.
     """
+    if not targets:
+        return {}
+
+    proxy_url = resolve_proxy_url()
+    has_proxy = bool(proxy_url)
+
+    # Pre-validate every target URL before even launching Chromium
+    for _k, target_url in targets:
+        await validate_outbound_url_async(target_url, has_proxy=has_proxy)
+
     try:
         from playwright.async_api import async_playwright
     except ImportError as exc:
@@ -120,11 +274,7 @@ async def render_urls_in_persistent_browser(
             "未安装 Playwright。运行 `uv add playwright && uv run playwright install chromium` 即可开启网页渲染查价。"
         ) from exc
 
-    if not targets:
-        return {}
-
     profile_dir = str(settings.resolved_browser_profile_dir)
-    proxy_url = resolve_proxy_url()
     launch_kwargs: dict = {
         "user_data_dir": profile_dir,
         "headless": True,
@@ -136,63 +286,88 @@ async def render_urls_in_persistent_browser(
     if proxy_url:
         launch_kwargs["proxy"] = {"server": proxy_url}
 
-    async def _fetch_one(ctx, key: str, url: str) -> RenderedPage:
-        page = await ctx.new_page()
-        try:
-            resp = await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-            status = resp.status if resp else 200
-            try:
-                await page.wait_for_load_state("networkidle", timeout=7000)
-            except Exception:
-                pass
-            if wait_ms > 0:
-                await page.wait_for_timeout(wait_ms)
-            # Some OTA room tables (e.g., Agoda) lazy-hydrate room pricing on initial scroll
-            if "agoda.com" in (page.url or "").lower():
-                try:
-                    await page.evaluate("window.scrollTo(0, 1400)")
-                    await page.wait_for_timeout(2200)
-                except Exception:
-                    pass
-            html = await page.content()
-            title = await page.title()
-            final_url = page.url
-            if detect_verification_page(html, status):
-                return RenderedPage(
-                    key=key,
-                    url=url,
-                    final_url=final_url,
-                    status=status,
-                    title=title,
-                    verification_required=True,
-                    error=f"目标站点返回人机验证提示（HTTP {status}），MiniTrip 遵循合规原则不绕过验证。",
-                )
-            visible_text = await page.inner_text("body")
-            return RenderedPage(
-                key=key,
-                url=url,
-                final_url=final_url,
-                status=status,
-                html=html,
-                visible_text=visible_text,
-                title=title,
-            )
-        except Exception as exc:
-            return RenderedPage(key=key, url=url, error=str(exc))
-        finally:
-            try:
-                await page.close()
-            except Exception:
-                pass
-
     async with _BROWSER_LOCK:
         async with async_playwright() as p:
             ctx = await p.chromium.launch_persistent_context(**launch_kwargs)
             try:
-                pages = await asyncio.gather(*(_fetch_one(ctx, k, u) for k, u in targets))
+                pages = await asyncio.gather(
+                    *(
+                        _fetch_one_in_context(
+                            ctx, k, u, wait_ms=wait_ms, timeout_ms=timeout_ms, has_proxy=has_proxy
+                        )
+                        for k, u in targets
+                    )
+                )
             finally:
                 try:
                     await ctx.close()
+                except Exception:
+                    pass
+
+    return {pg.key: pg for pg in pages}
+
+
+async def render_urls_in_ephemeral_browser(
+    targets: list[tuple[str, str]],
+    *,
+    wait_ms: int = 2500,
+    timeout_ms: int = 28000,
+    locale: str = "zh-CN",
+) -> dict[str, RenderedPage]:
+    """Render arbitrary non-OTA URLs (restaurants, museum ticket pages, custom sites) inside
+    a clean, cookie-free ephemeral Chromium context so persistent OTA cookies in
+    `data/browser_profile/` are NEVER exposed to third-party pages.
+    """
+    if not targets:
+        return {}
+
+    proxy_url = resolve_proxy_url()
+    has_proxy = bool(proxy_url)
+
+    # Pre-validate every target URL before launching Chromium
+    for _k, target_url in targets:
+        await validate_outbound_url_async(target_url, has_proxy=has_proxy)
+
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError as exc:
+        raise RuntimeError(
+            "未安装 Playwright。运行 `uv add playwright && uv run playwright install chromium` 即可开启网页渲染查价。"
+        ) from exc
+
+    launch_kwargs: dict = {
+        "headless": True,
+        "args": ["--disable-blink-features=AutomationControlled"],
+    }
+    if proxy_url:
+        launch_kwargs["proxy"] = {"server": proxy_url}
+
+    async with _BROWSER_LOCK:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(**launch_kwargs)
+            try:
+                ctx = await browser.new_context(
+                    user_agent=DEFAULT_UA,
+                    locale=locale,
+                    viewport={"width": 1280, "height": 860},
+                )
+                try:
+                    pages = await asyncio.gather(
+                        *(
+                            _fetch_one_in_context(
+                                ctx, k, u, wait_ms=wait_ms, timeout_ms=timeout_ms, has_proxy=has_proxy
+                            )
+                            for k, u in targets
+                        )
+                    )
+                finally:
+                    try:
+                        await ctx.close()
+                    except Exception:
+                        pass
+            finally:
+                try:
+                    await browser.close()
                 except Exception:
                     pass
 
@@ -331,9 +506,11 @@ async def open_browser_for_login(platform_or_url: str, wait_seconds: int = 120) 
         ) from exc
 
     raw = (platform_or_url or "booking").strip()
-    target_url = PLATFORM_LOGIN_URLS.get(raw.lower(), raw)
-    if not target_url.startswith(("http://", "https://")):
-        target_url = "https://" + target_url
+    if raw.lower() in PLATFORM_LOGIN_URLS:
+        target_url = PLATFORM_LOGIN_URLS[raw.lower()]
+    else:
+        target_url = raw if "://" in raw else f"https://{raw}"
+        await validate_outbound_url_async(target_url, has_proxy=bool(resolve_proxy_url()))
 
     profile_dir = str(settings.resolved_browser_profile_dir)
     proxy_url = resolve_proxy_url()

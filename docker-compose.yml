@@ -17,8 +17,12 @@ services:
       DATABASE_PATH: "/data/minitrip.db"
       RECEIPTS_DIR: "/data/receipts"
       BROWSER_PROFILE_DIR: "/data/browser_profile"
-      BRICKS_CONFIG_PATH: "/app/bricks.json"
+      BRICKS_CONFIG_PATH: "${BRICKS_CONFIG_PATH:-/data/bricks.json}"
       MCP_TOOL_PROFILE: "${MCP_TOOL_PROFILE:-compact}"
+      ALLOWED_HOSTS: "${ALLOWED_HOSTS:-}"
+      ALLOW_REMOTE_BROWSER_LOGIN: "${ALLOW_REMOTE_BROWSER_LOGIN:-false}"
+      ALLOW_PRIVATE_WATCH_URLS: "${ALLOW_PRIVATE_WATCH_URLS:-false}"
+      AUTHENTICATED_BROWSER_DOMAINS: "${AUTHENTICATED_BROWSER_DOMAINS:-}"
       SCHEDULER_ENABLED: "${SCHEDULER_ENABLED:-true}"
       DEFAULT_JITTER_SECONDS: "${DEFAULT_JITTER_SECONDS:-300}"
       AGENT_WEBHOOK_URL: "${AGENT_WEBHOOK_URL:-}"
@@ -45,7 +49,6 @@ services:
       AMADEUS_ENV: "${AMADEUS_ENV:-test}"
     volumes:
       - minitrip_data:/data
-      - ./bricks.json:/app/bricks.json
       - ./backend/app/providers/custom:/app/backend/app/providers/custom
 
 volumes:

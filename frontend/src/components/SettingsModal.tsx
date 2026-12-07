@@ -93,25 +93,34 @@ export default function SettingsModal({ open, onClose }: Props) {
       name.trim() ||
       templates.find((t) => t.channel_type === channelType)?.label.split("（")[0] ||
       channelType;
-    await api.createChannel({
-      name: label,
-      channel_type: channelType,
-      apprise_url: appriseUrl,
-      notify_on_drop: notifyDrop,
-      notify_on_bug_deal: notifyBug,
-      notify_on_verification: notifyVerify,
-    });
-    setName("");
-    setField1("");
-    setField2("");
-    setField3("");
-    await loadAll();
+    setTestMsg(null);
+    try {
+      await api.createChannel({
+        name: label,
+        channel_type: channelType,
+        apprise_url: appriseUrl,
+        notify_on_drop: notifyDrop,
+        notify_on_bug_deal: notifyBug,
+        notify_on_verification: notifyVerify,
+      });
+      setName("");
+      setField1("");
+      setField2("");
+      setField3("");
+      await loadAll();
+    } catch (err) {
+      setTestMsg(`⚠️ ${err instanceof Error ? err.message : "保存通知渠道失败"}`);
+    }
   };
 
   const handleTest = async (id: number) => {
     setTestMsg("正在发送测试通知...");
-    const res = await api.testChannel(id);
-    setTestMsg(`${res.success ? "✅" : "⚠️"} ${res.message}`);
+    try {
+      const res = await api.testChannel(id);
+      setTestMsg(`${res.success ? "✅" : "⚠️"} ${res.message}`);
+    } catch (err) {
+      setTestMsg(`⚠️ ${err instanceof Error ? err.message : "发送测试通知失败"}`);
+    }
   };
 
   const selectedTemplate = templates.find((t) => t.channel_type === channelType);

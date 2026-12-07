@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import dynamic from "next/dynamic";
 import {
   CalendarDays,
   Map as MapIcon,
@@ -15,7 +16,11 @@ import {
   GripVertical,
   Trash2,
   Lock,
+  LogOut,
   WifiOff,
+  CloudOff,
+  RefreshCw,
+  Smartphone,
 } from "lucide-react";
 import {
   api,
@@ -31,11 +36,20 @@ import {
   TripSummary,
   VersionStatus,
 } from "@/lib/api";
+import {
+  applyPendingEditsToTrip,
+  clearPendingDayEdits,
+  countPendingDayEdits,
+  flushPendingDayEdits,
+  getPendingQueueSummary,
+} from "@/lib/offlineQueue";
 import ItineraryView from "@/components/ItineraryView";
-import MapPanel from "@/components/MapPanel";
-import PriceRadarPanel from "@/components/PriceRadarPanel";
-import BudgetPanel from "@/components/BudgetPanel";
-import SettingsModal from "@/components/SettingsModal";
+
+const MapPanel = dynamic(() => import("@/components/MapPanel"), { ssr: false });
+const PriceRadarPanel = dynamic(() => import("@/components/PriceRadarPanel"), { ssr: false });
+const BudgetPanel = dynamic(() => import("@/components/BudgetPanel"), { ssr: false });
+const SettingsModal = dynamic(() => import("@/components/SettingsModal"), { ssr: false });
+const PhonePairModal = dynamic(() => import("@/components/PhonePairModal"), { ssr: false });
 
 type ActiveTab = "itinerary" | "map" | "radar" | "budget";
 
@@ -101,6 +115,32 @@ function writeOfflineCache(updater: (prev: OfflineCachePayload) => OfflineCacheP
   }
 }
 
+function clearOfflineCacheAndSw(clearDrafts = false): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(OFFLINE_CACHE_KEY);
+  } catch {
+    // ignore
+  }
+  // Only discard unsynced offline edits on explicit user Logout; NEVER delete them on 401 session expiry!
+  if (clearDrafts) {
+    clearPendingDayEdits();
+  }
+  try {
+    if ("caches" in window) {
+      window.caches.keys().then((keys) => {
+        keys.forEach((k) => {
+          if (k.startsWith("minitrip-pwa-")) {
+            window.caches.delete(k).catch(() => {});
+          }
+        });
+      }).catch(() => {});
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export default function MiniTripWorkspace() {
   const [bricks, setBricks] = useState<BricksConfig | null>(null);
   const [trips, setTrips] = useState<TripSummary[]>([]);
@@ -118,12 +158,19 @@ export default function MiniTripWorkspace() {
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [authRequired, setAuthRequired] = useState(false);
   const [authLocked, setAuthLocked] = useState(false);
+  const [trustedLocal, setTrustedLocal] = useState(false);
+  const [canPairPhone, setCanPairPhone] = useState(false);
+  const [passwordLoginEnabled, setPasswordLoginEnabled] = useState(false);
   const [authTokenInput, setAuthTokenInput] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
   const [authSubmitting, setAuthSubmitting] = useState(false);
+  const [showPhonePair, setShowPhonePair] = useState(false);
   const [isOffline, setIsOffline] = useState(false);
   const [offlineSyncedAt, setOfflineSyncedAt] = useState<string | null>(null);
+  const [pendingEditCount, setPendingEditCount] = useState(0);
+  const [syncingOfflineEdits, setSyncingOfflineEdits] = useState(false);
   const [versionInfo, setVersionInfo] = useState<VersionStatus | null>(null);
   const [dismissedOptionalVer, setDismissedOptionalVer] = useState<string | null>(null);
   const [quickToast, setQuickToast] = useState<string | null>(null);
@@ -153,7 +200,8 @@ export default function MiniTripWorkspace() {
       api.listProviders(),
       api.getTripFxRate(tripId).catch(() => null),
     ]);
-    setTrip(detail);
+    const mergedDetail = applyPendingEditsToTrip(detail);
+    setTrip(mergedDetail);
     setExpenses(expList);
     setReceipts(recList);
     setBudgetSummary(budSum);
@@ -161,6 +209,7 @@ export default function MiniTripWorkspace() {
     setProviders(provRes.providers);
     setFxInfo(fxRes);
     setOfflineSyncedAt(null);
+    setPendingEditCount(countPendingDayEdits());
 
     writeOfflineCache((prev) => ({
       ...prev,
@@ -168,7 +217,7 @@ export default function MiniTripWorkspace() {
       bundles: {
         ...prev.bundles,
         [String(tripId)]: {
-          trip: detail,
+          trip: mergedDetail,
           expenses: expList,
           receipts: recList,
           budgetSummary: budSum,
@@ -179,9 +228,9 @@ export default function MiniTripWorkspace() {
       },
     }));
 
-    if (detail.days.length > 0) {
-      const stillExists = keepSelectedDayId && detail.days.some((d) => d.id === keepSelectedDayId);
-      setSelectedDayId(stillExists ? keepSelectedDayId! : detail.days[0].id);
+    if (mergedDetail.days.length > 0) {
+      const stillExists = keepSelectedDayId && mergedDetail.days.some((d) => d.id === keepSelectedDayId);
+      setSelectedDayId(stillExists ? keepSelectedDayId! : mergedDetail.days[0].id);
     } else {
       setSelectedDayId(null);
     }
@@ -190,14 +239,68 @@ export default function MiniTripWorkspace() {
   const bootstrap = useCallback(async () => {
     setLoading(true);
     setError(null);
+    setPendingEditCount(countPendingDayEdits());
     try {
+      // Auto-claim one-time `#pair=<code...>` fragment from phone QR scan (fragment is never sent in HTTP requests!)
+      if (typeof window !== "undefined" && window.location.hash) {
+        const hashRaw = window.location.hash.replace(/^#/, "");
+        const hashParams = new URLSearchParams(hashRaw);
+        const pairCode = hashParams.get("pair");
+        if (pairCode) {
+          window.history.replaceState(null, "", window.location.pathname + window.location.search);
+          try {
+            await api.claimPhonePair(pairCode);
+            setAuthError(null);
+            setQuickToast("✅ 手机配对成功，已为你记住 30 天免登录");
+            setTimeout(() => setQuickToast(null), 3400);
+          } catch (pairErr) {
+            setAuthError((pairErr as Error).message || "配对链接已失效或已使用，请在电脑端重新扫码");
+          }
+        }
+      }
+
       const auth = await api.authStatus().catch(() => null);
+      if (auth) {
+        setAuthRequired(Boolean(auth.auth_required));
+        setTrustedLocal(Boolean(auth.trusted_local));
+        setCanPairPhone(Boolean(auth.can_pair_phone));
+        setPasswordLoginEnabled(Boolean(auth.password_login_enabled));
+      }
       if (auth && auth.auth_required && !auth.authenticated) {
+        clearOfflineCacheAndSw(false);
+        setPendingEditCount(countPendingDayEdits());
         setAuthLocked(true);
         setLoading(false);
         return;
       }
       setAuthLocked(false);
+
+      // Flush any offline-queued itinerary edits BEFORE fetching canonical server data
+      if (countPendingDayEdits() > 0) {
+        setSyncingOfflineEdits(true);
+        try {
+          const flushRes = await flushPendingDayEdits();
+          setPendingEditCount(countPendingDayEdits());
+          if (flushRes.authError) {
+            clearOfflineCacheAndSw(false);
+            setAuthRequired(true);
+            setAuthLocked(true);
+            setLoading(false);
+            return;
+          }
+          if (flushRes.conflicts > 0) {
+            setQuickToast(
+              `⚠️ 有 ${flushRes.conflicts} 处离线修改与服务端最新版本存在冲突，请在对应日程中选择保留版本`
+            );
+            setTimeout(() => setQuickToast(null), 4500);
+          } else if (flushRes.synced > 0) {
+            setQuickToast(`✅ 已自动同步离线期间的 ${flushRes.synced} 处行程修改`);
+            setTimeout(() => setQuickToast(null), 3200);
+          }
+        } finally {
+          setSyncingOfflineEdits(false);
+        }
+      }
 
       const [bricksCfg, list] = await Promise.all([
         api.getBricks().catch(() => null),
@@ -234,6 +337,9 @@ export default function MiniTripWorkspace() {
       }
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
+        clearOfflineCacheAndSw(false);
+        setPendingEditCount(countPendingDayEdits());
+        setAuthRequired(true);
         setAuthLocked(true);
       } else {
         const cached = readOfflineCache();
@@ -247,17 +353,19 @@ export default function MiniTripWorkspace() {
           setActiveTripId(fallbackId);
           const bundle = cached.bundles[String(fallbackId)];
           if (bundle) {
-            setTrip(bundle.trip);
+            const mergedCachedTrip = applyPendingEditsToTrip(bundle.trip);
+            setTrip(mergedCachedTrip);
             setExpenses(bundle.expenses || []);
             setReceipts(bundle.receipts || []);
             setBudgetSummary(bundle.budgetSummary || null);
             setWatches(bundle.watches || []);
             setProviders(bundle.providers || []);
             setFxInfo(bundle.fxInfo || null);
-            setSelectedDayId(bundle.trip.days[0]?.id ?? null);
+            setSelectedDayId(mergedCachedTrip.days[0]?.id ?? null);
           }
           setIsOffline(true);
           setOfflineSyncedAt(cached.updatedAt);
+          setPendingEditCount(countPendingDayEdits());
           setError(null);
         } else {
           setError(`无法连接后端服务 (${(err as Error).message})，请确认 MiniTrip 服务已启动。`);
@@ -289,6 +397,41 @@ export default function MiniTripWorkspace() {
     };
   }, [bootstrap]);
 
+  // Periodically probe `/api/health` while offline so transient backend restarts recover
+  // automatically even when browser `navigator.onLine` never transitioned false -> true.
+  useEffect(() => {
+    if (!isOffline || authLocked || typeof window === "undefined") return;
+    let cancelled = false;
+    const probe = async () => {
+      if (cancelled || document.hidden || navigator.onLine === false) return;
+      try {
+        await api.healthCheck();
+        if (!cancelled) {
+          setIsOffline(false);
+          void bootstrap();
+        }
+      } catch {
+        // Still offline; wait for next probe
+      }
+    };
+    const timer = window.setInterval(probe, 15000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [isOffline, authLocked, bootstrap]);
+
+  const handleRetryConnection = async () => {
+    try {
+      await api.healthCheck();
+      setIsOffline(false);
+      await bootstrap();
+    } catch {
+      setQuickToast("后端仍无法连接，你的离线编辑已安全保存在本地");
+      setTimeout(() => setQuickToast(null), 2600);
+    }
+  };
+
   const handleUnlockSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!authTokenInput.trim()) return;
@@ -313,6 +456,70 @@ export default function MiniTripWorkspace() {
     await loadTripBundle(activeTripId, selectedDayId);
   };
 
+  const handleLocalDayChange = useCallback(
+    (dayId: number, patch: { title?: string; content_md?: string }) => {
+      setTrip((prev) => {
+        if (!prev) return prev;
+        const nextDays = prev.days.map((d) =>
+          d.id === dayId
+            ? {
+                ...d,
+                title: patch.title !== undefined ? patch.title : d.title,
+                content_md: patch.content_md !== undefined ? patch.content_md : d.content_md,
+              }
+            : d
+        );
+        const nextTrip = { ...prev, days: nextDays };
+        writeOfflineCache((cache) => {
+          const existing = cache.bundles[String(prev.id)];
+          if (!existing) return cache;
+          return {
+            ...cache,
+            bundles: {
+              ...cache.bundles,
+              [String(prev.id)]: { ...existing, trip: nextTrip },
+            },
+          };
+        });
+        return nextTrip;
+      });
+    },
+    []
+  );
+
+  const handleManualSyncQueue = async () => {
+    if (syncingOfflineEdits) return;
+    setSyncingOfflineEdits(true);
+    try {
+      const res = await flushPendingDayEdits({ includeFailed: true });
+      setPendingEditCount(countPendingDayEdits());
+      if (res.authError) {
+        clearOfflineCacheAndSw(false);
+        setAuthRequired(true);
+        setAuthLocked(true);
+        return;
+      }
+      if (res.conflicts > 0) {
+        setQuickToast(`⚠️ 有 ${res.conflicts} 处日程存在版本冲突，请点开对应日程选择保留本机或服务端版本`);
+        setTimeout(() => setQuickToast(null), 4200);
+        if (activeTripId) {
+          await loadTripBundle(activeTripId, selectedDayId).catch(() => {});
+        }
+      } else if (res.synced > 0) {
+        setQuickToast(`✅ 已同步 ${res.synced} 处本地离线修改`);
+        setTimeout(() => setQuickToast(null), 2800);
+        if (activeTripId) {
+          await loadTripBundle(activeTripId, selectedDayId).catch(() => {});
+        }
+      } else if (res.failed > 0) {
+        setQuickToast(`⚠️ 同步失败：${res.lastError || "网络未就绪"}，修改已保留在本地`);
+        setTimeout(() => setQuickToast(null), 3200);
+      }
+    } finally {
+      setSyncingOfflineEdits(false);
+    }
+  };
+
   const handleSwitchTrip = async (id: number) => {
     setActiveTripId(id);
     try {
@@ -321,18 +528,20 @@ export default function MiniTripWorkspace() {
       const cached = readOfflineCache();
       const bundle = cached?.bundles?.[String(id)];
       if (bundle) {
-        setTrip(bundle.trip);
+        const merged = applyPendingEditsToTrip(bundle.trip);
+        setTrip(merged);
         setExpenses(bundle.expenses || []);
         setReceipts(bundle.receipts || []);
         setBudgetSummary(bundle.budgetSummary || null);
         setWatches(bundle.watches || []);
         setProviders(bundle.providers || []);
         setFxInfo(bundle.fxInfo || null);
-        setSelectedDayId(bundle.trip.days[0]?.id ?? null);
+        setSelectedDayId(merged.days[0]?.id ?? null);
         setIsOffline(true);
         setOfflineSyncedAt(cached?.updatedAt || null);
-        setQuickToast("当前离线，已切换到本地缓存行程");
-        setTimeout(() => setQuickToast(null), 2200);
+        setPendingEditCount(countPendingDayEdits());
+        setQuickToast("当前离线，已切换到本地缓存行程（可继续编辑并自动暂存）");
+        setTimeout(() => setQuickToast(null), 2600);
       }
     }
   };
@@ -523,13 +732,19 @@ export default function MiniTripWorkspace() {
             </span>
 
             {isOffline && (
-              <span
-                className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800"
-                title={offlineSyncedAt ? `离线缓存同步于 ${new Date(offlineSyncedAt).toLocaleString()}` : "离线只读模式"}
+              <button
+                type="button"
+                onClick={handleRetryConnection}
+                className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800 hover:bg-amber-100 cursor-pointer"
+                title={
+                  offlineSyncedAt
+                    ? `离线缓存同步于 ${new Date(offlineSyncedAt).toLocaleString()}（点击立即尝试重连，每 15 秒也会自动重连）`
+                    : "离线编辑模式：点击立即尝试重连，修改已自动暂存本地"
+                }
               >
                 <WifiOff className="h-3 w-3" />
-                离线只读
-              </span>
+                离线编辑中 · 重连
+              </button>
             )}
 
             <select
@@ -592,8 +807,19 @@ export default function MiniTripWorkspace() {
             </nav>
           )}
 
-          {/* Right: Clean Notifications Button (MCP fully handled by Personal Agent) */}
+          {/* Right: Phone QR Pairing + Notifications + Optional Logout for Paired/Remote Sessions */}
           <div className="flex items-center gap-1.5 shrink-0">
+            {canPairPhone && !authLocked && !isOffline && (
+              <button
+                type="button"
+                onClick={() => setShowPhonePair(true)}
+                title="生成一次性二维码，手机扫码免密打开"
+                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-[#E8DFD1] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#5C4D40] hover:bg-[#F3ECE1] transition cursor-pointer"
+              >
+                <Smartphone className="h-3.5 w-3.5 text-[#C96A3B]" />
+                <span className="hidden sm:inline">手机打开</span>
+              </button>
+            )}
             <button
               onClick={() => setShowSettings(true)}
               className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-[#2F6F5E] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#24594B] transition cursor-pointer"
@@ -601,6 +827,37 @@ export default function MiniTripWorkspace() {
               <Bell className="h-3.5 w-3.5" />
               <span>消息通知</span>
             </button>
+            {authRequired && !trustedLocal && !authLocked && (
+              <button
+                onClick={async () => {
+                  const unsynced = countPendingDayEdits();
+                  if (
+                    unsynced > 0 &&
+                    !window.confirm(
+                      `当前还有 ${unsynced} 处未同步的本地离线行程修改，退出登录将会清除这些草稿，确定继续吗？`
+                    )
+                  ) {
+                    return;
+                  }
+                  try {
+                    await api.authLogout();
+                  } catch {
+                    // ignore
+                  }
+                  clearOfflineCacheAndSw(true);
+                  setPendingEditCount(0);
+                  setTrips([]);
+                  setTrip(null);
+                  setActiveTripId(null);
+                  setAuthLocked(true);
+                }}
+                title="退出登录并清除本地离线缓存"
+                aria-label="退出登录"
+                className="inline-flex items-center justify-center rounded-xl border border-[#E8DFD1] bg-white p-1.5 text-[#786D62] hover:border-[#E7C2B0] hover:bg-[#FDF0E9] hover:text-[#C96A3B] transition cursor-pointer"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
         </div>
 
@@ -650,6 +907,35 @@ export default function MiniTripWorkspace() {
 
       {/* Main Content */}
       <main className="mx-auto max-w-[1360px] px-4 py-5 sm:px-6">
+        {pendingEditCount > 0 && !authLocked && (() => {
+          const qs = getPendingQueueSummary();
+          return (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-200 bg-amber-50/90 px-4 py-2.5 text-xs text-amber-900 shadow-[0_1px_2px_rgba(44,38,33,0.03)]">
+              <span className="inline-flex items-center gap-1.5 font-medium">
+                <CloudOff className="h-3.5 w-3.5 shrink-0 text-amber-700" />
+                {qs.conflict > 0
+                  ? `有 ${qs.conflict} 处离线日程与服务端最新版本冲突，请打开对应日程选择保留版本。`
+                  : qs.failed > 0 && qs.pending === 0
+                  ? `有 ${qs.failed} 处离线草稿被服务端拒绝（已停止自动重试），可在对应日程查看原因并重试或放弃。`
+                  : isOffline
+                  ? `当前离线：已为你暂存 ${qs.total} 处行程修改到本地，恢复连接后将自动同步。`
+                  : `检测到 ${qs.total} 处本地暂存的行程修改待同步。`}
+              </span>
+              {!isOffline && qs.pending + qs.failed > 0 && (
+                <button
+                  type="button"
+                  disabled={syncingOfflineEdits}
+                  onClick={handleManualSyncQueue}
+                  className="inline-flex items-center gap-1 rounded-xl bg-amber-700 px-3 py-1 text-[11px] font-semibold text-white hover:bg-amber-800 disabled:opacity-50 cursor-pointer"
+                >
+                  <RefreshCw className={`h-3 w-3 ${syncingOfflineEdits ? "animate-spin" : ""}`} />
+                  {syncingOfflineEdits ? "同步中…" : qs.failed > 0 ? "重试同步" : "立即同步"}
+                </button>
+              )}
+            </div>
+          );
+        })()}
+
         {!isOffline && versionInfo?.has_update && versionInfo.update_level === "required" && (
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#E5B89B] bg-[#FDF2EB] px-4 py-3 text-xs text-[#8C3D18] shadow-[0_1px_2px_rgba(44,38,33,0.04)]">
             <div className="space-y-0.5">
@@ -698,32 +984,59 @@ export default function MiniTripWorkspace() {
 
         {authLocked && (
           <div className="mx-auto mt-16 max-w-sm rounded-2xl border border-[#E8DFD1] bg-white p-6 shadow-sm">
-            <div className="flex items-center gap-2 text-base font-bold text-[#2C2621]">
-              <Lock className="h-4 w-4 text-[#C96A3B]" />
-              输入访问口令
-            </div>
-            <p className="mt-1.5 text-xs text-[#786D62]">
-              当前云端实例已开启私密保护，输入你在 `.env` 中设置的 `ACCESS_TOKEN` 即可解锁（本机记住 30 天）。
-            </p>
-            <form onSubmit={handleUnlockSubmit} className="mt-4 space-y-3">
-              <input
-                type="password"
-                autoFocus
-                required
-                placeholder="访问口令"
-                value={authTokenInput}
-                onChange={(e) => setAuthTokenInput(e.target.value)}
-                className="w-full rounded-xl border border-[#DFD3C3] bg-[#FBF8F3] px-3.5 py-2.5 text-sm focus:border-[#C96A3B] focus:outline-none"
-              />
-              {authError && <div className="text-xs font-medium text-[#C96A3B]">{authError}</div>}
-              <button
-                type="submit"
-                disabled={authSubmitting}
-                className="w-full rounded-xl bg-[#C96A3B] py-2.5 text-xs font-semibold text-white hover:bg-[#B2562A] cursor-pointer disabled:opacity-50"
-              >
-                {authSubmitting ? "验证中…" : "解锁进入"}
-              </button>
-            </form>
+            {passwordLoginEnabled ? (
+              <>
+                <div className="flex items-center gap-2 text-base font-bold text-[#2C2621]">
+                  <Lock className="h-4 w-4 text-[#C96A3B]" />
+                  输入访问口令
+                </div>
+                <p className="mt-1.5 text-xs text-[#786D62]">
+                  当前实例已开启口令保护，输入你在 `.env` 中设置的 `ACCESS_TOKEN` 即可解锁（记住 30 天），也可在已登录设备上点「手机打开」扫码连入。
+                </p>
+                <form onSubmit={handleUnlockSubmit} className="mt-4 space-y-3">
+                  <input
+                    type="password"
+                    autoFocus
+                    required
+                    placeholder="访问口令"
+                    value={authTokenInput}
+                    onChange={(e) => setAuthTokenInput(e.target.value)}
+                    className="w-full rounded-xl border border-[#DFD3C3] bg-[#FBF8F3] px-3.5 py-2.5 text-sm focus:border-[#C96A3B] focus:outline-none"
+                  />
+                  {authError && <div className="text-xs font-medium text-[#C96A3B]">{authError}</div>}
+                  <button
+                    type="submit"
+                    disabled={authSubmitting}
+                    className="w-full rounded-xl bg-[#C96A3B] py-2.5 text-xs font-semibold text-white hover:bg-[#B2562A] cursor-pointer disabled:opacity-50"
+                  >
+                    {authSubmitting ? "验证中…" : "解锁进入"}
+                  </button>
+                </form>
+              </>
+            ) : (
+              <>
+                <div className="flex items-center gap-2 text-base font-bold text-[#2C2621]">
+                  <Smartphone className="h-4 w-4 text-[#C96A3B]" />
+                  请在电脑端扫码配对
+                </div>
+                <p className="mt-2 text-xs leading-relaxed text-[#786D62]">
+                  为防止酒店或公共 Wi-Fi 上的陌生设备误入，局域网设备需要先配对一次：请打开电脑上的 MiniTrip（本机免登录），点击右上角 <strong>「手机打开」</strong> 用手机扫描一次性二维码即可免密连入并记住 30 天。
+                </p>
+                <p className="mt-2 text-[11px] text-[#9A8A78]">
+                  如果是 VPS / Docker 远端部署，请在 `.env` 中设置 `ACCESS_TOKEN` 后刷新即可口令登录。
+                </p>
+                {authError && (
+                  <div className="mt-3 rounded-xl border border-[#E7C2B0] bg-[#FDF0E9] px-3 py-2 text-xs font-medium text-[#9A4720]">
+                    {authError}
+                  </div>
+                )}
+              </>
+            )}
+            {pendingEditCount > 0 && (
+              <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-medium text-amber-900">
+                💾 你离线期间写的 {pendingEditCount} 处行程草稿已安全保留在本地，重新登录后会自动同步，不会丢失。
+              </div>
+            )}
           </div>
         )}
 
@@ -950,8 +1263,17 @@ export default function MiniTripWorkspace() {
                       tripId={trip.id}
                       day={selectedDay}
                       canDelete={trip.days.length > 1}
+                      isOffline={isOffline}
                       onRefresh={handleRefresh}
                       onDeleteDay={handleDeleteDay}
+                      onLocalDayChange={handleLocalDayChange}
+                      onPendingQueueChange={() => setPendingEditCount(countPendingDayEdits())}
+                      onAuthExpired={() => {
+                        clearOfflineCacheAndSw(false);
+                        setPendingEditCount(countPendingDayEdits());
+                        setAuthRequired(true);
+                        setAuthLocked(true);
+                      }}
                     />
                   ) : (
                     <div className="rounded-2xl border border-dashed border-[#DFD4C5] bg-white p-12 text-center text-sm text-[#786D62]">
@@ -1152,6 +1474,7 @@ export default function MiniTripWorkspace() {
           </form>
         </div>
       )}
+      <PhonePairModal open={showPhonePair} onClose={() => setShowPhonePair(false)} />
     </div>
   );
 }

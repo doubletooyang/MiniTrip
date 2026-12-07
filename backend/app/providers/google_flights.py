@@ -726,12 +726,16 @@ class GoogleFlightsProvider(BasePriceProvider):
         extra = watch.extra_params or {}
 
         proxy_url = resolve_proxy_url()
-        if proxy_url:
-            os.environ["HTTPS_PROXY"] = proxy_url
-            os.environ["HTTP_PROXY"] = proxy_url
 
         def _sync_search():
-            return SearchFlights().search(
+            searcher = SearchFlights()
+            if proxy_url:
+                try:
+                    sess = searcher.client._session()
+                    sess.proxies = {"http": proxy_url, "https": proxy_url}
+                except Exception:
+                    pass
+            return searcher.search(
                 filters,
                 top_n=5,
                 currency=(watch.currency or "CNY").upper(),
@@ -836,8 +840,9 @@ class GoogleFlightsProvider(BasePriceProvider):
                 norm_price = orig_price
                 if orig_curr != target_curr and orig_price > 0:
                     rate, _, _ = get_live_rate(orig_curr, target_curr)
-                    if rate > 0:
-                        norm_price = round(orig_price * rate, 2)
+                    if rate is None or rate <= 0:
+                        raise RuntimeError(f"暂缺 {orig_curr}→{target_curr} 汇率，已跳过假换算防误报")
+                    norm_price = round(orig_price * rate, 2)
                 quote = {
                     "platform": res.source_platform or p_name,
                     "platform_code": res.platform_code or p_code,
@@ -903,10 +908,13 @@ class GoogleFlightsProvider(BasePriceProvider):
 
         if not ok_items:
             if any(q["status"] == "sold_out" for q in non_ok):
-                raise NoMatchingInventoryError("；".join(q["note"] for q in non_ok if q["status"] == "sold_out"))
-            if non_ok and all(q["status"] == "verification_required" for q in non_ok):
-                raise VerificationRequiredError("；".join(q["note"] for q in non_ok))
-            raise RuntimeError("；".join(f"{q['platform']}: {q['note']}" for q in non_ok) or "未获取到机票报价")
+                err: Exception = NoMatchingInventoryError("；".join(q["note"] for q in non_ok if q["status"] == "sold_out"))
+            elif non_ok and all(q["status"] == "verification_required" for q in non_ok):
+                err = VerificationRequiredError("；".join(q["note"] for q in non_ok))
+            else:
+                err = RuntimeError("；".join(f"{q['platform']}: {q['note']}" for q in non_ok) or "未获取到机票报价")
+            setattr(err, "platform_quotes", non_ok)
+            raise err
 
         ok_items.sort(key=lambda pair: float(pair[1]["price"]))
         win_res, win_quote = ok_items[0]

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-import httpx
+import regex
 from bs4 import BeautifulSoup
 
 from app.config import settings
@@ -11,8 +11,15 @@ from app.models import PriceWatch
 from app.providers.base import BasePriceProvider, ProviderResult, VerificationRequiredError
 from app.services.browser_session import (
     detect_verification_page,
+    render_urls_in_ephemeral_browser,
     render_urls_in_persistent_browser,
     resolve_proxy_url,
+)
+from app.services.url_guard import (
+    UnsafeUrlError,
+    is_authenticated_ota_url,
+    safe_http_get,
+    validate_outbound_url_async,
 )
 
 logger = logging.getLogger(__name__)
@@ -54,12 +61,29 @@ def _detect_verification(html: str, status_code: int) -> bool:
     return detect_verification_page(html, status_code)
 
 
-async def render_html_with_playwright(url: str, wait_ms: int = 2500) -> tuple[str, str]:
-    """Render a JS-driven webpage via MiniTrip's persistent headless Chromium profile
-    (`data/browser_profile/`), return (html, visible_text), and immediately close the browser
-    to keep steady-state RAM near zero.
+async def render_html_with_playwright(
+    url: str,
+    wait_ms: int = 2500,
+    *,
+    use_persistent_profile: bool | None = None,
+) -> tuple[str, str]:
+    """Render a JS-driven webpage via headless Chromium and immediately close the browser.
+    - Trusted OTA domains (or explicit opt-in `use_persistent_profile=True`) reuse MiniTrip's
+      persistent profile (`data/browser_profile/`).
+    - Arbitrary non-OTA URLs default to a clean, cookie-free ephemeral context so OTA cookies
+      are never exposed to third-party pages.
+    - Always enforces SSRF URL validation before launching Playwright.
     """
-    pages = await render_urls_in_persistent_browser([("target", url)], wait_ms=wait_ms)
+    validated_url = await validate_outbound_url_async(url, has_proxy=bool(resolve_proxy_url()))
+    use_persistent = (
+        is_authenticated_ota_url(validated_url)
+        if use_persistent_profile is None
+        else bool(use_persistent_profile)
+    )
+    if use_persistent:
+        pages = await render_urls_in_persistent_browser([("target", validated_url)], wait_ms=wait_ms)
+    else:
+        pages = await render_urls_in_ephemeral_browser([("target", validated_url)], wait_ms=wait_ms)
     pg = pages["target"]
     if pg.verification_required:
         raise VerificationRequiredError(
@@ -156,6 +180,29 @@ def _resolve_yen_or_cny(url: str, text: str, watch_currency: str | None) -> str:
     return "CNY"
 
 
+MAX_USER_REGEX_LEN = 200
+MAX_REGEX_SCAN_CHARS = 200_000
+USER_REGEX_TIMEOUT_SECONDS = 1.0
+
+
+def _safe_user_regex_search(pattern: str, text: str, *, timeout_seconds: float = USER_REGEX_TIMEOUT_SECONDS):
+    """Execute user-provided `regex:<pattern>` with strict length bounds and native hard timeout
+    via the `regex` engine so catastrophic backtracking (ReDoS) can never hang the worker.
+    """
+    if not pattern:
+        raise ValueError("自定义正则表达式不能为空")
+    if len(pattern) > MAX_USER_REGEX_LEN:
+        raise ValueError(f"自定义正则表达式过长（超过 {MAX_USER_REGEX_LEN} 字符限制）")
+    try:
+        return regex.search(pattern, text[:MAX_REGEX_SCAN_CHARS], timeout=timeout_seconds)
+    except TimeoutError as exc:
+        raise ValueError(
+            f"自定义正则表达式匹配超时（>{timeout_seconds}s，疑似 ReDoS 回溯），已安全中止。"
+        ) from exc
+    except regex.error as exc:
+        raise ValueError(f"自定义正则表达式语法错误：{exc}") from exc
+
+
 def _extract_price_from_document(
     html: str,
     visible_text: str | None,
@@ -172,7 +219,7 @@ def _extract_price_from_document(
         hint = watch.selector_hint.strip()
         if hint.startswith("regex:"):
             pattern = hint[len("regex:") :].strip()
-            m = re.search(pattern, html) or re.search(pattern, text)
+            m = _safe_user_regex_search(pattern, html) or _safe_user_regex_search(pattern, text)
             if m:
                 val = float(m.group(1 if m.groups() else 0).replace(",", ""))
                 return ProviderResult(
@@ -276,16 +323,20 @@ class GenericWebPriceProvider(BasePriceProvider):
             ),
             "Accept-Language": "zh-CN,zh;q=0.9,ja;q=0.8,en;q=0.7",
         }
-        client_kwargs = {"follow_redirects": True, "timeout": 20.0, "headers": headers}
         proxy_url = resolve_proxy_url()
-        if proxy_url:
-            client_kwargs["proxy"] = proxy_url
+        use_auth_profile = True if (watch.extra_params or {}).get("use_authenticated_profile") is True else None
 
-        # Stage 1: Fast HTTP fetch
+        # Stage 1: Fast SSRF-safe HTTP fetch (validates every redirect hop)
         http_failed_err: str | None = None
+        effective_url = watch.target_url
         try:
-            async with httpx.AsyncClient(**client_kwargs) as client:
-                resp = await client.get(watch.target_url)
+            resp = await safe_http_get(
+                watch.target_url,
+                headers=headers,
+                timeout=20.0,
+                proxy_url=proxy_url,
+            )
+            effective_url = str(resp.url) or watch.target_url
             html = resp.text
             if _detect_verification(html, resp.status_code):
                 raise VerificationRequiredError(
@@ -295,21 +346,24 @@ class GenericWebPriceProvider(BasePriceProvider):
                 extracted = _extract_price_from_document(html, None, watch, plat_name, plat_code, "HTTP")
                 if extracted is not None:
                     return extracted
-        except VerificationRequiredError:
+        except (VerificationRequiredError, UnsafeUrlError, ValueError):
             raise
         except Exception as exc:
             http_failed_err = str(exc)
             logger.info("HTTP fast-path did not yield price for %s (%s); trying Playwright...", watch.target_url, exc)
 
-        # Stage 2: Automatic Playwright Headless Chromium JS Fallback
+        # Stage 2: Automatic Playwright Headless Chromium JS Fallback (isolated guest context for non-OTA URLs)
         try:
-            rendered_html, visible_text = await render_html_with_playwright(watch.target_url)
+            rendered_html, visible_text = await render_html_with_playwright(
+                effective_url,
+                use_persistent_profile=use_auth_profile,
+            )
             extracted = _extract_price_from_document(
                 rendered_html, visible_text, watch, plat_name, plat_code, "Playwright"
             )
             if extracted is not None:
                 return extracted
-        except VerificationRequiredError:
+        except (VerificationRequiredError, UnsafeUrlError, ValueError):
             raise
         except Exception as pw_exc:
             detail = f"Playwright 渲染失败：{pw_exc}"
