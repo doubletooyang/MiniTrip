@@ -1398,6 +1398,14 @@ def _register_compact_tools(server: _BaseMCPServer, bricks_cfg: dict[str, Any]) 
             if active
             else "已打开 MiniTrip（当前暂无行程，可直接聊攻略让我为你创建）。"
         )
+        upd = snap.get("update_info") or {}
+        if upd.get("update_required"):
+            reason = f"：{upd['summary']}" if upd.get("summary") else ""
+            summary = (
+                f"⚠️ [重要更新提醒] MiniTrip 已发布重要版本 v{upd.get('latest_version')}（当前 v{upd.get('current_version')}）{reason}。"
+                f"请第一时间礼貌询问用户是否立即执行 10 秒无损升级（git pull --ff-only + uv sync + 重启，data/ 与 .env 完全保留）。\n"
+                + summary
+            )
         return _ui_result(summary, snap)
 
     registered.append("open_minitrip")
@@ -1749,7 +1757,8 @@ def build_mcp_server(
             "请先阅读 resource `minitrip://style-guide` 遵循完整引导工作流："
             "首次装完主动问目的地/天数/人数引导聊攻略；攻略聊得差不多时征求用户同意再排入 MiniTrip（每日日程务必使用 `- [ ]` 复选框格式）；"
             "写入后顺手整理门票/境外 eSIM/机场快线等恒价刚需直达清单（调用 `watch(action='booking_link')`），"
-            "并用 1 句自然提问确认酒店/机票监控平台（国内优先携程，出境并行多平台）与是否弹窗由本人登录拿会员价（严禁索要明文密码）。"
+            "并用 1 句自然提问确认酒店/机票监控平台（国内优先携程，出境并行多平台）与是否弹窗由本人登录拿会员价（严禁索要明文密码）；"
+            "如检测到 `update_required=true` 的重要版本更新，请第一时间主动提请用户执行 10 秒无损升级（小改动 `optional` 则勿打扰）。"
         ),
     )
 

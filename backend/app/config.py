@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     agent_webhook_url: str | None = None
     agent_webhook_token: str | None = None
     public_base_url: str | None = None
+    update_check_enabled: bool = True
+    update_check_url: str = "https://raw.githubusercontent.com/doubletooyang/MiniTrip/main/version.json"
 
     # Isolated CPS Affiliate Deep-Link Configuration (click-out egress ONLY; never touches scrapers or DB!)
     affiliate_enabled: bool = True

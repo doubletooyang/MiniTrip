@@ -16,6 +16,7 @@ from app.services.bricks import load_bricks_config
 from app.services.currency import infer_local_currency
 from app.services.fx_live import get_trip_fx_reference
 from app.services.split_calc import compute_multi_currency_splits
+from app.services.updater import check_for_updates
 
 _TASK_LINE_RE = re.compile(r"^(\s*[-*]\s+\[)([ xX])(\]\s+)(.+)$")
 
@@ -152,6 +153,7 @@ def build_workspace_snapshot(
                 "view": view,
                 "surface_hint": surface_hint,
                 "bricks": bricks,
+                "update_info": check_for_updates(),
                 "trips": [],
                 "active_trip": None,
             }
@@ -289,6 +291,7 @@ def build_workspace_snapshot(
             "surface_hint": surface_hint,
             "highlight_watch_id": highlight_watch_id,
             "bricks": bricks,
+            "update_info": check_for_updates(),
             "trips": trip_summaries,
             "active_trip": {
                 "id": t.id,

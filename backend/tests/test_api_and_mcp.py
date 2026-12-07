@@ -304,9 +304,11 @@ def test_providers_registry_and_two_tier_anomaly(client: TestClient, sample_trip
 
 
 def test_minitrip_bricks_share_bundle_fx_and_channels(client: TestClient, sample_trip_id: int):
+    from app.services.updater import get_current_version
+
     health = client.get("/api/health").json()
     assert health["app"] == "MiniTrip"
-    assert health["version"] == "0.6.0"
+    assert health["version"] == get_current_version()
 
     bricks = client.get("/api/bricks").json()
     assert bricks["app"]["name"] == "MiniTrip"
@@ -1104,3 +1106,96 @@ def test_isolated_affiliate_deeplinks_egress_and_zero_db_contamination(client: T
     finally:
         for k, v in orig_vals.items():
             setattr(settings, k, v)
+
+
+def test_two_tier_version_update_checker_and_mcp_prompting(client: TestClient, capsys):
+    import cli
+    from app.config import settings
+    from app.services.updater import (
+        check_for_updates,
+        evaluate_manifest_against_current,
+        get_current_version,
+        reset_update_cache,
+    )
+
+    cur = get_current_version()
+    assert cur == "0.6.1"
+
+    # 1. Same version -> update_level="none"
+    same = evaluate_manifest_against_current("0.6.1", {"latest_version": "0.6.1", "min_required_version": "0.6.0", "update_level": "optional"})
+    assert same["has_update"] is False and same["update_required"] is False and same["update_level"] == "none"
+
+    # 2. Minor optional update -> optional, NOT required
+    opt = evaluate_manifest_against_current(
+        "0.6.1",
+        {"latest_version": "0.6.2", "min_required_version": "0.6.0", "update_level": "optional", "summary": "细微排版优化"},
+    )
+    assert opt["has_update"] is True and opt["update_required"] is False and opt["update_level"] == "optional"
+    assert opt["summary"] == "细微排版优化"
+
+    # 3. Major required update via `update_level="required"` OR `current < min_required_version`
+    req_by_flag = evaluate_manifest_against_current(
+        "0.6.1",
+        {"latest_version": "0.7.0", "min_required_version": "0.6.0", "update_level": "required", "summary": "新增 Trip.com/Agoda 预订支持"},
+    )
+    assert req_by_flag["has_update"] is True and req_by_flag["update_required"] is True and req_by_flag["update_level"] == "required"
+
+    req_by_min = evaluate_manifest_against_current(
+        "0.6.1",
+        {"latest_version": "0.7.0", "min_required_version": "0.7.0", "update_level": "optional", "summary": "核心协议升级"},
+    )
+    assert req_by_min["has_update"] is True and req_by_min["update_required"] is True and req_by_min["update_level"] == "required"
+
+    orig_enabled = settings.update_check_enabled
+    try:
+        settings.update_check_enabled = True
+        reset_update_cache()
+
+        # 4. Offline / network error fails silently and never blocks `/api/version` or `open_minitrip`
+        with patch("app.services.updater._fetch_remote_manifest", side_effect=RuntimeError("offline")):
+            v_off = client.get("/api/version?force=true").json()
+        assert v_off["has_update"] is False and v_off["update_level"] == "none" and v_off["current_version"] == cur
+
+        # 5. Required update -> `/api/version`, CLI `minitrip version`, and `open_minitrip` emit high-priority notice
+        fake_req = {
+            "latest_version": "0.7.0",
+            "min_required_version": "0.7.0",
+            "update_level": "required",
+            "summary": "Trip.com 与 Agoda 已解锁",
+        }
+        reset_update_cache()
+        with patch("app.services.updater._fetch_remote_manifest", return_value=fake_req):
+            v_req = client.get("/api/version?force=true").json()
+            assert v_req["update_required"] is True and v_req["update_level"] == "required"
+
+            srv_c, _ = mcp_server.build_mcp_server(profile="compact")
+            open_res = asyncio.run(srv_c.call_tool("open_minitrip", {}))
+            assert "重要更新提醒" in open_res.content[0].text
+            assert open_res.structured_content["update_info"]["update_level"] == "required"
+
+            assert cli.main(["version"]) == 0
+            cli_ver = json.loads(capsys.readouterr().out)
+            assert cli_ver["update_level"] == "required" and cli_ver["latest_version"] == "0.7.0"
+
+        # 6. Optional update -> quiet in `open_minitrip` text (no nagging), still visible in `structured_content.update_info`
+        fake_opt = {
+            "latest_version": "0.6.2",
+            "min_required_version": "0.6.0",
+            "update_level": "optional",
+            "summary": "小图标微调",
+        }
+        reset_update_cache()
+        with patch("app.services.updater._fetch_remote_manifest", return_value=fake_opt):
+            _ = check_for_updates(force=True)
+            srv_c, _ = mcp_server.build_mcp_server(profile="compact")
+            open_opt = asyncio.run(srv_c.call_tool("open_minitrip", {}))
+            assert "重要更新提醒" not in open_opt.content[0].text
+            assert open_opt.structured_content["update_info"]["update_level"] == "optional"
+
+        # 7. Disabled via UPDATE_CHECK_ENABLED=False
+        settings.update_check_enabled = False
+        reset_update_cache()
+        assert check_for_updates(force=True)["update_level"] == "none"
+    finally:
+        settings.update_check_enabled = orig_enabled
+        reset_update_cache()

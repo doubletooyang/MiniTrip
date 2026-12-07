@@ -17,6 +17,7 @@ from app.database import init_db
 from app.routers import expenses, notifications, receipts, trips, watches
 from app.services.bricks import load_bricks_config
 from app.services.scheduler import start_scheduler, stop_scheduler
+from app.services.updater import check_for_updates, get_current_version
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 ROOT_DIR = BACKEND_DIR.parent
@@ -92,7 +93,7 @@ app = FastAPI(
         "itinerary, maps, multi-platform price/availability monitor, multi-currency AA ledger, "
         "receipt inbox, and built-in remote `/mcp` endpoint."
     ),
-    version="0.6.0",
+    version=get_current_version(),
     lifespan=lifespan,
 )
 
@@ -132,7 +133,7 @@ async def optional_access_gate(request: Request, call_next):
 
     # 2. Optional Web / REST API authentication (`ACCESS_TOKEN` — zero friction locally when unset!)
     if path.startswith("/api/"):
-        if path in ("/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/logout"):
+        if path in ("/api/health", "/api/version", "/api/auth/status", "/api/auth/login", "/api/auth/logout"):
             return await call_next(request)
         if not _is_web_authenticated(request):
             return JSONResponse(
@@ -198,7 +199,7 @@ def health():
     return {
         "status": "ok",
         "app": settings.app_name,
-        "version": "0.6.0",
+        "version": get_current_version(),
         "single_process_ui": (FRONTEND_OUT_DIR / "index.html").exists(),
         "scheduler_enabled": settings.scheduler_enabled,
         "mcp_available": True,
@@ -206,6 +207,11 @@ def health():
         "auth_required": bool(settings.effective_web_token),
         "mcp_auth_required": bool(settings.effective_mcp_token),
     }
+
+
+@app.get("/api/version")
+def get_version_status(force: bool = False):
+    return check_for_updates(force=force)
 
 
 @app.get("/api/bricks")

@@ -29,6 +29,7 @@ import {
   TripDetail,
   TripFxInfo,
   TripSummary,
+  VersionStatus,
 } from "@/lib/api";
 import ItineraryView from "@/components/ItineraryView";
 import MapPanel from "@/components/MapPanel";
@@ -123,6 +124,8 @@ export default function MiniTripWorkspace() {
   const [authSubmitting, setAuthSubmitting] = useState(false);
   const [isOffline, setIsOffline] = useState(false);
   const [offlineSyncedAt, setOfflineSyncedAt] = useState<string | null>(null);
+  const [versionInfo, setVersionInfo] = useState<VersionStatus | null>(null);
+  const [dismissedOptionalVer, setDismissedOptionalVer] = useState<string | null>(null);
   const [quickToast, setQuickToast] = useState<string | null>(null);
   const [draggingDayId, setDraggingDayId] = useState<number | null>(null);
   const [dragOverDayId, setDragOverDayId] = useState<number | null>(null);
@@ -204,6 +207,9 @@ export default function MiniTripWorkspace() {
       setTrips(list);
       setIsOffline(false);
       setOfflineSyncedAt(null);
+      api.getVersionStatus().then((v) => {
+        if (v) setVersionInfo(v);
+      }).catch(() => {});
       writeOfflineCache((prev) => ({
         ...prev,
         bricks: bricksCfg ?? prev.bricks,
@@ -644,6 +650,40 @@ export default function MiniTripWorkspace() {
 
       {/* Main Content */}
       <main className="mx-auto max-w-[1360px] px-4 py-5 sm:px-6">
+        {!isOffline && versionInfo?.has_update && versionInfo.update_level === "required" && (
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#E5B89B] bg-[#FDF2EB] px-4 py-3 text-xs text-[#8C3D18] shadow-[0_1px_2px_rgba(44,38,33,0.04)]">
+            <div className="space-y-0.5">
+              <div className="font-bold">
+                ⚠️ MiniTrip 发布了重要更新 v{versionInfo.latest_version}（当前 v{versionInfo.current_version}）
+              </div>
+              <div className="text-[11px] opacity-90">
+                {versionInfo.summary ? `${versionInfo.summary} · ` : ""}
+                请对你的 Personal Agent 说「帮我更新 MiniTrip」进行 10 秒无损升级（行程与账本数据完全保留）。
+              </div>
+            </div>
+          </div>
+        )}
+
+        {!isOffline &&
+          versionInfo?.has_update &&
+          versionInfo.update_level === "optional" &&
+          dismissedOptionalVer !== versionInfo.latest_version && (
+            <div className="mb-4 flex items-center justify-between gap-2 rounded-xl border border-[#E8DFD1] bg-[#FAF6F0] px-3.5 py-2 text-[11px] text-[#6B5F54]">
+              <span>
+                ✨ 发现新版本 <strong className="text-[#2C2621]">v{versionInfo.latest_version}</strong>
+                {versionInfo.summary ? `（${versionInfo.summary}）` : ""} · 对你的 Agent 说「帮我更新 MiniTrip」即可无损升级
+              </span>
+              <button
+                type="button"
+                onClick={() => setDismissedOptionalVer(versionInfo.latest_version)}
+                className="shrink-0 rounded-md px-1.5 py-0.5 text-[#9A8A78] hover:bg-[#EFE7DB] hover:text-[#2C2621] cursor-pointer"
+                aria-label="关闭更新提示"
+              >
+                ✕
+              </button>
+            </div>
+          )}
+
         {loading && (
           <div className="flex h-64 items-center justify-center text-sm text-[#786D62]">
             加载中…

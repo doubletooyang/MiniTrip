@@ -16,6 +16,18 @@ export const API_BASE = resolveApiBase();
 
 export type MapProvider = "google" | "amap" | "baidu";
 
+export interface VersionStatus {
+  current_version: string;
+  latest_version: string;
+  min_required_version: string;
+  has_update: boolean;
+  update_required: boolean;
+  update_level: "none" | "optional" | "required";
+  summary: string;
+  repo_url: string;
+  checked_at: string;
+}
+
 export interface TripDay {
   id: number;
   trip_id: number;
@@ -354,6 +366,8 @@ export const api = {
       body: JSON.stringify({ token }),
     }),
   authLogout: () => req<{ authenticated: boolean }>("/api/auth/logout", { method: "POST" }),
+  getVersionStatus: (force = false) =>
+    req<VersionStatus>(`/api/version${force ? "?force=true" : ""}`),
 
   // Trips & Days
   listTrips: () => req<TripSummary[]>("/api/trips"),

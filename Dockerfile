@@ -25,7 +25,7 @@ RUN cd backend && uv sync --no-dev && uv run playwright install --with-deps chro
 COPY backend/app ./backend/app
 COPY backend/mcp_server.py ./backend/
 COPY --from=web-builder /backend/app/mcp_app_dist ./backend/app/mcp_app_dist
-COPY SKILL.md bricks.json ./
+COPY SKILL.md bricks.json version.json ./
 COPY --from=web-builder /web/out ./frontend/out
 
 ENV DATABASE_PATH=/data/minitrip.db

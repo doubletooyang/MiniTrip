@@ -1,0 +1,7 @@
+{
+  "latest_version": "0.6.1",
+  "min_required_version": "0.6.0",
+  "update_level": "optional",
+  "summary": "已接入携程/Klook/Airalo 直达预订深链、极简主动引导工作流与两级版本无损自升级检测。",
+  "repo_url": "https://github.com/doubletooyang/MiniTrip"
+}

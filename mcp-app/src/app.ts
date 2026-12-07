@@ -135,6 +135,15 @@ interface ActiveTrip {
   pending_receipts: ReceiptItem[];
 }
 
+interface UpdateInfo {
+  current_version?: string;
+  latest_version?: string;
+  has_update?: boolean;
+  update_required?: boolean;
+  update_level?: "none" | "optional" | "required" | string;
+  summary?: string;
+}
+
 interface WorkspaceSnapshot {
   view?: "itinerary" | "monitor" | "ledger" | string;
   surface_hint?: string;
@@ -143,6 +152,7 @@ interface WorkspaceSnapshot {
     app?: { title?: string };
     bricks?: Record<string, { enabled?: boolean; label?: string }>;
   };
+  update_info?: UpdateInfo;
   trips: TripSummary[];
   active_trip: ActiveTrip | null;
   last_action?: Record<string, unknown>;
@@ -155,6 +165,7 @@ let activeTab: "itinerary" | "monitor" | "ledger" = "itinerary";
 let selectedDayId: number | null = null;
 let busyWatchId: number | null = null;
 let busyReceiptId: number | null = null;
+let dismissedOptionalVer: string | null = null;
 let toastMsg: string | null = null;
 let toastTimer: number | null = null;
 let hostCaps: McpUiHostCapabilities | undefined = undefined;
@@ -733,6 +744,36 @@ function render(): void {
 
   const toastHtml = toastMsg ? `<div class="mt-toast"><span>${esc(toastMsg)}</span></div>` : "";
 
+  const upd = snapshot.update_info;
+  let updateBannerHtml = "";
+  if (upd?.has_update && upd.update_level === "required") {
+    const upgradeBtn = canMsg
+      ? `<button class="mt-btn primary sm" data-action="request-upgrade" data-ver="${esc(upd.latest_version || "")}">⚡ 一键无损升级</button>`
+      : "";
+    updateBannerHtml = `
+      <div style="margin:8px 0;padding:10px 12px;border-radius:12px;border:1px solid #E5B89B;background:#FDF2EB;color:#8C3D18;font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <div>
+          <strong>⚠️ MiniTrip 重要更新 v${esc(upd.latest_version || "")}</strong>
+          <div style="font-size:11px;opacity:0.9;margin-top:2px;">${esc(upd.summary || "建议立即更新以获取最新比价与预订支持")}（行程与账本数据完全保留）</div>
+        </div>
+        ${upgradeBtn}
+      </div>
+    `;
+  } else if (upd?.has_update && upd.update_level === "optional" && dismissedOptionalVer !== (upd.latest_version || "")) {
+    const upgradeBtn = canMsg
+      ? `<button class="mt-btn sm" data-action="request-upgrade" data-ver="${esc(upd.latest_version || "")}">升级</button>`
+      : "";
+    updateBannerHtml = `
+      <div style="margin:8px 0;padding:7px 10px;border-radius:10px;border:1px solid #E8DFD1;background:#FAF6F0;color:#6B5F54;font-size:11px;display:flex;align-items:center;justify-content:space-between;gap:8px;">
+        <span>✨ 发现新版本 <strong>v${esc(upd.latest_version || "")}</strong>${upd.summary ? `（${esc(upd.summary)}）` : ""}</span>
+        <span style="display:inline-flex;align-items:center;gap:6px;">
+          ${upgradeBtn}
+          <button class="mt-btn sm" data-action="dismiss-update" data-ver="${esc(upd.latest_version || "")}" aria-label="关闭">✕</button>
+        </span>
+      </div>
+    `;
+  }
+
   root.innerHTML = `
     <div class="mt-header">
       <div class="mt-brand-group">
@@ -743,6 +784,8 @@ function render(): void {
       </div>
       <div class="mt-tabs" role="tablist">${tabsHtml}</div>
     </div>
+
+    ${updateBannerHtml}
 
     <div class="mt-meta-row">
       ${datePill}
@@ -893,6 +936,22 @@ root.addEventListener("click", async (ev) => {
       role: "user",
       content: [{ type: "text", text: "帮我规划一趟 5 天旅行，按天写入 MiniTrip 并附上地图与比价监控。" }],
     });
+    return;
+  }
+
+  if (action === "dismiss-update") {
+    dismissedOptionalVer = el.dataset.ver || "";
+    render();
+    return;
+  }
+
+  if (action === "request-upgrade" && isConnected && hostCaps?.message) {
+    const ver = el.dataset.ver ? ` v${el.dataset.ver}` : "";
+    await app.sendMessage({
+      role: "user",
+      content: [{ type: "text", text: `请帮我无损更新 MiniTrip 到最新版本${ver}并重启服务（保留 data/ 与 .env）。` }],
+    });
+    showToast("已通知 Personal Agent 执行无损升级");
   }
 });
 

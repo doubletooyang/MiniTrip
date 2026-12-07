@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from app.services.scheduler import poll_due_watches_once
+from app.services.updater import check_for_updates
 import mcp_server
 
 
@@ -184,6 +185,10 @@ def main(argv: list[str] | None = None) -> int:
     p_bu = s_b.add_parser("update")
     p_bu.add_argument("--json", required=True, dest="payload_json")
 
+    # --- version ---
+    p_v = sub.add_parser("version", help="Check current version and two-tier GitHub update status")
+    p_v.add_argument("--force", action="store_true", help="Bypass 6h cache and check remote version.json now")
+
     args = parser.parse_args(argv)
 
     if args.domain == "trip":
@@ -308,6 +313,9 @@ def main(argv: list[str] | None = None) -> int:
             _print_out(mcp_server.get_bricks_config())
         elif args.action == "update":
             _print_out(mcp_server.update_bricks_config(json.dumps(_load_json_arg(args.payload_json), ensure_ascii=False)))
+
+    elif args.domain == "version":
+        _print_out(check_for_updates(force=args.force))
 
     return 0
 

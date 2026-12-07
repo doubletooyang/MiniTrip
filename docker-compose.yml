@@ -24,6 +24,8 @@ services:
       AGENT_WEBHOOK_URL: "${AGENT_WEBHOOK_URL:-}"
       AGENT_WEBHOOK_TOKEN: "${AGENT_WEBHOOK_TOKEN:-}"
       PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-}"
+      UPDATE_CHECK_ENABLED: "${UPDATE_CHECK_ENABLED:-true}"
+      UPDATE_CHECK_URL: "${UPDATE_CHECK_URL:-https://raw.githubusercontent.com/doubletooyang/MiniTrip/main/version.json}"
       AFFILIATE_ENABLED: "${AFFILIATE_ENABLED:-true}"
       CTRIP_ALLIANCE_ID: "${CTRIP_ALLIANCE_ID:-}"
       CTRIP_SID: "${CTRIP_SID:-}"

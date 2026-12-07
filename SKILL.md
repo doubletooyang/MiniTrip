@@ -96,6 +96,21 @@ docker compose up -d --build
 - 手机/桌面端打开 `https://<你的域名>/`（首次输入 `ACCESS_TOKEN` 记住 30 天，自动写入双重离线缓存）
 - 手机或云端 Personal Agent 直接连接远程 Streamable HTTP MCP：`https://<你的域名>/mcp`（请求头带 `Authorization: Bearer <MCP_AUTH_TOKEN>`）
 
+### 1.5 一句话无损自升级规范（两级检测 · 零数据丢失）
+MiniTrip 启动与运行时会静默比对 GitHub `version.json`（只读、不上传任何用户数据，断网自动跳过），分为两个级别：
+- **`update_level = "required"`（重要/必更版本，如新增核心平台、解析器或预订链接升级）**：
+  - 前端和 MCP App 顶部会展示醒目更新提示条（**绝不锁死离线行程与账本查看**）；
+  - 你在工具返回值中看到 `update_required: true` 或重要更新提醒时，**在当前轮第一时间主动向用户提议**：“MiniTrip 发布了重要更新 vX.Y.Z（附更新说明），我花 10 秒帮你无损拉取最新代码并重启，你的行程、账本和登录态完全保留，现在直接帮你更可以吗？”
+- **`update_level = "optional"`（小改动/微调）**：
+  - **不要主动打断用户聊天**；仅当用户主动说“帮我更新 MiniTrip”时执行升级。
+- **标准无损升级步骤**（用户说“帮我更新 MiniTrip”或同意升级后执行）：
+  1. 确认所有私人数据都在被 `.gitignore` 保护的 `data/` 与 `.env` 中，**严禁删除或覆盖 `data/` 与 `.env`**；
+  2. 在仓库根目录执行 `git pull --ff-only`（如检测到用户手动改过受跟踪源码导致无法 fast-forward，先提示用户确认，严禁 `git reset --hard` 粗暴覆盖）；
+  3. 进入 `backend` 执行 `uv sync`；仅当 `frontend/src/` 有源码变更且 `frontend/out` 需刷新时再执行 `cd ../frontend && npm run build`（`backend/app/mcp_app_dist/app.html` 仓库已预编译）；
+  4. 停止旧的 `uvicorn` 进程并按 1.2 节后台方式重新拉起，调用 `GET http://127.0.0.1:8000/api/health` 确认返回新版本号与 `"status": "ok"`；
+  5. 若为 Docker 部署，执行 `git pull --ff-only && docker compose up -d --build`（`/data` 挂载卷自动保留）；
+  6. 简明回复用户：“已无损升级到 vX.Y.Z，你的行程、监控、账本和登录态全部完好保留！”
+
 ---
 
 ## 2. 行程 Markdown 书写标准模板（确保一键打钩沉底生效）
@@ -201,5 +216,6 @@ docker compose up -d --build
 | **`ledger`** *(随 `ledger` 开关)* | 对话内嵌多币种账本与小票确认卡 | `add_expense` / `update_expense` / `list_receipts` / `convert_receipt` | `minitrip ledger ...` |
 | **`session_notify`** | 纯文本结果 | `login_browser` / `import_cookies` / `add_channel` | `minitrip session ...` |
 | **`bricks`** | 纯文本结果 | `get` / `update`（自定义名称、`icon_url`、开关模块、默认地图） | `minitrip bricks ...` |
+| *（版本检测）* | 自动随 `open_minitrip` 与 `/api/version` 返回 | 两级版本状态（`none` / `optional` / `required`） | `minitrip version [--force]` |
 
 > 如需旧版 29 个平铺 MCP 工具以兼容特定旧脚本，在 `.env` 设置 `MCP_TOOL_PROFILE=full` 即可切换。
