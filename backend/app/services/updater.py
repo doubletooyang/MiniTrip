@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 VERSION_FILE_PATH = ROOT_DIR / "version.json"
 DEFAULT_REPO_URL = "https://github.com/doubletooyang/MiniTrip"
-_FALLBACK_VERSION = "0.6.1"
+_FALLBACK_VERSION = "0.7.0"
 _CACHE_TTL_OK_SECONDS = 6 * 3600
 _CACHE_TTL_ERR_SECONDS = 300
 
@@ -48,7 +48,7 @@ def get_local_manifest() -> dict[str, Any]:
             logger.debug("Failed to read local version.json: %s", exc)
     return {
         "latest_version": _FALLBACK_VERSION,
-        "min_required_version": "0.6.0",
+        "min_required_version": "0.7.0",
         "update_level": "optional",
         "summary": "",
         "repo_url": DEFAULT_REPO_URL,

@@ -1,6 +1,6 @@
 [project]
 name = "minitrip-backend"
-version = "0.6.1"
+version = "0.7.0"
 description = "MiniTrip: Lightweight self-hosted travel workspace for Personal Agents — itinerary, maps, multi-platform price/availability monitor, multi-currency AA ledger, receipt inbox, and MCP server."
 requires-python = ">=3.10"
 dependencies = [

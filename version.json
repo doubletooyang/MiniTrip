@@ -1,7 +1,7 @@
 {
-  "latest_version": "0.6.1",
-  "min_required_version": "0.6.0",
-  "update_level": "optional",
-  "summary": "English-first zero-server offline pocket PWA (138KB first load + .html pocket card / .minitrip.json), 44KB native MCP App, accuracy-first multi-OTA & availability monitoring, Cloud-VM L3 hardening, and chat-before-reveal workflow.",
+  "latest_version": "0.7.0",
+  "min_required_version": "0.7.0",
+  "update_level": "required",
+  "summary": "English-first default (Agent-driven Chinese switch), zero-server offline pocket PWA (143KB first load + .html pocket card & .minitrip.json), 49KB native MCP App, accuracy-first multi-OTA & availability monitoring, Cloud-VM L3 hardening, and chat-before-reveal workflow.",
   "repo_url": "https://github.com/doubletooyang/MiniTrip"
 }

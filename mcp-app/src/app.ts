@@ -186,7 +186,7 @@ toastHost.style.pointerEvents = "none";
 document.body.appendChild(toastHost);
 
 const app = new App(
-  { name: "MiniTrip", version: "0.6.1" },
+  { name: "MiniTrip", version: "0.7.0" },
   { availableDisplayModes: ["inline", "fullscreen"] },
 );
 

@@ -1134,30 +1134,30 @@ def test_two_tier_version_update_checker_and_mcp_prompting(client: TestClient, c
     )
 
     cur = get_current_version()
-    assert cur == "0.6.1"
+    assert cur == "0.7.0"
 
     # 1. Same version -> update_level="none"
-    same = evaluate_manifest_against_current("0.6.1", {"latest_version": "0.6.1", "min_required_version": "0.6.0", "update_level": "optional"})
+    same = evaluate_manifest_against_current("0.7.0", {"latest_version": "0.7.0", "min_required_version": "0.7.0", "update_level": "required"})
     assert same["has_update"] is False and same["update_required"] is False and same["update_level"] == "none"
 
     # 2. Minor optional update -> optional, NOT required
     opt = evaluate_manifest_against_current(
-        "0.6.1",
-        {"latest_version": "0.6.2", "min_required_version": "0.6.0", "update_level": "optional", "summary": "细微排版优化"},
+        "0.7.0",
+        {"latest_version": "0.7.1", "min_required_version": "0.7.0", "update_level": "optional", "summary": "Minor layout polish"},
     )
     assert opt["has_update"] is True and opt["update_required"] is False and opt["update_level"] == "optional"
-    assert opt["summary"] == "细微排版优化"
+    assert opt["summary"] == "Minor layout polish"
 
-    # 3. Major required update via `update_level="required"` OR `current < min_required_version`
+    # 3. Major required update via `update_level="required"` OR `current < min_required_version` (including 0.6.1 -> 0.7.0!)
     req_by_flag = evaluate_manifest_against_current(
         "0.6.1",
-        {"latest_version": "0.7.0", "min_required_version": "0.6.0", "update_level": "required", "summary": "新增 Trip.com/Agoda 预订支持"},
+        {"latest_version": "0.7.0", "min_required_version": "0.6.0", "update_level": "required", "summary": "English-first lightweight v0.7.0"},
     )
     assert req_by_flag["has_update"] is True and req_by_flag["update_required"] is True and req_by_flag["update_level"] == "required"
 
     req_by_min = evaluate_manifest_against_current(
         "0.6.1",
-        {"latest_version": "0.7.0", "min_required_version": "0.7.0", "update_level": "optional", "summary": "核心协议升级"},
+        {"latest_version": "0.7.0", "min_required_version": "0.7.0", "update_level": "optional", "summary": "Core upgrade"},
     )
     assert req_by_min["has_update"] is True and req_by_min["update_required"] is True and req_by_min["update_level"] == "required"
 
@@ -1173,10 +1173,10 @@ def test_two_tier_version_update_checker_and_mcp_prompting(client: TestClient, c
 
         # 5. Required update -> `/api/version`, CLI `minitrip version`, and `open_minitrip` emit high-priority notice
         fake_req = {
-            "latest_version": "0.7.0",
-            "min_required_version": "0.7.0",
+            "latest_version": "0.8.0",
+            "min_required_version": "0.8.0",
             "update_level": "required",
-            "summary": "Trip.com 与 Agoda 已解锁",
+            "summary": "New provider upgrade",
         }
         reset_update_cache()
         with patch("app.services.updater._fetch_remote_manifest", return_value=fake_req):
@@ -1190,14 +1190,14 @@ def test_two_tier_version_update_checker_and_mcp_prompting(client: TestClient, c
 
             assert cli.main(["version"]) == 0
             cli_ver = json.loads(capsys.readouterr().out)
-            assert cli_ver["update_level"] == "required" and cli_ver["latest_version"] == "0.7.0"
+            assert cli_ver["update_level"] == "required" and cli_ver["latest_version"] == "0.8.0"
 
         # 6. Optional update -> quiet in `open_minitrip` text (no nagging), still visible in `structured_content.update_info`
         fake_opt = {
-            "latest_version": "0.6.2",
-            "min_required_version": "0.6.0",
+            "latest_version": "0.7.1",
+            "min_required_version": "0.7.0",
             "update_level": "optional",
-            "summary": "小图标微调",
+            "summary": "Icon polish",
         }
         reset_update_cache()
         with patch("app.services.updater._fetch_remote_manifest", return_value=fake_opt):
