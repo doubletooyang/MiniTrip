@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlsplit
@@ -18,7 +19,9 @@ logger = logging.getLogger(__name__)
 ALLOWED_APPRISE_SCHEMES: frozenset[str] = frozenset(
     {
         "wecom",
+        "wecombot",
         "schan",
+        "serverchan",
         "wxpusher",
         "bark",
         "barks",
@@ -49,17 +52,66 @@ ALLOWED_APPRISE_SCHEMES: frozenset[str] = frozenset(
     }
 )
 
+_NATIVE_HTTPX_SCHEMES: frozenset[str] = frozenset(
+    {"wecom", "wecombot", "schan", "serverchan", "wxpusher", "bark", "barks", "tgram"}
+)
+
 
 def validate_apprise_url(url: str) -> str:
-    """Validate that a notification URL uses an explicitly whitelisted Apprise scheme
-    (rejects dangerous schemes such as `file://`, `exec://`, `javascript:`, etc.).
+    """Validate that a notification URL is a SINGLE URL using an explicitly whitelisted Apprise
+    scheme, rejecting multi-URL delimiters (commas, whitespace, semicolons, percent-encoded
+    delimiters), backslashes, and SSRF targets (loopback/private/metadata IPs & local domains).
     """
+    import ipaddress
+    from app.services.url_guard import _BLOCKED_HOSTNAMES, _BLOCKED_SUFFIXES, _is_disallowed_ip
+
     cleaned = (url or "").strip()
-    if "://" not in cleaned:
-        raise ValueError("推送地址格式无效，必须包含合法协议头（例如 wecom://、tgram://、bark://）")
-    scheme = cleaned.split("://", 1)[0].strip().lower()
+    if not cleaned:
+        raise ValueError("推送地址不能为空")
+    if any(ch.isspace() or ord(ch) < 32 or ch in (",", ";", "\\", "#") for ch in cleaned):
+        raise ValueError("推送地址只能填写单条有效 URL，禁止包含逗号、分号、反斜杠、井号(#)、空格或换行符")
+    low = cleaned.lower()
+    if any(tok in low for tok in ("%2c", "%3b", "%0a", "%0d", "%23")):
+        raise ValueError("推送地址禁止包含编码后的分隔符、锚点或换行符")
+    if cleaned.count("://") != 1:
+        raise ValueError("推送地址格式无效，必须且只能包含一个合法协议头（例如 wecom://、tgram://、bark://）")
+    scheme, remainder = cleaned.split("://", 1)
+    scheme = scheme.strip().lower()
+    if not remainder.strip():
+        raise ValueError("推送地址缺少目标密钥或服务器信息")
     if scheme not in ALLOWED_APPRISE_SCHEMES:
         raise ValueError(f"不支持的推送协议 `{scheme}://`，请使用受支持的通知渠道协议")
+
+    # SSRF protection on custom-host Apprise schemes (json://, form://, bark://, ntfy://, etc.)
+    if not settings.allow_private_watch_urls:
+        parsed_host = (urlsplit(f"https://{remainder}").hostname or "").strip().lower().rstrip(".")
+        if parsed_host:
+            if parsed_host in _BLOCKED_HOSTNAMES or any(parsed_host.endswith(s) for s in _BLOCKED_SUFFIXES):
+                raise ValueError(f"出于安全防护（SSRF），推送地址禁止指向本机或内网域名 `{parsed_host}`")
+            try:
+                ip_obj = ipaddress.ip_address(parsed_host)
+            except ValueError:
+                ip_obj = None
+            if ip_obj is not None and _is_disallowed_ip(ip_obj):
+                raise ValueError(f"出于安全防护（SSRF），推送地址禁止指向私网/回环/元数据 IP `{parsed_host}`")
+
+    if scheme not in _NATIVE_HTTPX_SCHEMES:
+        try:
+            import apprise
+        except ImportError as exc:
+            raise ValueError(
+                f"推送协议 `{scheme}://` 需要可选依赖 `apprise`。"
+                "请先运行 `uv sync --extra notify-extra`，或改用免额外依赖的原生手机渠道（wecom / serverchan / wxpusher / bark / telegram）。"
+            ) from exc
+        try:
+            probe = apprise.Apprise()
+            probe.add(cleaned)
+            if len(probe) > 1:
+                raise ValueError("单条推送渠道仅允许配置 1 个目标地址，已拒绝复合地址")
+        except ValueError:
+            raise
+        except Exception:
+            pass
     return cleaned
 
 
@@ -176,26 +228,56 @@ CHANNEL_TEMPLATES = [
 ]
 
 
+_CHANNEL_TYPE_ALLOWED_SCHEMES: dict[str, frozenset[str]] = {
+    "wecom": frozenset({"wecom", "wecombot"}),
+    "serverchan": frozenset({"schan", "serverchan"}),
+    "wxpusher": frozenset({"wxpusher"}),
+    "bark": frozenset({"bark", "barks"}),
+    "telegram": frozenset({"tgram"}),
+    "email": frozenset({"mailto", "mailtos"}),
+}
+
+
 def build_apprise_url(channel_type: str, credential: str) -> str:
-    """Converts a plain user credential/key into an Apprise URL (if not already a full URL)."""
+    """Converts a plain user credential/webhook URL into a strictly typed Apprise URL.
+    Enforces that named channel types cannot be used to smuggle unrelated schemes (e.g. `json://`).
+    """
     cred = (credential or "").strip()
-    if "://" in cred:
-        return cred
-    ct = (channel_type or "").lower()
+    ct = (channel_type or "").strip().lower()
+
+    # Handle full HTTPS webhook URLs pasted by users BEFORE generic scheme pass-through
     if ct == "wecom":
-        if "key=" in cred:
-            cred = cred.split("key=", 1)[1].split("&", 1)[0]
-        return f"wecom://{cred}"
-    if ct == "serverchan":
+        if cred.lower().startswith(("http://", "https://")) and "key=" in cred:
+            key = cred.split("key=", 1)[1].split("&", 1)[0].strip()
+            return f"wecom://{key}"
+        if "://" not in cred:
+            if "key=" in cred:
+                cred = cred.split("key=", 1)[1].split("&", 1)[0].strip()
+            return f"wecom://{cred}"
+    elif ct == "bark":
+        if cred.lower().startswith(("http://", "https://")):
+            parsed = urlsplit(cred)
+            key = parsed.path.strip("/").split("/", 1)[0]
+            host = parsed.netloc or "api.day.app"
+            scheme = "barks" if parsed.scheme.lower() == "https" else "bark"
+            return f"{scheme}://{key}@{host}"
+        if "://" not in cred:
+            return f"bark://{cred}@api.day.app"
+    elif ct == "serverchan" and "://" not in cred:
         return f"schan://{cred}"
-    if ct == "wxpusher":
+    elif ct == "wxpusher" and "://" not in cred:
         return f"wxpusher://{cred}"
-    if ct == "bark":
-        if cred.startswith("http"):
-            cred = cred.rstrip("/").rsplit("/", 1)[-1]
-        return f"bark://{cred}@api.day.app"
-    if ct == "telegram":
+    elif ct == "telegram" and "://" not in cred:
         return f"tgram://{cred}"
+
+    if "://" in cred:
+        scheme = cred.split("://", 1)[0].strip().lower()
+        expected = _CHANNEL_TYPE_ALLOWED_SCHEMES.get(ct)
+        if expected is not None and scheme not in expected:
+            raise ValueError(
+                f"渠道类型 `{ct}` 不允许使用 `{scheme}://` 协议（如需自定义协议请选择 custom_apprise）"
+            )
+        return cred
     return cred
 
 
@@ -210,19 +292,189 @@ def _harden_apprise_url_against_bot_preview(url: str) -> str:
     return raw
 
 
+def _send_native_httpx(safe_url: str, title: str, body: str) -> bool | None:
+    """Zero-Apprise lightweight `httpx` direct push for the 5 core mobile personal channels:
+    WeCom webhook (`wecom://`), ServerChan (`schan://`), WxPusher (`wxpusher://`),
+    Bark (`bark://`/`barks://`), and Telegram (`tgram://`, always disabling link previews).
+    Returns `True`/`False` when handled natively, or `None` for non-core schemes handled by optional `apprise`.
+    """
+    from app.services.browser_session import resolve_proxy_url
+    from app.services.url_guard import validate_outbound_url
+
+    scheme, remainder = safe_url.split("://", 1)
+    scheme = scheme.strip().lower()
+    if scheme not in _NATIVE_HTTPX_SCHEMES:
+        return None
+
+    # Strip query & fragment strictly so `#` or `?` can never spoof host/path/parameters
+    clean_rem = remainder.split("#", 1)[0].split("?", 1)[0].strip("/")
+    proxy_url = resolve_proxy_url()
+    client_kwargs: dict[str, Any] = {"timeout": 10.0, "follow_redirects": False}
+    if proxy_url:
+        client_kwargs["proxy"] = proxy_url
+
+    try:
+        with httpx.Client(**client_kwargs) as client:
+            if scheme in ("wecom", "wecombot"):
+                key = clean_rem.split("/", 1)[0].strip()
+                if not re.fullmatch(r"[A-Za-z0-9_-]{4,128}", key):
+                    return False
+                resp = client.post(
+                    "https://qyapi.weixin.qq.com/cgi-bin/webhook/send",
+                    params={"key": key},
+                    json={"msgtype": "markdown", "markdown": {"content": f"**{title}**\n{body}"}},
+                )
+                return resp.status_code == 200 and int((resp.json() or {}).get("errcode", 0)) == 0
+
+            if scheme in ("schan", "serverchan"):
+                send_key = clean_rem.split("/", 1)[0].strip()
+                if not re.fullmatch(r"[A-Za-z0-9_-]{4,128}", send_key):
+                    return False
+                m_sctp = re.fullmatch(r"sctp(\d+)t[A-Za-z0-9_-]+", send_key, re.IGNORECASE)
+                if m_sctp:
+                    uid = m_sctp.group(1)
+                    ep = f"https://{uid}.push.ft07.com/send/{send_key}.send"
+                else:
+                    ep = f"https://sctapi.ftqq.com/{send_key}.send"
+                validate_outbound_url(ep, has_proxy=bool(proxy_url))
+                resp = client.post(ep, json={"title": title[:256], "desp": body})
+                if not (200 <= resp.status_code < 300):
+                    return False
+                data = resp.json() if resp.content else {}
+                return int(data.get("code", 0)) == 0
+
+            if scheme == "wxpusher":
+                parts = [p for p in clean_rem.split("/") if p]
+                if len(parts) < 2:
+                    return False
+                app_token, uids = parts[0], parts[1:]
+                if not re.fullmatch(r"[A-Za-z0-9_-]{4,128}", app_token):
+                    return False
+                if not all(re.fullmatch(r"[A-Za-z0-9_-]{2,128}", u) for u in uids):
+                    return False
+                resp = client.post(
+                    "https://wxpusher.zjiecode.com/api/send/message",
+                    json={
+                        "appToken": app_token,
+                        "content": f"{title}\n\n{body}",
+                        "summary": title[:100],
+                        "contentType": 1,
+                        "uids": uids,
+                    },
+                )
+                return resp.status_code == 200 and int((resp.json() or {}).get("code", 0)) == 1000
+
+            if scheme in ("bark", "barks"):
+                auth_tuple: tuple[str, str] | None = None
+                if "@" in clean_rem:
+                    # Support BOTH `bark://<device_key>@host[:port]` AND `bark://user:pass@host[:port]/<device_key>`
+                    if clean_rem.count("@") != 1:
+                        return False
+                    left, right = clean_rem.split("@", 1)
+                    if "/" in right:
+                        host_netloc, path_key = right.split("/", 1)
+                        device_key = path_key.strip("/").split("/", 1)[0]
+                        if ":" in left:
+                            u, pw = left.split(":", 1)
+                            auth_tuple = (u, pw)
+                    else:
+                        host_netloc = right.strip() or "api.day.app"
+                        device_key = left.strip("/")
+                elif "/" in clean_rem:
+                    host_netloc, path_key = clean_rem.split("/", 1)
+                    device_key = path_key.strip("/").split("/", 1)[0]
+                else:
+                    device_key, host_netloc = clean_rem, "api.day.app"
+
+                if not device_key or not host_netloc or not re.fullmatch(r"[A-Za-z0-9_.-]{2,128}", device_key):
+                    return False
+                if any(ch in host_netloc for ch in ("@", "#", "?", "/", "\\")):
+                    return False
+                parsed_host = urlsplit(f"https://{host_netloc}")
+                hostname = (parsed_host.hostname or "").lower()
+                if not hostname:
+                    return False
+                proto = "https" if (scheme == "barks" or hostname == "api.day.app") else "http"
+                push_url = f"{proto}://{parsed_host.netloc}/push"
+                validate_outbound_url(push_url, has_proxy=bool(proxy_url))
+                post_kwargs: dict[str, Any] = {
+                    "json": {"device_key": device_key, "title": title, "body": body}
+                }
+                if auth_tuple is not None:
+                    post_kwargs["auth"] = auth_tuple
+                resp = client.post(push_url, **post_kwargs)
+                return resp.status_code == 200 and int((resp.json() or {}).get("code", 200)) == 200
+
+            if scheme == "tgram":
+                parts = [p for p in clean_rem.split("/") if p]
+                if len(parts) < 2:
+                    return False
+                raw_token = re.sub(r"^bot(?=\d+:)", "", parts[0], flags=re.IGNORECASE)
+                chat_id = parts[1]
+                if not re.fullmatch(r"\d+:[A-Za-z0-9_-]{8,128}", raw_token):
+                    return False
+                if not re.fullmatch(r"-?\d+|@[A-Za-z0-9_]{3,64}", chat_id):
+                    return False
+                resp = client.post(
+                    f"https://api.telegram.org/bot{raw_token}/sendMessage",
+                    json={
+                        "chat_id": chat_id,
+                        "text": f"{title}\n\n{body}",
+                        "disable_web_page_preview": True,
+                    },
+                )
+                return resp.status_code == 200 and bool((resp.json() or {}).get("ok"))
+    except Exception as exc:
+        logger.warning("Native httpx push failed (%s): %s", scheme, exc)
+        return False
+    return None
+
+
 def _send_via_apprise(urls: list[str], title: str, body: str) -> bool:
     if not urls:
         return False
+    any_ok = False
+    apprise_urls: list[str] = []
+
+    for url in urls:
+        try:
+            safe_url = validate_apprise_url(url)
+        except ValueError as exc:
+            logger.warning("Skipping invalid stored notification URL: %s", exc)
+            continue
+        native_res = _send_native_httpx(safe_url, title=title, body=body)
+        if native_res is not None:
+            if native_res:
+                any_ok = True
+            continue
+        apprise_urls.append(safe_url)
+
+    if not apprise_urls:
+        return any_ok
+
     try:
         import apprise
+    except ImportError:
+        logger.warning(
+            "扩展推送渠道（%s）需要可选依赖 apprise，请运行 `uv sync --extra notify-extra` 安装。",
+            ", ".join(u.split("://", 1)[0] for u in apprise_urls),
+        )
+        return any_ok
 
+    try:
         apobj = apprise.Apprise()
-        for url in urls:
-            apobj.add(_harden_apprise_url_against_bot_preview(url))
-        return bool(apobj.notify(title=title, body=body))
+        for safe_url in apprise_urls:
+            before = len(apobj)
+            apobj.add(_harden_apprise_url_against_bot_preview(safe_url))
+            if len(apobj) - before > 1:
+                logger.warning("Blocked multi-target Apprise URL expansion during notify")
+                return any_ok
+        if len(apobj) == 0:
+            return any_ok
+        return bool(apobj.notify(title=title, body=body)) or any_ok
     except Exception as exc:
         logger.warning("Apprise notify failed: %s", exc)
-        return False
+        return any_ok
 
 
 def dispatch_alert(

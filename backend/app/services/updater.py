@@ -120,10 +120,11 @@ def evaluate_manifest_against_current(
     }
 
 
-def check_for_updates(*, force: bool = False) -> dict[str, Any]:
+def check_for_updates(*, force: bool = False, cache_only: bool = False) -> dict[str, Any]:
     """Lightweight, privacy-preserving, read-only check against GitHub `version.json`.
     - Never uploads user data.
     - Fails silently when offline or timed out (never blocks PWA or MCP tools).
+    - `cache_only=True`: returns cached status in 0ms without blocking network I/O (used by routine snapshots).
     - Supports two update tiers:
       * `optional`: small improvements (quiet dismissible hint; Agent does not nag)
       * `required`: major/breaking/provider updates (prominent banner + Agent proactively
@@ -145,6 +146,9 @@ def check_for_updates(*, force: bool = False) -> dict[str, Any]:
     now_mono = time.monotonic()
     if not force and _cache_payload is not None and now_mono < _cache_expires_at:
         return dict(_cache_payload)
+
+    if cache_only:
+        return dict(_cache_payload) if _cache_payload is not None else _base_status(current, repo_url)
 
     try:
         remote = _fetch_remote_manifest(url, current)

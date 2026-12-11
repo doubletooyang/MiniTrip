@@ -1,7 +1,7 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
-import { echarts, LinearGradient } from "@/lib/echartsSlim";
+import React, { useMemo, useState } from "react";
+import { PriceTrendSvgChart } from "@/components/MiniCharts";
 import {
   Flame,
   RefreshCw,
@@ -24,13 +24,15 @@ import {
   TrendingDown,
   TrendingUp,
 } from "lucide-react";
-import { api, escapeHtml, isSafeHttpUrl, PlatformQuote, PriceWatch, ProviderInfo, TripDay } from "@/lib/api";
+import { api, isSafeHttpUrl, PlatformQuote, PriceWatch, ProviderInfo, TripDay } from "@/lib/api";
 
 interface Props {
   tripId: number;
   days: TripDay[];
   watches: PriceWatch[];
   providers: ProviderInfo[];
+  isSnapshotMode?: boolean;
+  isOffline?: boolean;
   onRefresh: () => Promise<void>;
 }
 
@@ -57,19 +59,6 @@ const PLATFORM_STYLE: Record<string, { bg: string; fg: string; short: string; la
   train_12306: { bg: "#3C8063", fg: "#FFFFFF", short: "铁", label: "12306" },
   official: { bg: "#5C4D40", fg: "#FFFFFF", short: "官", label: "官网" },
 };
-
-function buildPlatformAvatarUri(platformCode: string, isAnomaly: boolean): string {
-  const style = PLATFORM_STYLE[platformCode] || PLATFORM_STYLE.official;
-  const ring = isAnomaly
-    ? `<circle cx="20" cy="20" r="18.5" fill="none" stroke="#C96A3B" stroke-width="3.2"/>`
-    : `<circle cx="20" cy="20" r="17.5" fill="none" stroke="#FBF8F3" stroke-width="2.5"/>`;
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40">
-    <circle cx="20" cy="20" r="16" fill="${style.bg}"/>
-    ${ring}
-    <text x="20" y="25.5" text-anchor="middle" font-family="system-ui,-apple-system,sans-serif" font-size="14" font-weight="800" fill="${style.fg}">${style.short}</text>
-  </svg>`;
-  return `image://data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
-}
 
 function summarizeHiddenFilters(w: PriceWatch): string {
   const extra = (w.extra_params || {}) as Record<string, unknown>;
@@ -153,142 +142,7 @@ function getPriceTrend(w: PriceWatch): {
 }
 
 function PriceLineChart({ watch, compact = false }: { watch: PriceWatch; compact?: boolean }) {
-  const domRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    const dom = domRef.current;
-    if (!dom) return;
-
-    const chart = echarts.init(dom);
-    const snapshots = watch.snapshots || [];
-    const labels = snapshots.map((s) => {
-      const d = new Date(s.captured_at);
-      return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:00`;
-    });
-
-    const seriesData = snapshots.map((s) => ({
-      value: s.price,
-      symbol: buildPlatformAvatarUri(s.platform_code || "official", s.is_anomaly),
-      symbolSize: s.is_anomaly ? (compact ? 25 : 31) : (compact ? 20 : 25),
-      platform: s.source_platform || "OTA",
-      note: s.note,
-      currency: s.currency,
-      isAnomaly: s.is_anomaly,
-    }));
-
-    const markLines: Record<string, unknown>[] = [];
-    if (watch.target_price) {
-      markLines.push({
-        yAxis: watch.target_price,
-        name: "目标价",
-        lineStyle: { color: "#2F6F5E", type: "dashed", width: 1.6 },
-        label: {
-          position: "insideStartTop",
-          formatter: `目标价 ${watch.target_price} ${watch.currency}`,
-          color: "#2F6F5E",
-          fontSize: compact ? 10 : 11,
-          fontWeight: 600,
-          backgroundColor: "rgba(255,255,255,0.92)",
-          padding: [2, 6],
-          borderRadius: 4,
-          distance: 4,
-        },
-      });
-    }
-
-    const markAreas: unknown[] = [];
-    if (watch.typical_low && watch.typical_high) {
-      markAreas.push([
-        {
-          name: `常见价带 (${watch.typical_low}~${watch.typical_high})`,
-          yAxis: watch.typical_low,
-          itemStyle: { color: "rgba(47, 111, 94, 0.06)" },
-          label: { color: "#2F6F5E", fontSize: compact ? 10 : 11, position: "insideTopRight" },
-        },
-        { yAxis: watch.typical_high },
-      ]);
-    }
-
-    chart.setOption(
-      {
-        tooltip: {
-          trigger: "axis",
-          backgroundColor: "#3A312A",
-          borderColor: "#3A312A",
-          textStyle: { color: "#FBF8F3", fontSize: 12 },
-          formatter: (params: Array<{ dataIndex: number }>) => {
-            const idx = params[0]?.dataIndex ?? 0;
-            const snap = snapshots[idx];
-            if (!snap) return "";
-            const safeLabel = escapeHtml(labels[idx]);
-            const safePrice = escapeHtml(snap.price.toLocaleString());
-            const safeCurr = escapeHtml(snap.currency);
-            const safePlatform = escapeHtml(snap.source_platform);
-            const safeNote = snap.note ? escapeHtml(snap.note) : "";
-            return `<div style="padding:3px 5px;">
-              <div style="font-weight:700;margin-bottom:4px;">${safeLabel}</div>
-              <div>当次最低：<b>${safePrice} ${safeCurr}</b></div>
-              <div style="color:#F5C79E;font-size:11px;margin-top:2px;">平台：${safePlatform}</div>
-              ${safeNote ? `<div style="color:#E6DEC8;font-size:11px;margin-top:3px;">${safeNote}</div>` : ""}
-            </div>`;
-          },
-        },
-        grid: { left: 10, right: 18, top: 34, bottom: 26, containLabel: true },
-        xAxis: {
-          type: "category",
-          data: labels,
-          axisLine: { lineStyle: { color: "#E8DFD1" } },
-          axisLabel: { color: "#786D62", fontSize: compact ? 10 : 11 },
-        },
-        yAxis: {
-          type: "value",
-          scale: true,
-          splitLine: { lineStyle: { color: "#F4EFE6" } },
-          axisLabel: {
-            color: "#786D62",
-            fontSize: compact ? 10 : 11,
-            formatter: compact ? `{value}` : `{value} ${watch.currency}`,
-          },
-        },
-        series: [
-          {
-            name: "价格",
-            type: "line",
-            smooth: 0.28,
-            showAllSymbol: true,
-            data: seriesData,
-            lineStyle: { color: "#6E5A4B", width: 2 },
-            areaStyle: {
-              color: new LinearGradient(0, 0, 0, 1, [
-                { offset: 0, color: "rgba(201, 106, 59, 0.13)" },
-                { offset: 1, color: "rgba(201, 106, 59, 0.01)" },
-              ]),
-            },
-            markLine: markLines.length ? { symbol: "none", data: markLines } : undefined,
-            markArea: markAreas.length ? { silent: true, data: markAreas } : undefined,
-          },
-        ],
-      },
-      true
-    );
-
-    const onResize = () => chart.resize();
-    window.addEventListener("resize", onResize);
-    return () => {
-      window.removeEventListener("resize", onResize);
-      chart.dispose();
-    };
-  }, [watch, compact]);
-
-  if (!watch.snapshots || watch.snapshots.length === 0) {
-    return (
-      <div className="mt-3 rounded-xl border border-dashed border-[#E8DFD1] bg-[#FDFBF7] py-10 text-center text-xs text-[#786D62]">
-        暂无历史采样点，点击「立即查价」开始记录真实价格走势。
-      </div>
-    );
-  }
-
-  return <div ref={domRef} className={compact ? "mt-2 h-[225px] w-full" : "mt-3 h-[310px] w-full"} />;
+  return <PriceTrendSvgChart watch={watch} compact={compact} />;
 }
 
 export default function PriceRadarPanel({
@@ -296,8 +150,11 @@ export default function PriceRadarPanel({
   days,
   watches,
   providers,
+  isSnapshotMode = false,
+  isOffline = false,
   onRefresh,
 }: Props) {
+  const readOnlyRadar = isSnapshotMode || isOffline;
   const [catFilter, setCatFilter] = useState<string>("all");
   const [dayFilter, setDayFilter] = useState<string>("all");
   const [selectedWatchId, setSelectedWatchId] = useState<number | null>(watches[0]?.id ?? null);
@@ -481,14 +338,16 @@ export default function PriceRadarPanel({
           )}
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => (editingSourceId === w.id ? setEditingSourceId(null) : openEditSource(w))}
-              className="inline-flex items-center gap-1 rounded-xl border border-[#E8DFD1] bg-[#FBF8F3] px-3 py-1.5 text-xs font-semibold text-[#5C4D40] hover:bg-[#F3ECE1] cursor-pointer"
-            >
-              <Settings2 className="h-3.5 w-3.5" />
-              数据源
-            </button>
+            {!readOnlyRadar && (
+              <button
+                type="button"
+                onClick={() => (editingSourceId === w.id ? setEditingSourceId(null) : openEditSource(w))}
+                className="inline-flex items-center gap-1 rounded-xl border border-[#E8DFD1] bg-[#FBF8F3] px-3 py-1.5 text-xs font-semibold text-[#5C4D40] hover:bg-[#F3ECE1] cursor-pointer"
+              >
+                <Settings2 className="h-3.5 w-3.5" />
+                数据源
+              </button>
+            )}
             {isSafeHttpUrl(directUrl) && (
               <a
                 href={directUrl}
@@ -756,13 +615,19 @@ export default function PriceRadarPanel({
             </select>
           </div>
 
-          <button
-            onClick={() => setShowAddForm((v) => !v)}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[#C96A3B] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#B2562A] transition cursor-pointer"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            添加监控
-          </button>
+          {readOnlyRadar ? (
+            <span className="inline-flex items-center gap-1 rounded-xl border border-[#E8DFD1] bg-[#FBF8F3] px-3 py-1.5 text-[11px] font-medium text-[#786D62]">
+              📱 离线快照只读 · 在聊天中让 Agent 刷新/增删监控
+            </span>
+          ) : (
+            <button
+              onClick={() => setShowAddForm((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#C96A3B] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#B2562A] transition cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              添加监控
+            </button>
+          )}
         </div>
 
         {checkFeedback && (
@@ -1150,31 +1015,35 @@ export default function PriceRadarPanel({
                       )}
                     </button>
 
-                    <button
-                      onClick={() => handleCheckNow(w.id)}
-                      disabled={checkingId === w.id}
-                      className="inline-flex items-center gap-1 rounded-lg bg-[#FBF8F3] border border-[#E8DFD1] px-2 py-1 font-semibold text-[#2C2621] hover:bg-[#F3ECE1] cursor-pointer disabled:opacity-50"
-                    >
-                      <RefreshCw className={`h-3 w-3 ${checkingId === w.id ? "animate-spin" : ""}`} />
-                      {checkingId === w.id ? "查询中" : isAvailMode ? "立即巡检" : "立即查价"}
-                    </button>
+                    {!readOnlyRadar && (
+                      <>
+                        <button
+                          onClick={() => handleCheckNow(w.id)}
+                          disabled={checkingId === w.id}
+                          className="inline-flex items-center gap-1 rounded-lg bg-[#FBF8F3] border border-[#E8DFD1] px-2 py-1 font-semibold text-[#2C2621] hover:bg-[#F3ECE1] cursor-pointer disabled:opacity-50"
+                        >
+                          <RefreshCw className={`h-3 w-3 ${checkingId === w.id ? "animate-spin" : ""}`} />
+                          {checkingId === w.id ? "查询中" : isAvailMode ? "立即巡检" : "立即查价"}
+                        </button>
 
-                    <button
-                      onClick={async () => {
-                        try {
-                          if (selectedWatchId === w.id) setSelectedWatchId(null);
-                          if (expandedMobileId === w.id) setExpandedMobileId(null);
-                          await api.deleteWatch(w.id);
-                          await onRefresh();
-                        } catch (err) {
-                          setCheckFeedback(`⚠️ 删除监控失败：${(err as Error).message}`);
-                        }
-                      }}
-                      className="p-0.5 text-[#C7B9A8] hover:text-[#C96A3B] cursor-pointer"
-                      title="删除监控"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                        <button
+                          onClick={async () => {
+                            try {
+                              await api.deleteWatch(w.id);
+                              if (selectedWatchId === w.id) setSelectedWatchId(null);
+                              if (expandedMobileId === w.id) setExpandedMobileId(null);
+                              await onRefresh();
+                            } catch (err) {
+                              setCheckFeedback(`⚠️ 删除监控失败：${(err as Error).message}`);
+                            }
+                          }}
+                          className="p-0.5 text-[#C7B9A8] hover:text-[#C96A3B] cursor-pointer"
+                          title="删除监控"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
 

@@ -47,33 +47,65 @@ class WebAvailabilityProvider(BasePriceProvider):
             proxy_url=proxy_url,
         )
         effective_url = str(resp.url) or watch.target_url
-
+        status_code = int(resp.status_code)
         html = resp.text
-        if _detect_verification(html, resp.status_code):
+
+        # Compliance invariant: on 403/429 or any verification challenge, back off immediately
+        # and hand off to manual/host verification — never spoof TLS fingerprints to retry.
+        if _detect_verification(html, status_code) or status_code in (403, 429):
             raise VerificationRequiredError(
-                f"预约页返回验证提示（HTTP {resp.status_code}），MiniTrip 遵循合规原则不绕过验证，已暂停并提醒你人工查看。"
+                f"预约页返回访问受限/验证提示（HTTP {status_code}），MiniTrip 遵循合规原则不绕过反爬或伪装重试，已退避暂停并提醒你人工查看。"
             )
-        resp.raise_for_status()
+        if status_code >= 400:
+            raise RuntimeError(f"目标预约页返回 HTTP {status_code}")
 
         soup = BeautifulSoup(html, "html.parser")
-        target_node = soup.select_one(watch.selector_hint.strip()) if watch.selector_hint else soup
-        text = (target_node or soup).get_text(" ", strip=True)
+        for tag in soup(["script", "style", "noscript", "template"]):
+            tag.decompose()
 
-        # If static HTML is a JS-rendered SPA shell (very little visible text), auto-render with Playwright
-        # Non-OTA sites default to a clean cookie-free guest context unless explicitly opted in.
-        if len(text) < 120:
+        hint = (watch.selector_hint or "").strip()
+        if hint:
+            try:
+                target_node = soup.select_one(hint)
+            except Exception as exc:
+                raise ValueError(f"无效的 CSS 选择器（{hint}）：{exc}") from exc
+        else:
+            target_node = soup
+        text = target_node.get_text(" ", strip=True) if target_node is not None else ""
+
+        # If static HTML is a JS-rendered SPA shell (very little visible text) OR the requested CSS selector
+        # hasn't rendered / is an empty hydration shell (`<div id="slot"></div>`), render with Playwright.
+        needs_js_render = (bool(hint) and (target_node is None or not text)) or (not hint and len(text) < 120)
+        if needs_js_render:
             try:
                 html, pw_text = await render_html_with_playwright(
                     effective_url,
                     use_persistent_profile=use_auth_profile,
                 )
-                soup = BeautifulSoup(html, "html.parser")
-                target_node = soup.select_one(watch.selector_hint.strip()) if watch.selector_hint else None
-                text = target_node.get_text(" ", strip=True) if target_node else pw_text
             except (VerificationRequiredError, UnsafeUrlError):
                 raise
-            except Exception:
-                pass
+            except Exception as pw_exc:
+                raise RuntimeError(
+                    f"目标预约页需要浏览器动态渲染（{'未命中选择器 ' + hint if hint else '静态页面文本不足'}），"
+                    f"但 Playwright 渲染失败（{pw_exc}），已拒绝按空白壳页误报放位。"
+                ) from pw_exc
+
+            soup = BeautifulSoup(html, "html.parser")
+            for tag in soup(["script", "style", "noscript", "template"]):
+                tag.decompose()
+            if hint:
+                target_node = soup.select_one(hint)
+                if target_node is None:
+                    raise RuntimeError(
+                        f"动态渲染后仍未找到指定 CSS 选择器（{hint}），已拒绝退回整页扫描以防误报放位。"
+                    )
+                text = target_node.get_text(" ", strip=True)
+            else:
+                text = (pw_text or soup.get_text(" ", strip=True)).strip()
+
+        if hint and target_node is None:
+            raise RuntimeError(f"页面未找到指定 CSS 选择器（{hint}），已拒绝退回整页扫描以防误报放位。")
+
         excerpt = text[:220]
         digest = hashlib.sha256(text[:4000].encode("utf-8", errors="ignore")).hexdigest()[:12]
 
@@ -83,6 +115,8 @@ class WebAvailabilityProvider(BasePriceProvider):
 
         lower_text = text.lower()
         matched_kw = [k for k in keywords if k.lower() in lower_text]
+        prev_had_baseline = bool((watch.extra_params or {}).get("had_sold_out_baseline"))
+        raw_meta: dict[str, object] = {"digest": digest}
 
         if rule == "appears" and keywords:
             available = len(matched_kw) > 0
@@ -92,12 +126,32 @@ class WebAvailabilityProvider(BasePriceProvider):
                 else f"暂未出现关键词：{', '.join(keywords)}"
             )
         elif rule == "disappears" and keywords:
-            available = len(matched_kw) == 0
-            state_text = (
-                f"原售罄/满席词（{', '.join(keywords)}）已消失，疑似已放位！"
-                if available
-                else f"当前仍显示：{', '.join(matched_kw)}"
-            )
+            if not text or (not hint and len(text) < 40):
+                raise RuntimeError("页面有效文本过短（疑似空白或未加载完成），已拒绝按关键词消失误报放位。")
+            if len(matched_kw) > 0:
+                available = False
+                raw_meta["had_sold_out_baseline"] = True
+                state_text = f"当前仍显示：{', '.join(matched_kw)}"
+            else:
+                # Guard against soft HTTP-200 error pages falsely triggering `disappears`
+                soft_err_tokens = (
+                    "service temporarily unavailable",
+                    "access denied",
+                    "page not found",
+                    "404 not found",
+                    "502 bad gateway",
+                    "503 service unavailable",
+                    "system maintenance",
+                    "系统维护中",
+                    "页面不存在",
+                    "访问异常",
+                )
+                if len(text) < 300 and any(tok in lower_text for tok in soft_err_tokens):
+                    raise RuntimeError(f"预约页疑似返回错误/维护页（{excerpt[:80]}），已拒绝按关键词消失误报放位。")
+                available = True
+                if prev_had_baseline:
+                    raw_meta["had_sold_out_baseline"] = True
+                state_text = f"原售罄/满席词（{', '.join(keywords)}）已消失，疑似已放位！"
         else:
             prev_digest = (watch.extra_params or {}).get("last_digest")
             changed = bool(prev_digest and prev_digest != digest)
@@ -117,5 +171,5 @@ class WebAvailabilityProvider(BasePriceProvider):
             is_available=available,
             state_text=state_text,
             note=state_text,
-            raw_meta={"digest": digest},
+            raw_meta=raw_meta,
         )

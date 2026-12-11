@@ -33,10 +33,16 @@ class Settings(BaseSettings):
     database_path: str = str(ROOT_DIR / "data" / "minitrip.db")
     receipts_dir: str = str(ROOT_DIR / "data" / "receipts")
     browser_profile_dir: str = str(ROOT_DIR / "data" / "browser_profile")
+    ota_cookies_path: str = str(ROOT_DIR / "data" / "ota_cookies.json")
     bricks_config_path: str = str(ROOT_DIR / "bricks.json")
     scheduler_enabled: bool = True
     default_jitter_seconds: int = 300
     http_proxy_url: str | None = None
+    remote_cdp_url: str | None = None  # Optional serverless/remote Chromium CDP endpoint (ws://... or http://...)
+    browser_max_concurrent_tabs: int = 2  # Cap simultaneous Chromium tabs to prevent RAM spikes
+    browser_block_heavy_assets: bool = True  # Block images/media/fonts/trackers during headless checks
+    hotel_http_fast_path: bool = True  # Try zero-browser curl_cffi TLS fetch before launching Chromium
+    static_pwa_url: str = "https://doubletooyang.github.io/MiniTrip/"  # Zero-backend static PWA base URL for `#s=` offline snapshots
     serpapi_api_key: str | None = None
     amadeus_client_id: str | None = None
     amadeus_client_secret: str | None = None
@@ -110,6 +116,14 @@ class Settings(BaseSettings):
         if not raw.is_absolute():
             raw = ROOT_DIR / raw
         raw.mkdir(parents=True, exist_ok=True)
+        return raw
+
+    @property
+    def resolved_ota_cookies_path(self) -> Path:
+        raw = Path(self.ota_cookies_path)
+        if not raw.is_absolute():
+            raw = ROOT_DIR / raw
+        raw.parent.mkdir(parents=True, exist_ok=True)
         return raw
 
     @property

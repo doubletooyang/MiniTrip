@@ -2,9 +2,10 @@ import {
   App,
   applyDocumentTheme,
   applyHostStyleVariables,
+  type McpUiDisplayMode,
   type McpUiHostCapabilities,
   type McpUiHostContext,
-} from "@modelcontextprotocol/ext-apps/app-with-deps";
+} from "./mcpClient";
 
 interface TaskItem {
   line_index: number;
@@ -126,6 +127,7 @@ interface ActiveTrip {
   map_provider?: string | null;
   map_url?: string | null;
   fx_display?: string | null;
+  offline_pwa_url?: string | null;
   days: DayItem[];
   watches: WatchItem[];
   totals_by_currency: Record<string, number>;
@@ -168,6 +170,8 @@ let busyReceiptId: number | null = null;
 let dismissedOptionalVer: string | null = null;
 let toastTimer: number | null = null;
 let hostCaps: McpUiHostCapabilities | undefined = undefined;
+let currentDisplayMode: McpUiDisplayMode = "inline";
+let availableDisplayModes: McpUiDisplayMode[] = [];
 let isConnected = false;
 
 const toastHost = document.createElement("div");
@@ -181,7 +185,10 @@ toastHost.style.zIndex = "9999";
 toastHost.style.pointerEvents = "none";
 document.body.appendChild(toastHost);
 
-const app = new App({ name: "MiniTrip", version: "0.6.1" }, {});
+const app = new App(
+  { name: "MiniTrip", version: "0.6.1" },
+  { availableDisplayModes: ["inline", "fullscreen"] },
+);
 
 function isSafeHttpUrl(raw: unknown): boolean {
   if (typeof raw !== "string" || !raw.trim()) return false;
@@ -229,11 +236,30 @@ function showToast(msg: string): void {
 
 function applyContext(ctx?: McpUiHostContext | null): void {
   if (!ctx) return;
+  let shouldRerender = false;
   if (ctx.theme) {
     applyDocumentTheme(ctx.theme);
   }
   if (ctx.styles?.variables) {
     applyHostStyleVariables(ctx.styles.variables);
+  }
+  if (ctx.displayMode && ctx.displayMode !== currentDisplayMode) {
+    currentDisplayMode = ctx.displayMode;
+    shouldRerender = true;
+  }
+  if (Array.isArray(ctx.availableDisplayModes)) {
+    availableDisplayModes = ctx.availableDisplayModes;
+    shouldRerender = true;
+  }
+  if (ctx.safeAreaInsets) {
+    const docStyle = document.documentElement.style;
+    docStyle.setProperty("--mt-safe-top", `${Math.max(0, ctx.safeAreaInsets.top || 0)}px`);
+    docStyle.setProperty("--mt-safe-right", `${Math.max(0, ctx.safeAreaInsets.right || 0)}px`);
+    docStyle.setProperty("--mt-safe-bottom", `${Math.max(0, ctx.safeAreaInsets.bottom || 0)}px`);
+    docStyle.setProperty("--mt-safe-left", `${Math.max(0, ctx.safeAreaInsets.left || 0)}px`);
+  }
+  if (shouldRerender && snapshot) {
+    render();
   }
 }
 
@@ -471,6 +497,7 @@ function renderMonitorTab(trip: ActiveTrip): string {
 
   const canCall = !isConnected || Boolean(hostCaps?.serverTools);
   const canLink = !isConnected || Boolean(hostCaps?.openLinks);
+  const canMsg = Boolean(hostCaps?.message);
   const hlId = snapshot?.highlight_watch_id;
 
   const cards = watches
@@ -531,6 +558,13 @@ function renderMonitorTab(trip: ActiveTrip): string {
         openUrl && canLink
           ? `<button class="mt-btn sm" data-action="open-link" data-url="${esc(openUrl)}">↗ 去预订页</button>`
           : "";
+      const needsHostVerify =
+        canMsg &&
+        !isAvail &&
+        (w.status === "paused_verification" || w.status === "error" || w.status === "sold_out");
+      const hostVerifyBtn = needsHostVerify
+        ? `<button class="mt-btn sm" data-action="host-verify-watch" data-watch-id="${w.id}" data-watch-name="${esc(w.name)}">✨ 云浏览器核验</button>`
+        : "";
 
       return `
         <div class="mt-card ${hlId === w.id ? "highlighted" : ""}">
@@ -546,7 +580,8 @@ function renderMonitorTab(trip: ActiveTrip): string {
           ${errHtml}
           <div class="mt-watch-foot">
             <span class="mt-watch-sub">${esc(w.last_platform ? `最低来源：${w.last_platform}` : "含税总价追踪")}</span>
-            <div style="display:flex;gap:6px">
+            <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
+              ${hostVerifyBtn}
               ${openBtn}
               <button
                 class="mt-btn sm primary"
@@ -691,13 +726,18 @@ function render(): void {
     return;
   }
 
-  const isInline = Boolean(snapshot.surface_hint && snapshot.surface_hint.startsWith("inline_"));
-  root.className = `mt-shell ${isInline ? "is-inline" : ""}`;
+  const isFullscreen = currentDisplayMode === "fullscreen";
+  const isInline = !isFullscreen && Boolean(snapshot.surface_hint && snapshot.surface_hint.startsWith("inline_"));
+  root.className = `mt-shell ${isFullscreen ? "is-fullscreen" : isInline ? "is-inline" : ""}`;
 
   const trip = snapshot.active_trip;
   const canCall = !isConnected || Boolean(hostCaps?.serverTools);
   const canLink = !isConnected || Boolean(hostCaps?.openLinks);
   const canMsg = Boolean(hostCaps?.message);
+  const canFullscreen = isConnected && (isFullscreen || availableDisplayModes.includes("fullscreen"));
+  const displayModeBtn = canFullscreen
+    ? `<button class="mt-btn sm" data-action="toggle-display-mode" title="${isFullscreen ? "收起回聊天流" : "展开全屏视图"}">${isFullscreen ? "↙ 收起" : "⛶ 全屏"}</button>`
+    : "";
 
   if (!trip) {
     const starterBtn = canMsg
@@ -763,6 +803,9 @@ function render(): void {
     trip.map_url && canLink
       ? `<button class="mt-btn sm" data-action="open-link" data-url="${esc(trip.map_url)}">🗺️ 行程总图</button>`
       : "";
+  const offlinePwaBtn = canLink && (trip.offline_pwa_url || canCall)
+    ? `<button class="mt-btn sm" data-action="open-offline-pwa">📱 离线大屏版</button>`
+    : "";
 
   let bodyHtml = "";
   if (activeTab === "itinerary") bodyHtml = renderItineraryTab(trip);
@@ -807,7 +850,10 @@ function render(): void {
           ${tripOptions}
         </select>
       </div>
-      <div class="mt-tabs" role="tablist">${tabsHtml}</div>
+      <div class="mt-header-controls">
+        <div class="mt-tabs" role="tablist">${tabsHtml}</div>
+        ${displayModeBtn}
+      </div>
     </div>
 
     ${updateBannerHtml}
@@ -817,13 +863,14 @@ function render(): void {
       <span class="mt-pill">👥 ${esc(trip.members.join("、"))}</span>
       ${fxPill}
       ${mapPill}
+      ${offlinePwaBtn}
     </div>
 
     ${bodyHtml}
 
     <div class="mt-footer">
       <span>MiniTrip MCP App · 交互状态实时写入 SQLite</span>
-      <span>支持离线 PWA 随身查看</span>
+      <span>支持全屏展开与零服务器离线 PWA</span>
     </div>
   `;
 }
@@ -856,11 +903,36 @@ root.addEventListener("click", async (ev) => {
   if (!el) return;
   const action = el.dataset.action;
 
+  if (action === "toggle-display-mode" && isConnected) {
+    const nextMode: McpUiDisplayMode = currentDisplayMode === "fullscreen" ? "inline" : "fullscreen";
+    try {
+      const res = await app.requestDisplayMode({ mode: nextMode });
+      currentDisplayMode = res.mode;
+      render();
+    } catch (err) {
+      showToast(`切换全屏失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+    return;
+  }
+
   if (action === "switch-tab") {
     const tab = el.dataset.tab;
     if (tab === "itinerary" || tab === "monitor" || tab === "ledger") {
       activeTab = tab;
       render();
+      // Lazily hydrate receipt thumbnails when switching to ledger tab from a lean inline snapshot
+      const active = snapshot?.active_trip;
+      if (
+        tab === "ledger" &&
+        active &&
+        isConnected &&
+        hostCaps?.serverTools &&
+        active.pending_receipts.length > 0 &&
+        active.pending_receipts.every((r) => !r.thumb_data_uri)
+      ) {
+        const next = await callAppTool("app_load_workspace", { trip_id: active.id, view: "ledger" });
+        if (next) applySnapshot(next, true);
+      }
     }
     return;
   }
@@ -874,6 +946,51 @@ root.addEventListener("click", async (ev) => {
     return;
   }
 
+  if (action === "open-offline-pwa" && snapshot?.active_trip) {
+    const reqTripId = snapshot.active_trip.id;
+    let url = snapshot.active_trip.offline_pwa_url || "";
+    if (!url && isConnected && hostCaps?.serverTools) {
+      showToast("正在生成零服务器离线链接…");
+      try {
+        const res = await app.callServerTool({
+          name: "app_get_offline_link",
+          arguments: { trip_id: reqTripId },
+        });
+        const sc = (res as { structuredContent?: { offline_url?: string; error?: string } }).structuredContent;
+        if (res.isError || sc?.error) {
+          showToast(`生成离线链接失败：${sc?.error || "服务端返回异常"}`);
+          return;
+        }
+        if (sc?.offline_url && isSafeHttpUrl(sc.offline_url)) {
+          url = sc.offline_url;
+          if (snapshot?.active_trip?.id === reqTripId) {
+            snapshot.active_trip.offline_pwa_url = url;
+          }
+        }
+      } catch (err) {
+        showToast(`生成离线链接失败：${err instanceof Error ? err.message : String(err)}`);
+        return;
+      }
+    }
+    if (!url || !isSafeHttpUrl(url)) {
+      showToast("暂无法生成离线链接，请稍后重试。");
+      return;
+    }
+    if (isConnected && hostCaps?.openLinks) {
+      try {
+        const r = await app.openLink({ url });
+        if (r.isError) showToast("宿主拦截了外链跳转。");
+      } catch (err) {
+        showToast(`打开离线链接失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    } else if (!isConnected) {
+      window.open(url, "_blank", "noopener,noreferrer");
+    } else {
+      showToast(`请手动访问：${url}`);
+    }
+    return;
+  }
+
   if (action === "open-link") {
     const url = el.dataset.url;
     if (!url || !isSafeHttpUrl(url)) {
@@ -881,8 +998,12 @@ root.addEventListener("click", async (ev) => {
       return;
     }
     if (isConnected && hostCaps?.openLinks) {
-      const r = await app.openLink({ url });
-      if (r.isError) showToast("宿主拦截了外链跳转。");
+      try {
+        const r = await app.openLink({ url });
+        if (r.isError) showToast("宿主拦截了外链跳转。");
+      } catch (err) {
+        showToast(`打开链接失败：${err instanceof Error ? err.message : String(err)}`);
+      }
     } else if (!isConnected) {
       window.open(url, "_blank", "noopener,noreferrer");
     } else {
@@ -943,26 +1064,54 @@ root.addEventListener("click", async (ev) => {
     return;
   }
 
+  if (action === "host-verify-watch" && snapshot?.active_trip && isConnected && hostCaps?.message) {
+    const wid = el.dataset.watchId;
+    const wName = el.dataset.watchName || `监控 #${wid}`;
+    try {
+      await app.sendMessage({
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: `请调用 watch(action="verification_brief", watch_id=${wid}) 获取「${wName}」的精准筛选口径与目标链接，用你的云端登录浏览器核验真实含税总价后，通过 watch(action="record_verified_quote", watch_id=${wid}, ...) 写回 MiniTrip。`,
+          },
+        ],
+      });
+      showToast("已通知 Personal Agent 接力核验");
+    } catch (err) {
+      showToast(`通知 Agent 失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+    return;
+  }
+
   if (action === "ask-ocr" && snapshot?.active_trip && isConnected && hostCaps?.message) {
     const rid = el.dataset.receiptId;
-    await app.sendMessage({
-      role: "user",
-      content: [
-        {
-          type: "text",
-          text: `请识别行程 #${snapshot.active_trip.id} 里待确认的小票 #${rid} 并帮我入账。`,
-        },
-      ],
-    });
-    showToast("已发送给 Personal Agent 识图");
+    try {
+      await app.sendMessage({
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: `请调用 ledger(action="get_receipt", trip_id=${snapshot.active_trip.id}, data={"receipt_id": ${rid}}) 读取行程 #${snapshot.active_trip.id} 里待确认的小票 #${rid} 图像，识别商户与原币种金额并帮我入账。`,
+          },
+        ],
+      });
+      showToast("已发送给 Personal Agent 识图");
+    } catch (err) {
+      showToast(`发送识图请求失败：${err instanceof Error ? err.message : String(err)}`);
+    }
     return;
   }
 
   if (action === "starter-prompt" && isConnected && hostCaps?.message) {
-    await app.sendMessage({
-      role: "user",
-      content: [{ type: "text", text: "帮我规划一趟 5 天旅行，按天写入 MiniTrip 并附上地图与比价监控。" }],
-    });
+    try {
+      await app.sendMessage({
+        role: "user",
+        content: [{ type: "text", text: "帮我规划一趟 5 天旅行，按天写入 MiniTrip 并附上地图与比价监控。" }],
+      });
+    } catch (err) {
+      showToast(`发送请求失败：${err instanceof Error ? err.message : String(err)}`);
+    }
     return;
   }
 
@@ -974,11 +1123,15 @@ root.addEventListener("click", async (ev) => {
 
   if (action === "request-upgrade" && isConnected && hostCaps?.message) {
     const ver = el.dataset.ver ? ` v${el.dataset.ver}` : "";
-    await app.sendMessage({
-      role: "user",
-      content: [{ type: "text", text: `请帮我无损更新 MiniTrip 到最新版本${ver}并重启服务（保留 data/ 与 .env）。` }],
-    });
-    showToast("已通知 Personal Agent 执行无损升级");
+    try {
+      await app.sendMessage({
+        role: "user",
+        content: [{ type: "text", text: `请帮我无损更新 MiniTrip 到最新版本${ver}并重启服务（保留 data/ 与 .env）。` }],
+      });
+      showToast("已通知 Personal Agent 执行无损升级");
+    } catch (err) {
+      showToast(`发送升级请求失败：${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 });
 

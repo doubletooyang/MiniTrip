@@ -324,10 +324,14 @@ export function fullAssetUrl(path: string | null | undefined): string | null {
 }
 
 export function isSafeHttpUrl(raw: string | null | undefined): raw is string {
-  if (!raw) return false;
+  if (!raw || raw.includes("\\")) return false;
   try {
     const parsed = new URL(raw.trim());
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      !parsed.username &&
+      !parsed.password
+    );
   } catch {
     return false;
   }
@@ -383,7 +387,25 @@ export class ApiError extends Error {
   }
 }
 
+let snapshotReadOnlyGuardEnabled = false;
+
+export function setSnapshotReadOnlyGuard(enabled: boolean): void {
+  snapshotReadOnlyGuardEnabled = Boolean(enabled);
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method || "GET").toUpperCase();
+  if (
+    snapshotReadOnlyGuardEnabled &&
+    method !== "GET" &&
+    method !== "HEAD" &&
+    !path.startsWith("/api/auth/")
+  ) {
+    throw new ApiError(
+      "离线快照模式下已禁止直连修改服务端真实行程，请使用「同步给 Agent」安全回传",
+      403
+    );
+  }
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
     credentials: "include",
@@ -532,7 +554,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ old_name: oldName, new_name: newName }),
     }),
-  createExpense: (tripId: number, payload: Partial<Expense>) =>
+  createExpense: (tripId: number, payload: Partial<Expense> & { client_sync_id?: string }) =>
     req<Expense>(`/api/trips/${tripId}/expenses`, { method: "POST", body: JSON.stringify(payload) }),
   updateExpense: (tripId: number, expenseId: number, payload: Partial<Expense>) =>
     req<Expense>(`/api/trips/${tripId}/expenses/${expenseId}`, {

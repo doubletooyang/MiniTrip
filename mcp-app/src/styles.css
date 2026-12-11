@@ -60,11 +60,23 @@ button, select, input {
 .mt-shell {
   max-width: 980px;
   margin: 0 auto;
-  padding: 14px 16px 20px;
+  padding: calc(14px + var(--mt-safe-top, 0px)) calc(16px + var(--mt-safe-right, 0px)) calc(20px + var(--mt-safe-bottom, 0px)) calc(16px + var(--mt-safe-left, 0px));
 }
 
 .mt-shell.is-inline {
   padding: 12px 14px 14px;
+}
+
+.mt-shell.is-fullscreen {
+  max-width: 1200px;
+  padding: calc(18px + var(--mt-safe-top, 0px)) calc(22px + var(--mt-safe-right, 0px)) calc(28px + var(--mt-safe-bottom, 0px)) calc(22px + var(--mt-safe-left, 0px));
+}
+
+.mt-header-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 /* Header */

@@ -13,6 +13,13 @@ class VerificationRequiredError(RuntimeError):
     """
 
 
+class BrowserUnavailableError(VerificationRequiredError):
+    """Raised in zero-Chromium Cloud-VM environments (Mode A) when a dynamic SPA / OTA
+    requires browser rendering that is not installed locally, handing off cleanly to
+    L3 host-browser verification (`paused_verification` + `host_verification_request`).
+    """
+
+
 class NoMatchingInventoryError(RuntimeError):
     """Raised when a hotel/flight page loads with live inventory (or explicit sold-out banner),
     but 0 options match the user's strict hidden filter criteria (e.g., breakfast included,

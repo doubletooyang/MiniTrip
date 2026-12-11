@@ -69,8 +69,8 @@ def sample_trip_id(client: TestClient) -> int:
 
     created = json.loads(
         mcp_server.create_trip(
-            title="关东 3 日测试行程",
-            destination="Japan Tokyo",
+            title="UnitTest 3-Day Fixture",
+            destination="Japan",
             start_date="2027-03-18",
             end_date="2027-03-20",
             base_currency="CNY",
@@ -85,22 +85,22 @@ def sample_trip_id(client: TestClient) -> int:
         trip_id=tid,
         day_number=1,
         date_str="2027-03-18",
-        title="Day 1｜抵达东京",
-        content_md="- [ ] **13:00 ｜ `上海浦东 (PVG) T2` 飞往成田**\n\nhttps://www.google.com/maps/d/edit?mid=testmap123\n",
+        title="Day 1｜Arrival Fixture",
+        content_md="- [ ] **13:00 ｜ `Airport Terminal 2` Arrival Check-in**\n\nhttps://www.google.com/maps/d/edit?mid=testmap123\n",
     )
     mcp_server.upsert_day_itinerary(
         trip_id=tid,
         day_number=2,
         date_str="2027-03-19",
-        title="Day 2｜镰仓看海",
-        content_md="- [ ] **09:00 ｜ 镰仓高校前**\n",
+        title="Day 2｜Activity Fixture",
+        content_md="- [ ] **09:00 ｜ Landmark Visit**\n",
     )
     mcp_server.upsert_day_itinerary(
         trip_id=tid,
         day_number=3,
         date_str="2027-03-20",
-        title="Day 3｜返程",
-        content_md="- [ ] **14:00 ｜ Skyliner 去机场**\n",
+        title="Day 3｜Departure Fixture",
+        content_md="- [ ] **14:00 ｜ Airport Express Transfer**\n",
     )
     mcp_server.add_expense(
         trip_id=tid,
@@ -115,17 +115,17 @@ def sample_trip_id(client: TestClient) -> int:
     )
     mcp_server.add_price_watch(
         trip_id=tid,
-        name="新宿酒店测试",
+        name="Fixture Hotel Watch",
         category="hotel",
         check_in="2027-03-18",
         check_out="2027-03-20",
-        target_url="https://www.booking.com/hotel/jp/tokyu-stay-shinjuku.html",
+        target_url="https://www.booking.com/hotel/jp/example-hotel.html",
         currency="CNY",
         day_number=1,
     )
     mcp_server.add_price_watch(
         trip_id=tid,
-        name="PVG -> NRT 往返",
+        name="Fixture Flight Watch",
         category="flight",
         city_or_route="PVG -> NRT",
         check_in="2027-03-18",
@@ -142,11 +142,11 @@ def test_clean_itinerary_and_map_link_stripping(client: TestClient, sample_trip_
     assert "google.com/maps/d/" in (detail["map_url"] or "")
     # Bare map URL must be stripped out of itinerary Markdown into map slot
     assert "google.com/maps/d/" not in detail["days"][0]["content_md"]
-    assert "`上海浦东 (PVG) T2`" in detail["days"][0]["content_md"]
+    assert "`Airport Terminal 2`" in detail["days"][0]["content_md"]
 
 
 def test_strip_bare_map_links_moves_url_to_map_module():
-    raw = "抵达东京。\n\nhttps://www.google.com/maps/d/edit?mid=abc123&usp=sharing\n\n- [ ] 吃拉面"
+    raw = "Arrival note.\n\nhttps://www.google.com/maps/d/edit?mid=abc123&usp=sharing\n\n- [ ] Dinner"
     clean, prov, url = strip_bare_map_links(raw)
     assert "google.com" not in clean
     assert prov == "google"
@@ -625,7 +625,7 @@ def test_cloud_vps_wal_remote_mcp_auth_gate_and_headless_cookies(client: TestCli
     with patch("app.services.browser_session.has_graphical_display", return_value=False):
         headless_res = asyncio.run(open_browser_for_login("booking"))
         assert headless_res["status"] == "headless_server"
-        assert "import_platform_cookies" in headless_res["message"]
+        assert "import_cookies" in headless_res["message"]
 
     norm = normalize_playwright_cookies(
         [
@@ -716,7 +716,10 @@ def test_agoda_trip_hotel_and_multi_ota_quotes():
             ],
         },
     )
-    with patch("app.providers.google_hotels.render_urls_in_persistent_browser", new=AsyncMock(return_value=fake_pages)):
+    with (
+        patch.object(GoogleHotelsProvider, "_try_fetch_ota_via_http", new=AsyncMock(return_value=(None, None, None))),
+        patch("app.providers.google_hotels.render_urls_in_persistent_browser", new=AsyncMock(return_value=fake_pages)),
+    ):
         multi_res = asyncio.run(GoogleHotelsProvider().fetch_price(w_multi))
     assert multi_res.price == 9155.0
     assert [q["platform"] for q in multi_res.raw_meta["platform_quotes"]] == ["Booking", "Agoda", "Trip.com"]
@@ -764,7 +767,7 @@ def test_compact_mcp_dynamic_bricks_and_mcp_app_bundle(client: TestClient, sampl
     mv_c, ao_c = split_vis(tools_c)
     mv_f, _ = split_vis(tools_f)
     assert len(mv_c) == 7
-    assert len(ao_c) == 5
+    assert len(ao_c) == 6
     assert len(mv_f) == 30
 
     chars_c = len(json.dumps([t.model_dump() for t in mv_c], ensure_ascii=False))
@@ -794,7 +797,7 @@ def test_compact_mcp_dynamic_bricks_and_mcp_app_bundle(client: TestClient, sampl
     assert (app_res.meta or {}).get("ui", {}).get("prefersBorder") is False
 
     html = mcp_server._load_mcp_app_html()
-    assert len(html) > 50_000
+    assert 15_000 < len(html) < 90_000  # slim zero-dep native MCP App (~43 KB, down from 638 KB)
     assert "<script src=" not in html.lower()
     assert '<link rel="stylesheet" href=' not in html.lower()
     assert "MiniTrip" in html
@@ -1975,6 +1978,7 @@ def test_ssrf_playwright_302_proxy_dns_google_hotels_isolation_and_regex_timeout
         },
     )
     with (
+        patch.object(GoogleHotelsProvider, "_try_fetch_ota_via_http", new=AsyncMock(return_value=(None, None, None))),
         patch("app.providers.google_hotels.render_urls_in_persistent_browser", side_effect=_fake_pers),
         patch("app.providers.google_hotels.render_urls_in_ephemeral_browser", side_effect=_fake_ephem),
     ):
@@ -1991,3 +1995,619 @@ def test_ssrf_playwright_302_proxy_dns_google_hotels_isolation_and_regex_timeout
     with pytest.raises(ValueError, match="超时"):
         _safe_user_regex_search(r"^(a|aa)+$", "a" * 45 + "!", timeout_seconds=0.1)
     assert time.monotonic() - t0 < 1.5
+
+
+def test_lightweight_monitoring_accuracy_hotels_and_asset_blocking():
+    from app.providers.google_hotels import (
+        _parse_agoda_hotel_json,
+        _parse_ctrip_hotel_json,
+        _parse_google_hotels_http_html,
+        _parse_trip_hotel_json,
+    )
+    from app.services.browser_session import _guard_playwright_route
+
+    # 1. Heavy assets (image/font/media) and trackers aborted in Playwright route guard; XHR allowed
+    aborted: list[str] = []
+    continued: list[str] = []
+
+    class _AssetRoute:
+        def __init__(self, url: str, resource_type: str):
+            self.request = SimpleNamespace(
+                url=url,
+                resource_type=resource_type,
+                is_navigation_request=lambda: resource_type == "document",
+            )
+
+        async def abort(self, reason: str = "failed"):
+            aborted.append(f"{self.request.resource_type}:{reason}")
+
+        async def continue_(self):
+            continued.append(self.request.resource_type)
+
+    fake_dns = [(2, 1, 6, "", ("93.184.216.34", 443))]
+    with patch("app.services.url_guard.socket.getaddrinfo", return_value=fake_dns):
+        asyncio.run(
+            _guard_playwright_route(
+                _AssetRoute("https://cdn.example.com/photo.jpg", "image"),
+                has_proxy=False,
+                host_cache={},
+                block_heavy_assets=True,
+            )
+        )
+        asyncio.run(
+            _guard_playwright_route(
+                _AssetRoute("https://www.google-analytics.com/g/collect", "xhr"),
+                has_proxy=False,
+                host_cache={},
+                block_heavy_assets=True,
+            )
+        )
+        asyncio.run(
+            _guard_playwright_route(
+                _AssetRoute("https://m.ctrip.com/restapi/soa2/roomlist", "xhr"),
+                has_proxy=False,
+                host_cache={},
+                block_heavy_assets=True,
+            )
+        )
+    assert aborted == ["image:blockedbyclient", "xhr:blockedbyclient"]
+    assert continued == ["xhr"]
+
+    # 2. Booking zero-browser curl_cffi fast-path parses #hprt-table with 0 Playwright invocations
+    booking_html = """
+    <table id="hprt-table"><tbody>
+      <tr class="js-rt-block-row">
+        <td><a class="hprt-roomtype-icon-link">Deluxe Twin Room</a></td>
+        <td>含早餐 · 免费取消</td>
+        <td>
+          <span class="bui-price-display__value">8,400元</span>
+          <div class="prd-taxes-and-fees-under-price">+600元税费</div>
+        </td>
+      </tr>
+    </tbody></table>
+    """
+    w_bk = SimpleNamespace(
+        name="Booking FastPath Hotel",
+        city_or_route="Tokyo",
+        check_in="2027-05-01",
+        check_out="2027-05-04",
+        target_url="https://www.booking.com/hotel/jp/fastpath.html",
+        selector_hint=None,
+        currency="CNY",
+        typical_low=None,
+        typical_high=None,
+        extra_params={
+            "adults": 2,
+            "rooms": 1,
+            "breakfast": True,
+            "free_cancellation": True,
+            "room_keyword": "Twin|双床",
+            "sources": [{"platform": "booking", "url": "https://www.booking.com/hotel/jp/fastpath.html"}],
+        },
+    )
+    fake_http_resp = SimpleNamespace(
+        status_code=200,
+        text=booking_html,
+        url="https://www.booking.com/hotel/jp/fastpath.html",
+    )
+    mock_pw = AsyncMock(side_effect=AssertionError("Playwright must NOT be launched when HTTP fast-path succeeds"))
+    with (
+        patch("app.providers.google_hotels.safe_impersonated_get", new=AsyncMock(return_value=fake_http_resp)),
+        patch("app.providers.google_hotels.render_urls_in_persistent_browser", new=mock_pw),
+    ):
+        res_fast = asyncio.run(GoogleHotelsProvider().fetch_price(w_bk))
+    assert res_fast.price == 9000.0
+    assert res_fast.raw_meta["tax_added"] == 600.0
+    assert mock_pw.call_count == 0
+
+    # Strict NoMatchingInventoryError propagated cleanly on HTTP fast-path (no blind fallback!)
+    w_bk_miss = SimpleNamespace(**{**w_bk.__dict__, "extra_params": {**w_bk.extra_params, "room_keyword": "总统套房|Presidential"}})
+    with (
+        patch("app.providers.google_hotels.safe_impersonated_get", new=AsyncMock(return_value=fake_http_resp)),
+        patch("app.providers.google_hotels.render_urls_in_persistent_browser", new=mock_pw),
+    ):
+        with pytest.raises(NoMatchingInventoryError):
+            asyncio.run(GoogleHotelsProvider().fetch_price(w_bk_miss))
+
+    # 3. Ctrip structured XHR JSON parser honors breakfast / free_cancellation / room_keyword + tax
+    ctrip_xhr = [
+        {
+            "url": "https://hotels.ctrip.com/restapi/soa2/roomList",
+            "data": {
+                "saleRoomMap": {
+                    "r1": {
+                        "roomName": "高级大床房",
+                        "breakfast": "无早餐",
+                        "cancelPolicy": "不可取消",
+                        "priceInfo": {"displayPrice": 1200, "tax": 120, "currency": "CNY"},
+                    },
+                    "r2": {
+                        "roomName": "豪华双床房",
+                        "breakfast": "含双早",
+                        "freeCancel": True,
+                        "priceInfo": {"totalPrice": 3980, "tax": 220, "currency": "CNY"},
+                    },
+                }
+            },
+        }
+    ]
+    w_ctrip = SimpleNamespace(
+        name="上海外滩酒店",
+        city_or_route="Shanghai",
+        check_in="2027-06-01",
+        check_out="2027-06-04",
+        target_url="https://hotels.ctrip.com/hotels/detail/?hotelId=12345",
+        selector_hint=None,
+        currency="CNY",
+        typical_low=None,
+        typical_high=None,
+        extra_params={
+            "adults": 2,
+            "rooms": 1,
+            "breakfast": True,
+            "free_cancellation": True,
+            "room_keyword": "双床|Twin",
+            "sources": [{"platform": "ctrip", "url": "https://hotels.ctrip.com/hotels/detail/?hotelId=12345"}],
+        },
+    )
+    ctrip_res = _parse_ctrip_hotel_json(ctrip_xhr, "", w_ctrip, w_ctrip.target_url, "Playwright")
+    assert ctrip_res is not None
+    assert ctrip_res.price == 4200.0
+    assert ctrip_res.source_platform == "携程"
+
+    # Ctrip NEVER falls back to blind generic_web regex when structured JSON is absent!
+    fake_ctrip_empty_page = {
+        "ota_0": RenderedPage(
+            key="ota_0",
+            url=w_ctrip.target_url,
+            final_url=w_ctrip.target_url,
+            status=200,
+            html="<div>满减券 ¥88 优惠 ¥199</div>",
+            visible_text="满减券 ¥88 优惠 ¥199",
+            xhr_json=[],
+        )
+    }
+    with (
+        patch.object(GoogleHotelsProvider, "_try_fetch_ota_via_http", new=AsyncMock(return_value=(None, None, None))),
+        patch("app.providers.google_hotels.render_urls_in_persistent_browser", new=AsyncMock(return_value=fake_ctrip_empty_page)),
+    ):
+        with pytest.raises(RuntimeError):
+            asyncio.run(GoogleHotelsProvider().fetch_price(w_ctrip))
+
+    # 4. Agoda & Trip.com structured XHR JSON parsers
+    agoda_xhr = [
+        {
+            "url": "https://www.agoda.com/api/cronos/property/BelowFoldParams/GetSecondaryData",
+            "data": {
+                "masterRooms": [
+                    {
+                        "name": "Deluxe Twin",
+                        "rooms": [
+                            {
+                                "roomName": "Deluxe Twin",
+                                "freeBreakfast": True,
+                                "isFreeCancellation": True,
+                                "inclusivePrice": 980,
+                                "currency": "CNY",
+                            }
+                        ],
+                    }
+                ]
+            },
+        }
+    ]
+    agoda_res = _parse_agoda_hotel_json(agoda_xhr, "", w_ctrip, "https://www.agoda.com/hotel/x", "Playwright")
+    assert agoda_res is not None and agoda_res.price == 2940.0  # 3 nights * 980
+
+    trip_xhr = [
+        {
+            "url": "https://www.trip.com/restapi/soa2/hotel/roomList",
+            "data": {
+                "roomList": [
+                    {
+                        "roomName": "Superior Twin Room",
+                        "mealInfo": "Breakfast included",
+                        "cancelInfo": "Free cancellation before May 30",
+                        "totalPrice": 4150,
+                        "currency": "CNY",
+                    }
+                ]
+            },
+        }
+    ]
+    trip_res = _parse_trip_hotel_json(trip_xhr, "", w_ctrip, "https://www.trip.com/hotels/detail?hotelId=9", "Playwright")
+    assert trip_res is not None and trip_res.price == 4150.0
+
+    # 5. Google Hotels zero-browser HTTP AF_initDataCallback parser ignores bare review counts/distances + strict filter guard
+    gh_html = (
+        '<html><script>AF_initDataCallback({key:"ds:1", data:['
+        '["Booking.com", "https://www.booking.com/hotel/jp/park-hyatt.html", 1280, 450, "total incl. taxes", "CNY 3,280"],'
+        '["Agoda", "https://www.agoda.com/park-hyatt.html", 980, "total incl. taxes", "CNY 3,520"]'
+        '], sideChannel:{}});</script></html>'
+    )
+    w_gh_plain = SimpleNamespace(
+        name="Park Hyatt Tokyo",
+        city_or_route="Tokyo",
+        check_in="2027-06-01",
+        check_out="2027-06-03",
+        currency="CNY",
+        typical_low=None,
+        typical_high=None,
+        extra_params={"adults": 2, "rooms": 1},
+    )
+    gh_res = _parse_google_hotels_http_html(gh_html, w_gh_plain, "https://www.google.com/travel/hotels")
+    # Must NOT mistake bare review count `1280` or distance `450` for room price!
+    assert gh_res is not None and gh_res.price == 3280.0 and gh_res.source_platform == "Booking"
+
+    # Must refuse to guess when breakfast or room_keyword is required!
+    w_gh_strict = SimpleNamespace(**{**w_gh_plain.__dict__, "extra_params": {"breakfast": True}})
+    with pytest.raises(ValueError, match="无法核验"):
+        _parse_google_hotels_http_html(gh_html, w_gh_strict, "https://www.google.com/travel/hotels")
+
+
+def test_flight_xhr_accuracy_and_unverified_fallback_ranking():
+    from app.providers.base import ProviderResult
+    from app.providers.google_flights import _parse_structured_flight_xhr
+
+    # 1. Structured Ctrip/Trip XHR flight parser enforces stops, airline exclude, departure window, duration, baggage, basic economy
+    xhr_payload = [
+        {
+            "url": "https://flights.ctrip.com/international/search/api/search/batchSearch",
+            "data": {
+                "flightItineraryList": [
+                    {
+                        # Excluded airline 9C (Spring Airlines) - cheapest but MUST be excluded!
+                        "flightSegments": [
+                            {
+                                "transferCount": 0,
+                                "duration": 180,
+                                "flightList": [
+                                    {"airlineCode": "9C", "airlineName": "Spring Airlines", "departureDateTime": "2027-05-01 09:30"}
+                                ],
+                            }
+                        ],
+                        "priceList": [{"adultPrice": 1100, "adultTax": 300, "currency": "CNY", "fareClass": "Basic Economy", "baggage": {"checked": 0}}],
+                    },
+                    {
+                        # 1 stop - MUST be excluded when max_stops=0!
+                        "flightSegments": [
+                            {
+                                "transferCount": 1,
+                                "duration": 210,
+                                "flightList": [
+                                    {"airlineCode": "MU", "airlineName": "China Eastern", "departureDateTime": "2027-05-01 10:00"}
+                                ],
+                            }
+                        ],
+                        "priceList": [{"adultPrice": 1500, "adultTax": 400, "currency": "CNY", "baggage": {"checked": 1}}],
+                    },
+                    {
+                        # Valid nonstop JAL with checked baggage inside 08:00-14:00 & <=240m!
+                        "flightSegments": [
+                            {
+                                "transferCount": 0,
+                                "duration": 195,
+                                "flightList": [
+                                    {"airlineCode": "JL", "airlineName": "Japan Airlines", "departureDateTime": "2027-05-01 10:15"}
+                                ],
+                            }
+                        ],
+                        "priceList": [
+                            {"adultPrice": 1800, "adultTax": 500, "currency": "CNY", "cabinName": "Basic Economy", "baggage": {"checked": 0}},
+                            {"adultPrice": 2100, "adultTax": 550, "currency": "CNY", "cabinName": "Economy Standard", "baggage": {"checked": 1}},
+                        ],
+                    },
+                ]
+            },
+        }
+    ]
+    w_flt = SimpleNamespace(
+        name="PVG -> NRT",
+        city_or_route="PVG -> NRT",
+        check_in="2027-05-01",
+        check_out="2027-05-05",
+        currency="CNY",
+        typical_low=None,
+        typical_high=None,
+        extra_params={
+            "adults": 1,
+            "max_stops": 0,
+            "exclude_basic_economy": True,
+            "checked_bags": 1,
+            "airlines_exclude": ["9C"],
+            "departure_time_window": "08:00-14:00",
+            "max_duration_minutes": 240,
+            "platforms": ["trip", "google_flights"],
+        },
+    )
+    parsed_xhr = _parse_structured_flight_xhr(
+        xhr_payload,
+        w_flt,
+        "PVG",
+        "NRT",
+        platform="携程",
+        platform_code="ctrip",
+        source_url="https://flights.ctrip.com/online/list/round-pvg-nrt",
+    )
+    assert parsed_xhr is not None
+    assert parsed_xhr.price == 2650.0  # 2100 + 550 tax; excluded 9C, 1-stop, and Basic Economy!
+    assert parsed_xhr.raw_meta["unverified_filters"] == []
+
+    # 2. Trip.com visible-text fallback flags unverified filters and NEVER beats a verified `fli` quote!
+    trip_text_quote = _parse_trip_flight_page(
+        "May 1–May 5\nCNY 1,880\nChina Southern Airlines (15)\nCNY 1,880\nSpring Airlines (3)\nCNY 1,200",
+        w_flt,
+        "PVG",
+        "NRT",
+        "https://www.trip.com/flights/showfarefirst",
+    )
+    assert trip_text_quote is not None
+    assert trip_text_quote.price == 1880.0
+    assert len(trip_text_quote.raw_meta["unverified_filters"]) > 0
+    assert "未核验" in trip_text_quote.note
+
+    verified_fli_quote = ProviderResult(
+        price=2650.0,
+        currency="CNY",
+        source_platform="Google Flights",
+        platform_code="google_flights",
+        source_url="https://www.google.com/travel/flights",
+        note="Google Flights 含税直飞（已排除基础经济舱）",
+        raw_meta={"unverified_filters": []},
+    )
+    prov = GoogleFlightsProvider()
+    with (
+        patch.object(prov, "_fetch_via_trip_flights", new=AsyncMock(return_value=trip_text_quote)),
+        patch.object(prov, "_fetch_via_fli", new=AsyncMock(return_value=verified_fli_quote)),
+    ):
+        winner = asyncio.run(prov.fetch_price(w_flt))
+    assert winner.source_platform == "Google Flights"
+    assert winner.price == 2650.0
+
+    # 3. Verify `_fetch_via_fli` picks true cheapest round-trip combo AND honestly reports `fli` tfs unsupported filters
+    fake_out_expensive = SimpleNamespace(price=3200.0, currency="CNY", primary_airline_name="ANA", stops=0, legs=[])
+    fake_ret_1 = SimpleNamespace(price=3200.0, currency="CNY", primary_airline_name="ANA", stops=0, legs=[])
+    fake_out_cheaper = SimpleNamespace(price=2750.0, currency="CNY", primary_airline_name="JAL", stops=0, legs=[])
+    fake_ret_2 = SimpleNamespace(price=2750.0, currency="CNY", primary_airline_name="JAL", stops=0, legs=[])
+
+    class _FakeFliSearch:
+        sparse_passenger_mix = False
+        client = SimpleNamespace(_session=lambda: SimpleNamespace(proxies={}))
+
+        def search(self, filters, **kwargs):
+            return [(fake_out_expensive, fake_ret_1), (fake_out_cheaper, fake_ret_2)]
+
+    with patch("fli.search.SearchFlights", return_value=_FakeFliSearch()):
+        fli_res = asyncio.run(prov._fetch_via_fli(w_flt, "PVG", "NRT"))
+    assert fli_res.price == 2750.0  # picked cheaper 2nd combo, NOT blindly results[0]!
+    assert "排除基础经济舱" in fli_res.raw_meta["unverified_filters"]
+    assert "托运行李" in fli_res.raw_meta["unverified_filters"]
+    assert "未核验" in fli_res.note
+
+
+def test_l3_host_browser_verification_brief_and_strict_record_quote(client: TestClient, sample_trip_id: int):
+    srv_c, _ = mcp_server.build_mcp_server(profile="compact")
+
+    def _call_compact(tool_name: str, args: dict):
+        res = asyncio.run(srv_c.call_tool(tool_name, args))
+        blocks = res.content if hasattr(res, "content") else (res[0] if isinstance(res, tuple) else res)
+        return json.loads(blocks[0].text)
+
+    # Create strict hotel watch requiring breakfast + free cancellation
+    created = json.loads(
+        mcp_server.add_price_watch(
+            trip_id=sample_trip_id,
+            name="京都柏悦 L3 核验测试",
+            category="hotel",
+            check_in="2027-07-01",
+            check_out="2027-07-03",
+            target_url="https://www.booking.com/hotel/jp/park-hyatt-kyoto.html",
+            currency="CNY",
+            breakfast=True,
+            free_cancellation=True,
+            room_keyword="双床|Twin",
+            active_until="2027-06-28",
+        )
+    )
+    wid = created["id"]
+    try:
+        # 1. Verification brief exposes exact URLs & accuracy requirements for host Agent browser
+        brief = _call_compact("watch", {"action": "verification_brief", "watch_id": wid})
+        assert brief["watch_id"] == wid
+        assert any("booking.com" in u["url"] for u in brief["urls"])
+        assert brief["checklist"]["breakfast"] is True
+        assert brief["checklist"]["free_cancellation"] is True
+        assert brief["checklist"]["must_be_tax_included"] is True
+
+        # 2. Strictly reject unverified/non-tax-included or mismatched-breakfast quotes (REST + MCP)
+        bad_tax = client.post(
+            f"/api/watches/{wid}/record-quote",
+            json={"price": 4500, "currency": "CNY", "platform": "携程", "tax_included": False, "has_breakfast": True, "free_cancellation": True},
+        )
+        assert bad_tax.status_code == 422
+
+        bad_bf = client.post(
+            f"/api/watches/{wid}/record-quote",
+            json={"price": 4500, "currency": "CNY", "platform": "携程", "tax_included": True, "has_breakfast": False, "free_cancellation": True},
+        )
+        assert bad_bf.status_code == 422
+
+        bad_price = client.post(
+            f"/api/watches/{wid}/record-quote",
+            json={"price": 0, "currency": "CNY", "platform": "携程", "tax_included": True, "has_breakfast": True, "free_cancellation": True},
+        )
+        assert bad_price.status_code == 422
+
+        # 3. Valid tax-included member quote succeeds and updates watch + snapshots cleanly
+        ok_res = _call_compact(
+            "watch",
+            {
+                "action": "record_verified_quote",
+                "watch_id": wid,
+                "data": {
+                    "price": 5280.0,
+                    "currency": "CNY",
+                    "platform": "携程会员",
+                    "platform_code": "ctrip",
+                    "tax_included": True,
+                    "has_breakfast": True,
+                    "free_cancellation": True,
+                    "room_name": "豪华双床房",
+                    "note": "2晚含双早免费取消",
+                },
+            },
+        )
+        assert ok_res["status"] == "ok"
+        assert ok_res["price"] == 5280.0
+        assert ok_res["platform"] == "携程会员"
+
+        watches = client.get(f"/api/trips/{sample_trip_id}/watches").json()
+        w_after = next(w for w in watches if w["id"] == wid)
+        assert w_after["last_price"] == 5280.0
+        assert w_after["lowest_price"] == 5280.0
+        assert len(w_after["snapshots"]) >= 1
+    finally:
+        client.delete(f"/api/watches/{wid}")
+
+
+def test_zero_server_offline_snapshot_ics_cloud_ocr_and_lean_mcp_app(client: TestClient, sample_trip_id: int, tmp_path: Path):
+    from mcp.types import ImageContent
+    from app.config import settings
+    from app.services.browser_session import import_platform_cookies
+    from app.services.http_client import load_ota_cookies_for_url
+    from app.services.snapshot_link import decode_offline_snapshot
+    from app.services.workspace_view import build_workspace_snapshot
+
+    srv_c, _ = mcp_server.build_mcp_server(profile="compact")
+
+    # 1. Offline `#s=v1...` zero-server link round-trip (REST + MCP)
+    rest_link = client.get(f"/api/trips/{sample_trip_id}/offline-link").json()
+    assert rest_link["schema"] == "minitrip_offline_link_v1"
+    assert "/#s=v1." in rest_link["offline_url"]
+    token = rest_link["offline_url"].split("#s=", 1)[1]
+    decoded = decode_offline_snapshot(token)
+    assert decoded["schema"] == "minitrip_snap_v1"
+    assert decoded["trip"]["id"] == sample_trip_id
+    assert len(decoded["days"]) == 3
+
+    # 2. Idempotent offline sync back to Agent (even wrapped inside human prose + markdown fence!)
+    sync_payload = {
+        "schema": "minitrip_sync_v1",
+        "trip_id": sample_trip_id,
+        "day_edits": [
+            {"day_number": 2, "title": "Day 2｜Activity Fixture (Offline Edit)", "content_md": "- [x] **09:00 ｜ Landmark Visit**\n- [ ] Evening Meal\n"}
+        ],
+        "new_expenses": [
+            {
+                "client_id": "exp_offline_test_001",
+                "title": "江之电一日券",
+                "amount": 1600,
+                "currency": "JPY",
+                "category": "transit",
+                "day_number": 2,
+                "paid_by": "我",
+                "split_between": ["我", "小李"],
+                "is_booked": True,
+                "notes": "离线记账测试",
+            }
+        ],
+    }
+    pasted_text = f"这是我离线修改的记录：\n```json\n{json.dumps(sync_payload, ensure_ascii=False)}\n```"
+    sync1_resp = client.post(
+        f"/api/trips/{sample_trip_id}/offline-sync",
+        json={"sync_payload": pasted_text},
+    )
+    assert sync1_resp.status_code == 200
+    sync1 = sync1_resp.json()
+    assert sync1["status"] == "ok"
+    assert sync1["applied_days"] == 1
+    assert sync1["added_expenses"] == 1
+    assert sync1["skipped_duplicate_expenses"] == 0
+
+    # Re-submitting exact same payload via compact MCP MUST skip the duplicate expense idempotently!
+    sync2_res = asyncio.run(
+        srv_c.call_tool("trip", {"action": "apply_offline_sync", "trip_id": sample_trip_id, "data": {"sync_payload": pasted_text}})
+    )
+    sync2_blocks = sync2_res.content if hasattr(sync2_res, "content") else (sync2_res[0] if isinstance(sync2_res, tuple) else sync2_res)
+    sync2 = json.loads(sync2_blocks[0].text)
+    assert sync2["added_expenses"] == 0
+    assert sync2["skipped_duplicate_expenses"] == 1
+
+    # 3. RFC 5545 `.ics` calendar export (REST + MCP)
+    ics_resp = client.get(f"/api/trips/{sample_trip_id}/calendar.ics")
+    assert ics_resp.status_code == 200
+    assert "text/calendar" in ics_resp.headers["content-type"]
+    assert "BEGIN:VCALENDAR" in ics_resp.text
+    assert "Day 1" in ics_resp.text and "20270318" in ics_resp.text
+
+    # 4. Cloud Agent receipt OCR via MCP ImageContent + leaner MCP App snapshot payload
+    up = client.post(
+        f"/api/trips/{sample_trip_id}/receipts",
+        files={"file": ("cloud_ocr.jpg", b"\xff\xd8\xff\xe0\x00\x10JFIFfakejpg", "image/jpeg")},
+        data={"day_number": "2", "uploaded_by": "我", "note": "云端识图小票"},
+    )
+    assert up.status_code == 201
+    rid = up.json()["id"]
+    try:
+        # Leaner snapshot: routine inline itinerary omits BOTH receipt thumbnails AND heavy offline_pwa_url;
+        # `app_get_offline_link` generates `#s=v1.` lazily on demand!
+        snap_itin = build_workspace_snapshot(trip_id=sample_trip_id, view="itinerary", surface_hint="inline_itinerary")
+        assert snap_itin["active_trip"]["offline_pwa_url"] is None
+        assert snap_itin["active_trip"]["pending_receipts"][0]["thumb_data_uri"] is None
+
+        lazy_link_res = asyncio.run(srv_c.call_tool("app_get_offline_link", {"trip_id": sample_trip_id}))
+        lazy_sc = lazy_link_res.model_dump(by_alias=True)["structuredContent"]
+        assert lazy_sc["offline_url"].startswith("http") and "#s=v1." in lazy_sc["offline_url"]
+
+        snap_led = build_workspace_snapshot(trip_id=sample_trip_id, view="ledger", surface_hint="inline_ledger")
+        assert snap_led["active_trip"]["pending_receipts"][0]["thumb_data_uri"].startswith("data:image/")
+
+        # Compact MCP ledger(action="get_receipt") returns standard MCP ImageContent!
+        ocr_res = asyncio.run(
+            srv_c.call_tool("ledger", {"action": "get_receipt", "trip_id": sample_trip_id, "data": {"receipt_id": rid}})
+        )
+        call_blocks = ocr_res.content if hasattr(ocr_res, "content") else (ocr_res[0] if isinstance(ocr_res, tuple) else ocr_res)
+        assert any(isinstance(b, ImageContent) and b.mime_type == "image/jpeg" for b in call_blocks)
+    finally:
+        client.delete(f"/api/trips/{sample_trip_id}/receipts/{rid}")
+
+    # 5. Prebuilt MCP App HTML contains fullscreen requestDisplayMode + zero external scripts
+    html = mcp_server._load_mcp_app_html()
+    assert "requestDisplayMode" in html
+    assert "offline_pwa_url" in html
+
+    # 6. Lightweight JSON cookie jar works with ZERO Chromium installed
+    orig_jar = settings.ota_cookies_path
+    try:
+        settings.ota_cookies_path = str(tmp_path / "ota_cookies.json")
+        with patch("playwright.async_api.async_playwright", side_effect=RuntimeError("no chromium")):
+            ck_res = asyncio.run(
+                import_platform_cookies(
+                    json.dumps(
+                        [
+                            {
+                                "name": "ctrip_uid",
+                                "value": "vip999",
+                                "domain": ".ctrip.com",
+                                "path": "/",
+                            }
+                        ]
+                    )
+                )
+            )
+        assert ck_res["status"] == "ok"
+        assert ck_res["imported_count"] == 1
+        loaded = load_ota_cookies_for_url("https://hotels.ctrip.com/hotels/detail/?hotelId=1")
+        assert loaded.get("ctrip_uid") == "vip999"
+        # Non-OTA domain MUST NEVER receive OTA cookies!
+        assert load_ota_cookies_for_url("https://evil.example.com/") == {}
+    finally:
+        settings.ota_cookies_path = orig_jar
+
+    # 7. Thin CLI zero-server subcommands (`trip offline-link`, `trip export-ics`)
+    import cli
+
+    assert cli.main(["trip", "offline-link", str(sample_trip_id)]) == 0
+    out_ics = tmp_path / "trip.ics"
+    assert cli.main(["trip", "export-ics", str(sample_trip_id), "--out", str(out_ics)]) == 0
+    assert out_ics.exists() and "BEGIN:VCALENDAR" in out_ics.read_text(encoding="utf-8")

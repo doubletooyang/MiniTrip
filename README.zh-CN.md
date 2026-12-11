@@ -2,74 +2,77 @@
 
 [English](./README.md) | **简体中文**
 
-**MiniTrip** 是一个面向 **Personal Agent**（OpenClaw、腾讯 WorkBuddy、Google Antigravity、Claude、Cursor 等支持 MCP / MCP Apps / Shell Skills 的 Agent）的轻量自托管旅行外骨骼组件。
+**MiniTrip** 是专为 **手机端 Personal Agent**（**Meta Muse、OpenAI Dots、Claude Duet、腾讯 WorkBuddy、OpenClaw、Cursor** 等）打造的 **零服务器、极低内存旅行外骨骼**：把“聊攻略 → 精准盯价 → 旅途断网离线看/记账 → 一键同步回 Agent”串成无缝闭环。
 
-> 🤖 **Personal Agent 自动指引**：如果你是被用户派来下载或部署本仓库的 Agent，请**直接阅读根目录的 [`SKILL.md`](./SKILL.md)**，严格按其中的全自动装配与首轮主动引导工作流执行，无需向用户暴露底层命令或 JSON 配置。
-
-**设计理念：用户只用自然语言跟 Agent 聊想去哪玩，无需折腾配置、JSON 或爬虫；聊完确认后一键排进 MiniTrip，既能在 Agent 里像“个人小程序”一样直接看卡片、打钩和比价（MCP Apps），也能用手机桌面 PWA 断网离线随身看。**
+> 🤖 **给 Personal Agent 的自动指令**：如果用户让你安装或使用本仓库，请**直接阅读根目录的 [`SKILL.md`](./SKILL.md)** 并遵循其中的零服务器优先装配、五条铁律与六阶段陪伴工作流——**禁止让用户手动改 JSON、抄命令，禁止默认安装 800MB Chromium 或给手机发 `127.0.0.1` 死链。**
 
 ---
 
-## 核心能力
+## 为什么是这种形态？（专为手机端 Personal Agent 重构）
 
-| 模块 | 说明 |
+传统旅行工具要么要自己写复杂表单，要么要一直开着电脑/租云服务器。MiniTrip 把**记忆与定时巡检留在你的 Personal Agent 虚拟机里**，把**大屏浏览与断网离线留在你手机浏览器本地**，把**精准价格监控拆成三级低内存引擎**：
+
+| 核心维度 | 设计与能力 |
 | :--- | :--- |
-| **Agent 原生小程序 + 离线 PWA 双形态** | **MCP Apps (`ui://minitrip/app.html`)**：内置官方 `@modelcontextprotocol/ext-apps` 单文件交互视图，在支持 MCP Apps 的 Personal Agent 中可**对话内嵌卡片 / 侧栏 / 全屏侧边栏**直接打开，点勾选沉底、看多平台趋势折线图、点「立即查价」和确认小票无需跳出 Agent。<br>**随身离线 PWA**：同一后端托管 Next.js 静态 PWA，**Service Worker + `localStorage` 双重本地缓存兜底**，飞机/地铁断网也能完整翻看已加载行程、地图与账本。 |
-| **极薄上下文接入（Compact MCP + CLI）** | **Compact 动态 MCP**（默认）：将原 29 个细碎 CRUD 工具收敛为最多 **7 个高语义工具**（`open_minitrip` / `trip` / `itinerary` / `watch` / `ledger` / `session_notify` / `bricks`），并按 `bricks.json` 开关动态裁剪，Schema Token 消耗降低 **~80%**；交互回调使用 `visibility: ["app"]` 对模型隐身（0 Token）。需要兼容旧脚本可设 `MCP_TOOL_PROFILE=full`。<br>**`minitrip` 极薄 CLI**：专为偏爱 Shell + Skill 的 Agent（如 OpenClaw / Claude Code）提供零常驻上下文负担的 JSON 命令行接口。 |
-| **行程 & 地图** | 底层标准 Markdown 供 Agent 读写，前端所见即所得自动保存；勾选完成的日程项自动沉底且不弹手机输入法；支持按天完成沉底、拖拽重排、好友间一键分享包互传；总行程与单日绑定 **Google 地图 / 高德地图 / 百度地图**。 |
-| **多平台监控 & 无状态事件协议** | **酒店**：单条监控并行比价 **Booking + Agoda + Trip.com + 携程**（可选 SerpApi Google Hotels），默认含税整段总价，支持后台隐式条件筛选与严格售罄提醒。<br>**机票**：内置 **Trip.com（国内免翻墙直查）+ Google Flights (`fli`)** 并行比价（可选携程/SerpApi/Amadeus），含税全包价且默认排除基础经济舱。<br>**持久化会话**：本地可弹窗登录一次，无头云端支持导入 Cookie JSON 复用会员价（Booking Genius / Agoda VIP / 携程会员）。<br>**两级提醒 + 无状态唤醒协议**：除内置 APScheduler 定时巡检外，开放纯无状态触发接口（`POST /api/watches/poll-due` / `minitrip watch poll-due` / `watch(action="poll_due")`）与出站 **`AGENT_WEBHOOK_URL`**（`minitrip.event.v1`），既可独立运行，也能无缝接入常驻 Personal Agent 中枢。 |
-| **多币种账本 & 小票箱** | 支持全球 **160+ ISO 币种**自由记账与每日实时参考汇率；按原币种独立汇总与多人 AA 结清（不私自用假汇率换算）；内置多图**小票拍照箱**，暂存后由 Agent 识图批量入账。 |
+| **零服务器 · 极轻内存** | 在云端 Agent VM 中仅需 `uv sync`（**常驻/单次 < 100–140 MB**），默认不安装 800MB Chromium、无需常驻 Web 服务器、**零预填沙盒示例行程**；内置 5 大轻量手机推送通道（Bark / 企业微信 / Telegram / Server酱 / WxPusher），由宿主 Cron 定时调 `minitrip watch poll-due` 主动推送。 |
+| **准确度第一的三级监控引擎** | **统一含税整段总价口径**（统一多人/多间房总价，严格校验房型关键词/含早/免费取消，条件无房报 `sold_out` 绝不降级盲猜；机票标注 `unverified_filters` 且已完整核验报价严格优先）。<br>**L1 协议直连**：SSRF 安全 HTTP/2 直连 + `fli` 机票引擎 + Google Hotels 结构化解析。<br>**L2 轻量 Cookie / 按需渲染**：轻量 `data/ota_cookies.json` 复用会员态，支持 `REMOTE_CDP_URL`，按需渲染自动拦截图片/字体/埋点并捕获携程/Agoda/Trip 结构化 XHR JSON，查完立刻释放至 0 MB。<br>**L3 宿主云浏览器核验回写**：遇验证码、会员底价或无 Chromium 云端环境时，通过 `verification_brief` → 宿主云浏览器核验 → `record_verified_quote`（支持价格与放位状态双回写，严格校验口径后入库）。 |
+| **MCP App 全屏 + 免费离线口袋 PWA 双形态** | **聊天内全屏小程序（`ui://minitrip/app.html`，仅 44 KB）**：原生 MCP Apps JSON-RPC 2.0 单文件组件，支持 **`requestDisplayMode` 一键全屏展开/收起**、按天勾选沉底、SVG 多平台比价趋势图、云端核验触发与远程小票 `ImageContent` 识图。<br>**零服务器离线口袋 PWA**：`trip(action="offline_link")` 把整趟行程压缩在精简 `#s=v2...` 锚点中（同时支持零 Token 抄写 `.html` 口袋卡与 `.minitrip.json` 导出，**永不经过第三方服务器**），手机点开即自动落盘到 **IndexedDB**；飞行模式/地铁断网也能全屏看攻略、打钩、记 **160+ 币种账本 & 实时 AA 结算**、离线压缩拍小票、一键导出 `.ics` 导入系统日历，回网后一键复制/分享 `minitrip_sync_v1` 幂等同步回 Agent。 |
+| **极薄上下文接入** | 默认 **Compact MCP 仅 7 个高语义工具**（按 `bricks.json` 动态裁剪，省 ~80% Token），外加零常驻上下文负担的 `minitrip` JSON CLI。 |
 
 ---
 
-## 一句话交给你的 Personal Agent 装配
+## 一句话交给你的 Personal Agent 开始使用
 
-把仓库地址直接发给电脑或手机上的 Personal Agent：
+直接把仓库地址发给手机或电脑上的 Personal Agent（如 Meta Muse / OpenAI Dots / Claude Duet / WorkBuddy）：
 
 > “把 GitHub 上的 `doubletooyang/MiniTrip` 拉下来帮我装好。”
 
-后续完全交给 Agent 主动带你走完闭环：
-1. **自动装配**：Agent 自动读完 [`SKILL.md`](./SKILL.md)、后台启动服务并配好接入；
-2. **主动聊攻略**：装好后 Agent 会主动问你打算去哪、几天、几个人和偏好，陪你把攻略聊清楚；
-3. **一键落库与监控**：攻略差不多时，经你确认后一键排进 MiniTrip（生成每天可打钩行程单 + 地图），顺手整理门票/境外 eSIM/机场快线行前一键预订清单，并按需帮你挂上酒店/机票多平台自动盯价。
+后续全流程由 Agent 主动带你完成：
+1. **静默就绪**：Agent 读完 [`SKILL.md`](./SKILL.md)，按环境自动走零服务器轻量安装并主动破冰问你打算去哪玩；
+2. **聊透再落库**：先陪你把路线、节奏、酒店片区聊满意，确认后一键写入可勾选行程单 + 地图 + 行前门票/eSIM 清单；
+3. **挂精准盯价**：1 句话确认比价平台与筛选条件，后台低内存定时巡检，遇会员价/验证码由宿主云浏览器精准核验，降价或放位直接手机推送；
+4. **出发一键装进口袋**：发你一条 `#s=v2...` 离线口袋链接（或 `.html` 口袋卡）+ `.ics` 日历，上飞机断网照常翻攻略、打钩、多币种记账与拍小票，回来一键同步回 Agent 汇总结算。
 
 ---
 
-## 快速启动
+## 三种部署/运行方式（按场景自选）
 
-### 方式一：本地单进程运行（Windows / macOS / Linux）
-- **Windows**：双击 **`start.bat`**（或在 PowerShell 运行 `./start.ps1`，默认安全监听 `127.0.0.1`；如需同 Wi-Fi 手机扫码访问，运行 `./start.ps1 -Lan`）
+### 方式一：零服务器 · Agent-VM 原生模式（推荐 · 手机端 Personal Agent 首选）
+适用于 **Meta Muse / OpenAI Dots / Claude Duet / WorkBuddy**：无需租 VPS、无需电脑常开、无需装 Chromium。
+```bash
+cd backend && uv sync
+# 定时巡检（接入宿主 Agent Cron，跑完即退常驻 0 MB）
+uv run minitrip watch poll-due
+# 生成零服务器手机离线口袋链接 & 系统日历
+uv run minitrip trip offline-link <trip_id>
+uv run minitrip trip export-ics <trip_id> --out trip.ics
+```
+> 免费静态 PWA 托管：在 GitHub 仓库 Settings → Pages 选择 **GitHub Actions** 来源，[`.github/workflows/pages.yml`](./.github/workflows/pages.yml) 会自动部署你的纯静态离线外壳（`STATIC_PWA_URL`），数据始终只留在用户手机本地 IndexedDB。
+
+### 方式二：本地桌面单进程运行（Windows / macOS / Linux）
+需要电脑端打开浏览器、使用本地可见浏览器登录会员态或同 Wi-Fi 手机实时联机时：
+- **Windows**：双击 `start.bat`（或 `./start.ps1`；同 Wi-Fi 手机扫码配对加 `-Lan`）
 - **macOS / Linux**：
   ```bash
-  cd frontend && npm ci && npm run build
-  cd ../mcp-app && npm ci && npm run build   # 仓库已附预编译 bundle，改 UI 时才需重编
-  cd ../backend && uv sync && uv run playwright install chromium
-  # 默认安全本机监听（如需同 Wi-Fi 手机扫码访问，改为 BACKEND_HOST=0.0.0.0 uv run uvicorn app.main:app --host 0.0.0.0 --port 8000）
+  cd backend && uv sync
   uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
   ```
-启动后仅占 **1 个轻量 Python 进程**（SQLite WAL 并发防锁库）：
-- 电脑 PWA：`http://127.0.0.1:8000`（本机自动信任，免登录直连）
-- 同 Wi-Fi 手机访问（开启 `-Lan` 后）：在电脑端点击右上角「**手机打开**」扫一次 5 分钟有效二维码即可免密记住 30 天（或让 Agent 调用 `session_notify(action="pair_phone")` / `minitrip pair-phone` 发送一次性配对链接）
-- 本机 Agent MCP（`stdio`）：`uv --directory <REPO_PATH>/backend run python mcp_server.py`
-- Shell-first Agent CLI：`uv --directory <REPO_PATH>/backend run minitrip --help`
+- 仅在需要本地渲染无头页面时再按需执行 `uv sync --extra browser && uv run playwright install chromium`。
 
-### 方式二：24×7 全天候云端单容器部署（推荐用于持续后台监控 & 手机/云端 Agent 远程调用）
-> 本地运行在电脑关机或休眠后会暂停后台查价。部署到任意轻量云服务器（如新加坡 VPS，还可免代理直连 Google Flights）只需 **1 个容器**，同端口同时提供手机离线 PWA、远程 `/mcp`（含 MCP Apps）与无状态巡检接口：
-
+### 方式三：自建 24×7 轻量单容器 VPS（可选）
 ```bash
 cp .env.example .env
-# 公网部署强烈建议在 .env 中设置 ACCESS_TOKEN（同时保护网页、REST API 与远程 /mcp）
-# 若由外部常驻 Agent 中枢接管定时调度，可设 SCHEDULER_ENABLED=false 并配置 AGENT_WEBHOOK_URL
+# 公网部署务必设置 ACCESS_TOKEN（或单独设置 MCP_AUTH_TOKEN）保护隐私
+# 默认镜像仅 ~150MB（不含 Chromium）；如需内置 Chromium 加 --build-arg INSTALL_BROWSER=true
 docker compose up -d --build
 ```
-- 手机访问：`https://<你的域名>/`（首次输入 `ACCESS_TOKEN` 记住 30 天，添加到主屏幕享离线随身看）
-- 远程 Agent 连接 MCP：`https://<你的域名>/mcp`（Header 带 `Authorization: Bearer <ACCESS_TOKEN>`）
+- 网页/PWA：`https://<你的域名>/` ｜ 远程 Streamable HTTP MCP：`https://<你的域名>/mcp`
 
 ---
 
-## 隐私与合规
-- 所有行程、账单、小票图片与可选浏览器登录态全部存储在本地 `data/` 目录（已被 `.gitignore` 严格忽略），不上传任何第三方服务器。
-- 价格/放位监控内置礼貌轮询与随机抖动；遇人机验证/验证码自动暂停并通知用户人工处理，**绝不绕过验证码或反爬验证**。
+## 隐私、准确度与合规红线
+- **隐私本地化**：所有行程、账单、小票图片与 Cookie 全部保存在本地 `data/`（严格 `.gitignore`），离线口袋链接 `#s=v2...` / `#s=v1...` 仅在手机浏览器本地解码并写入 IndexedDB，不上传任何第三方服务器。
+- **绝不绕过反爬与零明文密码**：监控内置礼貌轮询与随机抖动，遇验证码/人机验证自动暂停并转交用户或宿主云浏览器核验；绝不索要账号明文密码，绝不绕过 CAPTCHA。
 
 ## License
 [MIT](./LICENSE)

@@ -21,6 +21,12 @@ import {
   CloudOff,
   RefreshCw,
   Smartphone,
+  Share2,
+  CalendarPlus,
+  Upload,
+  Copy,
+  Check,
+  X,
 } from "lucide-react";
 import {
   api,
@@ -31,6 +37,7 @@ import {
   PriceWatch,
   ProviderInfo,
   ReceiptPhoto,
+  setSnapshotReadOnlyGuard,
   TripDetail,
   TripFxInfo,
   TripSummary,
@@ -40,10 +47,44 @@ import {
   applyPendingEditsToTrip,
   clearPendingDayEdits,
   countPendingDayEdits,
+  enqueuePendingDayEdit,
   flushPendingDayEdits,
+  flushPendingExpensesAndReceipts,
   getPendingQueueSummary,
+  readPendingDayEdits,
+  removePendingDayEdit,
 } from "@/lib/offlineQueue";
+import {
+  clearServerSnapshotsFromIdb,
+  generateClientId,
+  listOfflineExpenses,
+  listOfflineReceiptBlobs,
+  listStoredSnapshotsFromIdb,
+  loadLatestSnapshotFromIdb,
+  loadSnapshotByIdFromIdb,
+  loadTripSnapshotFromIdb,
+  makeSnapshotStorageKey,
+  PendingOfflineExpense,
+  PendingOfflineReceipt,
+  removeOfflineExpense,
+  removeOfflineReceiptBlob,
+  saveOfflineExpense,
+  saveOfflineReceiptBlob,
+  saveSnapshotToIdb,
+  StoredSnapshotRecord,
+} from "@/lib/idbStore";
+import {
+  buildAgentSyncPayload,
+  buildClientIcs,
+  computeLocalBudgetSummary,
+  decodeSnapshotToken,
+  hydrateOfflineSnapshot,
+  RawOfflineSnapshot,
+  triggerTextDownload,
+} from "@/lib/snapshotCodec";
+import { compressReceiptImage, shareReceiptFilesToAgent } from "@/lib/imageCompress";
 import ItineraryView from "@/components/ItineraryView";
+import type { OfflineExpenseDraftInput } from "@/components/BudgetPanel";
 
 const MapPanel = dynamic(() => import("@/components/MapPanel"), { ssr: false });
 const PriceRadarPanel = dynamic(() => import("@/components/PriceRadarPanel"), { ssr: false });
@@ -122,9 +163,12 @@ function clearOfflineCacheAndSw(clearDrafts = false): void {
   } catch {
     // ignore
   }
-  // Only discard unsynced offline edits on explicit user Logout; NEVER delete them on 401 session expiry!
+  // Always purge server-cached trips from IndexedDB on 401/Logout so protected backend data
+  // cannot be read offline without authentication, while keeping user-imported `#s=` snapshots intact.
+  void clearServerSnapshotsFromIdb();
+  // Only discard server-mode unsynced offline edits on explicit user Logout; NEVER wipe `#s=` snapshot drafts!
   if (clearDrafts) {
-    clearPendingDayEdits();
+    clearPendingDayEdits({ originScope: "server" });
   }
   try {
     if ("caches" in window) {
@@ -168,9 +212,33 @@ export default function MiniTripWorkspace() {
   const [authSubmitting, setAuthSubmitting] = useState(false);
   const [showPhonePair, setShowPhonePair] = useState(false);
   const [isOffline, setIsOffline] = useState(false);
+  const [isSnapshotMode, setIsSnapshotMode] = useState(false);
+  const [activeSnapshotKey, setActiveSnapshotKey] = useState<string | null>(null);
+  const [activeSnapshotRecord, setActiveSnapshotRecord] = useState<StoredSnapshotRecord | null>(null);
+  const [storedSnapshots, setStoredSnapshots] = useState<StoredSnapshotRecord[]>([]);
+  const [pendingSnapshotConflict, setPendingSnapshotConflict] = useState<{
+    raw: RawOfflineSnapshot;
+    source: "hash" | "file";
+    incoming: ReturnType<typeof hydrateOfflineSnapshot>;
+    existingTitle: string;
+    existingDest: string;
+    existingDates: string;
+    existingSource: "server" | "hash" | "file";
+  } | null>(null);
+  const [noBackendLanding, setNoBackendLanding] = useState(false);
   const [offlineSyncedAt, setOfflineSyncedAt] = useState<string | null>(null);
   const [pendingEditCount, setPendingEditCount] = useState(0);
+  const [pendingOfflineExpenses, setPendingOfflineExpenses] = useState<PendingOfflineExpense[]>([]);
+  const [pendingOfflineReceipts, setPendingOfflineReceipts] = useState<
+    Array<PendingOfflineReceipt & { objectUrl: string }>
+  >([]);
   const [syncingOfflineEdits, setSyncingOfflineEdits] = useState(false);
+  const [showSyncModal, setShowSyncModal] = useState(false);
+  const [syncModalText, setSyncModalText] = useState("");
+  const [syncChangeCount, setSyncChangeCount] = useState(0);
+  const [syncCopied, setSyncCopied] = useState(false);
+  const [pasteSnapshotInput, setPasteSnapshotInput] = useState("");
+  const [pasteSnapshotError, setPasteSnapshotError] = useState<string | null>(null);
   const [versionInfo, setVersionInfo] = useState<VersionStatus | null>(null);
   const [dismissedOptionalVer, setDismissedOptionalVer] = useState<string | null>(null);
   const [quickToast, setQuickToast] = useState<string | null>(null);
@@ -190,7 +258,167 @@ export default function MiniTripWorkspace() {
     total_budget: 10000,
   });
 
+  const receiptObjectUrlsRef = React.useRef<string[]>([]);
+
+  const replacePendingOfflineReceipts = useCallback((rawList: PendingOfflineReceipt[]) => {
+    for (const u of receiptObjectUrlsRef.current) {
+      URL.revokeObjectURL(u);
+    }
+    const next = rawList.map((item) => {
+      const objectUrl = URL.createObjectURL(item.blob);
+      return { ...item, objectUrl };
+    });
+    receiptObjectUrlsRef.current = next.map((x) => x.objectUrl);
+    setPendingOfflineReceipts(next);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      for (const u of receiptObjectUrlsRef.current) {
+        URL.revokeObjectURL(u);
+      }
+      receiptObjectUrlsRef.current = [];
+    };
+  }, []);
+
+  const mergeExpensesForSummary = useCallback(
+    (baseExpenses: Expense[], pending: PendingOfflineExpense[]): Expense[] => {
+      const synthetic: Expense[] = pending.map((p, idx) => ({
+        id: -(idx + 1),
+        trip_id: p.trip_id,
+        day_number: p.day_number,
+        category: p.category,
+        title: p.title,
+        amount: p.amount,
+        currency: p.currency,
+        paid_by: p.paid_by,
+        split_between: p.split_between,
+        split_shares: {},
+        amount_in_base: p.amount,
+        is_booked: p.is_booked,
+        receipt_id: null,
+        receipt_image_url: null,
+        notes: p.notes,
+        created_at: p.created_at,
+      }));
+      return [...synthetic, ...baseExpenses];
+    },
+    []
+  );
+
+  const hydrateOfflineQueuesForTrip = useCallback(
+    async (
+      tripObj: TripDetail,
+      baseExpenses: Expense[],
+      fallbackSummary: BudgetSummary | null,
+      forceLocalSummary: boolean,
+      scopeFilter?: { originScope: "server" | "snapshot"; snapshotKey?: string | null }
+    ) => {
+      const effectiveFilter = scopeFilter ?? { originScope: "server" as const };
+      const [offExps, offRecs] = await Promise.all([
+        listOfflineExpenses(tripObj.id, effectiveFilter),
+        listOfflineReceiptBlobs(tripObj.id, effectiveFilter),
+      ]);
+      setPendingOfflineExpenses(offExps);
+      replacePendingOfflineReceipts(offRecs);
+      if (forceLocalSummary || offExps.length > 0 || !fallbackSummary) {
+        setBudgetSummary(
+          computeLocalBudgetSummary(tripObj, mergeExpensesForSummary(baseExpenses, offExps))
+        );
+      } else {
+        setBudgetSummary(fallbackSummary);
+      }
+    },
+    [mergeExpensesForSummary, replacePendingOfflineReceipts]
+  );
+
+  const enterSnapshotRecord = useCallback(
+    async (rec: StoredSnapshotRecord, keepSelectedDayId?: number | null) => {
+      const snapScope = { originScope: "snapshot" as const, snapshotKey: rec.id };
+      const mergedTrip = applyPendingEditsToTrip(rec.bundle.trip, snapScope);
+      const storedList = await listStoredSnapshotsFromIdb();
+      setStoredSnapshots(storedList);
+      const summaryList: TripSummary[] = storedList.map((s) => {
+        const t = s.bundle.trip;
+        return {
+          id: t.id,
+          title: s.isolatedCopy ? `${t.title}（独立副本）` : t.title,
+          destination: t.destination,
+          start_date: t.start_date,
+          end_date: t.end_date,
+          base_currency: t.base_currency,
+          local_currency: t.local_currency ?? null,
+          total_budget: t.total_budget,
+          summary_md: t.summary_md,
+          map_provider: t.map_provider,
+          map_url: t.map_url,
+          members: t.members,
+          day_count: t.days.length,
+          completed_day_count: t.days.filter((d) => d.is_completed).length,
+          active_watch_count: (s.bundle.watches || []).filter((w) => w.is_active).length,
+          pending_receipt_count: 0,
+        };
+      });
+      if (!summaryList.some((x) => x.id === mergedTrip.id)) {
+        summaryList.unshift({
+          id: mergedTrip.id,
+          title: rec.isolatedCopy ? `${mergedTrip.title}（独立副本）` : mergedTrip.title,
+          destination: mergedTrip.destination,
+          start_date: mergedTrip.start_date,
+          end_date: mergedTrip.end_date,
+          base_currency: mergedTrip.base_currency,
+          local_currency: mergedTrip.local_currency ?? null,
+          total_budget: mergedTrip.total_budget,
+          summary_md: mergedTrip.summary_md,
+          map_provider: mergedTrip.map_provider,
+          map_url: mergedTrip.map_url,
+          members: mergedTrip.members,
+          day_count: mergedTrip.days.length,
+          completed_day_count: mergedTrip.days.filter((d) => d.is_completed).length,
+          active_watch_count: (rec.bundle.watches || []).filter((w) => w.is_active).length,
+          pending_receipt_count: 0,
+        });
+      }
+
+      if (rec.bricks) setBricks(rec.bricks);
+      setTrips(summaryList);
+      setActiveTripId(mergedTrip.id);
+      setActiveSnapshotKey(rec.id);
+      setActiveSnapshotRecord(rec);
+      setTrip(mergedTrip);
+      setExpenses(rec.bundle.expenses || []);
+      setReceipts(rec.bundle.receipts || []);
+      setWatches(rec.bundle.watches || []);
+      setProviders(rec.bundle.providers || []);
+      setFxInfo(rec.bundle.fxInfo || null);
+      setIsSnapshotMode(true);
+      setSnapshotReadOnlyGuard(true);
+      setNoBackendLanding(false);
+      setIsOffline(true);
+      setAuthLocked(false);
+      setError(null);
+      setOfflineSyncedAt(rec.updatedAt || null);
+      setPendingEditCount(countPendingDayEdits(snapScope));
+      await hydrateOfflineQueuesForTrip(
+        mergedTrip,
+        rec.bundle.expenses || [],
+        rec.bundle.budgetSummary || null,
+        true,
+        snapScope
+      );
+      if (mergedTrip.days.length > 0) {
+        const stillExists =
+          keepSelectedDayId && mergedTrip.days.some((d) => d.id === keepSelectedDayId);
+        setSelectedDayId(stillExists ? keepSelectedDayId! : mergedTrip.days[0].id);
+      } else {
+        setSelectedDayId(null);
+      }
+    },
+    [hydrateOfflineQueuesForTrip]
+  );
+
   const loadTripBundle = useCallback(async (tripId: number, keepSelectedDayId?: number | null) => {
+    const serverScope = { originScope: "server" as const };
     const [detail, expList, recList, budSum, watchList, provRes, fxRes] = await Promise.all([
       api.getTrip(tripId),
       api.listExpenses(tripId),
@@ -200,33 +428,49 @@ export default function MiniTripWorkspace() {
       api.listProviders(),
       api.getTripFxRate(tripId).catch(() => null),
     ]);
-    const mergedDetail = applyPendingEditsToTrip(detail);
+    const mergedDetail = applyPendingEditsToTrip(detail, serverScope);
     setTrip(mergedDetail);
     setExpenses(expList);
     setReceipts(recList);
-    setBudgetSummary(budSum);
     setWatches(watchList);
     setProviders(provRes.providers);
     setFxInfo(fxRes);
+    setIsSnapshotMode(false);
+    setSnapshotReadOnlyGuard(false);
+    setActiveSnapshotKey(null);
+    setActiveSnapshotRecord(null);
+    setNoBackendLanding(false);
     setOfflineSyncedAt(null);
-    setPendingEditCount(countPendingDayEdits());
+    setPendingEditCount(countPendingDayEdits(serverScope));
+    await hydrateOfflineQueuesForTrip(mergedDetail, expList, budSum, false, serverScope);
+
+    const bundleObj = {
+      trip: mergedDetail,
+      expenses: expList,
+      receipts: recList,
+      budgetSummary: budSum,
+      watches: watchList,
+      providers: provRes.providers,
+      fxInfo: fxRes,
+    };
 
     writeOfflineCache((prev) => ({
       ...prev,
       activeTripId: tripId,
       bundles: {
         ...prev.bundles,
-        [String(tripId)]: {
-          trip: mergedDetail,
-          expenses: expList,
-          receipts: recList,
-          budgetSummary: budSum,
-          watches: watchList,
-          providers: provRes.providers,
-          fxInfo: fxRes,
-        },
+        [String(tripId)]: bundleObj,
       },
     }));
+    void saveSnapshotToIdb({
+      id: makeSnapshotStorageKey("server", tripId),
+      tripId,
+      updatedAt: new Date().toISOString(),
+      source: "server",
+      isolatedCopy: false,
+      bricks: bricks,
+      bundle: bundleObj,
+    });
 
     if (mergedDetail.days.length > 0) {
       const stillExists = keepSelectedDayId && mergedDetail.days.some((d) => d.id === keepSelectedDayId);
@@ -234,17 +478,165 @@ export default function MiniTripWorkspace() {
     } else {
       setSelectedDayId(null);
     }
-  }, []);
+  }, [bricks, hydrateOfflineQueuesForTrip]);
+
+  const commitImportedSnapshot = useCallback(
+    async (
+      hydrated: ReturnType<typeof hydrateOfflineSnapshot>,
+      source: "hash" | "file",
+      mode: "replace_snapshot" | "isolated_copy"
+    ) => {
+      const isolated = mode === "isolated_copy";
+      const storageKey = isolated
+        ? makeSnapshotStorageKey(source, hydrated.bundle.trip.id, generateClientId("copy"))
+        : makeSnapshotStorageKey(source, hydrated.bundle.trip.id);
+      const saved = await saveSnapshotToIdb({
+        id: storageKey,
+        tripId: hydrated.bundle.trip.id,
+        updatedAt: hydrated.exportedAt,
+        source,
+        tripFingerprint: hydrated.tripFingerprint,
+        isolatedCopy: isolated,
+        bricks: hydrated.bricks,
+        bundle: hydrated.bundle,
+      });
+      // H3: When replacing an existing snapshot with a refreshed Agent link, purge stale localStorage
+      // day drafts older than or equal to the incoming snapshot's `exportedAt` (and already-merged expenses)
+      // so stale local drafts never silently overwrite freshly synced Agent edits!
+      if (!isolated) {
+        const incomingTs = Date.parse(hydrated.exportedAt || "");
+        const allDrafts = readPendingDayEdits();
+        for (const de of Object.values(allDrafts)) {
+          if (
+            de.originScope === "snapshot" &&
+            de.snapshotKey === storageKey &&
+            de.tripId === hydrated.bundle.trip.id
+          ) {
+            const draftTs = Date.parse(de.updatedAt || "");
+            if (!Number.isFinite(incomingTs) || !Number.isFinite(draftTs) || draftTs <= incomingTs) {
+              removePendingDayEdit(de.tripId, de.dayId, {
+                originScope: "snapshot",
+                snapshotKey: storageKey,
+              });
+            }
+          }
+        }
+        const incomingNotesBlob = (hydrated.bundle.expenses || [])
+          .map((e) => e.notes || "")
+          .join("\n");
+        const snapOffExps = await listOfflineExpenses(hydrated.bundle.trip.id, {
+          originScope: "snapshot",
+          snapshotKey: storageKey,
+        });
+        for (const pe of snapOffExps) {
+          if (incomingNotesBlob.includes(`[sync:${pe.client_id}]`)) {
+            await removeOfflineExpense(pe.client_id);
+          }
+        }
+      }
+      await enterSnapshotRecord(saved, null);
+    },
+    [enterSnapshotRecord]
+  );
+
+  const importRawSnapshot = useCallback(
+    async (raw: RawOfflineSnapshot, source: "hash" | "file"): Promise<"imported" | "conflict"> => {
+      const hydrated = hydrateOfflineSnapshot(raw);
+      const incomingTrip = hydrated.bundle.trip;
+      const existingList = await listStoredSnapshotsFromIdb();
+      const cached = readOfflineCache();
+
+      // Detect any existing local trip sharing the same numeric `trip.id` (server cache OR prior snapshot)
+      const existingServer = existingList.find(
+        (r) => r.source === "server" && r.tripId === incomingTrip.id
+      );
+      const cachedServerBundle = cached?.bundles?.[String(incomingTrip.id)];
+      const existingSnap = existingList.find(
+        (r) => r.id === `snap_${incomingTrip.id}` || r.id === `trip_${incomingTrip.id}`
+      );
+
+      const collidingServerTrip = existingServer?.bundle?.trip || cachedServerBundle?.trip || null;
+      const collidingSnapTrip = existingSnap?.bundle?.trip || null;
+
+      // Only allow silent update when refreshing the EXACT same previously imported snapshot
+      // (matching non-empty fingerprint + same title) and NO differently titled server trip collides.
+      const sameExistingSnap =
+        Boolean(existingSnap) &&
+        Boolean(hydrated.tripFingerprint) &&
+        existingSnap?.tripFingerprint === hydrated.tripFingerprint &&
+        collidingSnapTrip?.title === incomingTrip.title;
+
+      const serverTripDiffers =
+        Boolean(collidingServerTrip) &&
+        (collidingServerTrip!.title !== incomingTrip.title ||
+          (collidingServerTrip!.destination || "") !== (incomingTrip.destination || ""));
+
+      if (collidingServerTrip && (serverTripDiffers || !sameExistingSnap)) {
+        setPendingSnapshotConflict({
+          raw,
+          source,
+          incoming: hydrated,
+          existingTitle: collidingServerTrip.title,
+          existingDest: collidingServerTrip.destination || "",
+          existingDates: [collidingServerTrip.start_date, collidingServerTrip.end_date]
+            .filter(Boolean)
+            .join(" ~ "),
+          existingSource: "server",
+        });
+        return "conflict";
+      }
+
+      if (existingSnap && !sameExistingSnap) {
+        setPendingSnapshotConflict({
+          raw,
+          source,
+          incoming: hydrated,
+          existingTitle: collidingSnapTrip?.title || `行程 #${incomingTrip.id}`,
+          existingDest: collidingSnapTrip?.destination || "",
+          existingDates: [collidingSnapTrip?.start_date, collidingSnapTrip?.end_date]
+            .filter(Boolean)
+            .join(" ~ "),
+          existingSource: existingSnap.source,
+        });
+        return "conflict";
+      }
+
+      await commitImportedSnapshot(hydrated, source, "replace_snapshot");
+      return "imported";
+    },
+    [commitImportedSnapshot]
+  );
 
   const bootstrap = useCallback(async () => {
     setLoading(true);
     setError(null);
-    setPendingEditCount(countPendingDayEdits());
+    setPendingEditCount(countPendingDayEdits({ originScope: "server" }));
     try {
-      // Auto-claim one-time `#pair=<code...>` fragment from phone QR scan (fragment is never sent in HTTP requests!)
+      // Priority 1: Zero-Server `#s=v1.<deflate-raw>` offline pocket link (NEVER hits any backend!)
       if (typeof window !== "undefined" && window.location.hash) {
         const hashRaw = window.location.hash.replace(/^#/, "");
         const hashParams = new URLSearchParams(hashRaw);
+        const snapToken = hashParams.get("s");
+        if (snapToken) {
+          window.history.replaceState(null, "", window.location.pathname + window.location.search);
+          try {
+            const decoded = await decodeSnapshotToken(snapToken);
+            const outcome = await importRawSnapshot(decoded, "hash");
+            if (outcome === "imported") {
+              setQuickToast("✅ 已打开离线口袋行程（断网也可随时看攻略、打钩与记账）");
+              setTimeout(() => setQuickToast(null), 3600);
+              setLoading(false);
+              return;
+            }
+            // Conflict detected: keep existing local view visible behind the confirmation dialog!
+          } catch (snapErr) {
+            setError(`离线行程链接解析失败：${(snapErr as Error).message}`);
+            setLoading(false);
+            return;
+          }
+        }
+
+        // Priority 2: Auto-claim one-time `#pair=<code...>` fragment from phone QR scan
         const pairCode = hashParams.get("pair");
         if (pairCode) {
           window.history.replaceState(null, "", window.location.pathname + window.location.search);
@@ -268,34 +660,47 @@ export default function MiniTripWorkspace() {
       }
       if (auth && auth.auth_required && !auth.authenticated) {
         clearOfflineCacheAndSw(false);
-        setPendingEditCount(countPendingDayEdits());
+        setPendingEditCount(countPendingDayEdits({ originScope: "server" }));
         setAuthLocked(true);
         setLoading(false);
         return;
       }
       setAuthLocked(false);
 
-      // Flush any offline-queued itinerary edits BEFORE fetching canonical server data
-      if (countPendingDayEdits() > 0) {
+      // Flush ONLY server-origin offline-queued edits, expenses & receipts BEFORE fetching canonical server data.
+      // Edits created inside imported `#s=` / file snapshots NEVER auto-flush onto real server trips!
+      const serverScope = { originScope: "server" as const };
+      const [queuedExps, queuedRecs] = await Promise.all([
+        listOfflineExpenses(undefined, serverScope),
+        listOfflineReceiptBlobs(undefined, serverScope),
+      ]);
+      if (countPendingDayEdits(serverScope) > 0 || queuedExps.length > 0 || queuedRecs.length > 0) {
         setSyncingOfflineEdits(true);
         try {
-          const flushRes = await flushPendingDayEdits();
-          setPendingEditCount(countPendingDayEdits());
-          if (flushRes.authError) {
+          const [flushRes, ledgerRes] = await Promise.all([
+            flushPendingDayEdits(),
+            flushPendingExpensesAndReceipts(),
+          ]);
+          setPendingEditCount(countPendingDayEdits(serverScope));
+          if (flushRes.authError || ledgerRes.authError) {
             clearOfflineCacheAndSw(false);
             setAuthRequired(true);
             setAuthLocked(true);
             setLoading(false);
             return;
           }
+          const syncedParts: string[] = [];
+          if (flushRes.synced > 0) syncedParts.push(`${flushRes.synced} 处行程修改`);
+          if (ledgerRes.syncedExpenses > 0) syncedParts.push(`${ledgerRes.syncedExpenses} 笔离线账单`);
+          if (ledgerRes.syncedReceipts > 0) syncedParts.push(`${ledgerRes.syncedReceipts} 张小票`);
           if (flushRes.conflicts > 0) {
             setQuickToast(
               `⚠️ 有 ${flushRes.conflicts} 处离线修改与服务端最新版本存在冲突，请在对应日程中选择保留版本`
             );
             setTimeout(() => setQuickToast(null), 4500);
-          } else if (flushRes.synced > 0) {
-            setQuickToast(`✅ 已自动同步离线期间的 ${flushRes.synced} 处行程修改`);
-            setTimeout(() => setQuickToast(null), 3200);
+          } else if (syncedParts.length > 0) {
+            setQuickToast(`✅ 已自动同步离线期间的 ${syncedParts.join("、")}`);
+            setTimeout(() => setQuickToast(null), 3400);
           }
         } finally {
           setSyncingOfflineEdits(false);
@@ -309,6 +714,8 @@ export default function MiniTripWorkspace() {
       if (bricksCfg) setBricks(bricksCfg);
       setTrips(list);
       setIsOffline(false);
+      setIsSnapshotMode(false);
+      setNoBackendLanding(false);
       setOfflineSyncedAt(null);
       api.getVersionStatus().then((v) => {
         if (v) setVersionInfo(v);
@@ -338,7 +745,7 @@ export default function MiniTripWorkspace() {
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         clearOfflineCacheAndSw(false);
-        setPendingEditCount(countPendingDayEdits());
+        setPendingEditCount(countPendingDayEdits({ originScope: "server" }));
         setAuthRequired(true);
         setAuthLocked(true);
       } else {
@@ -352,29 +759,46 @@ export default function MiniTripWorkspace() {
             cached.trips[0].id;
           setActiveTripId(fallbackId);
           const bundle = cached.bundles[String(fallbackId)];
+          const serverScope = { originScope: "server" as const };
           if (bundle) {
-            const mergedCachedTrip = applyPendingEditsToTrip(bundle.trip);
+            const mergedCachedTrip = applyPendingEditsToTrip(bundle.trip, serverScope);
             setTrip(mergedCachedTrip);
             setExpenses(bundle.expenses || []);
             setReceipts(bundle.receipts || []);
-            setBudgetSummary(bundle.budgetSummary || null);
             setWatches(bundle.watches || []);
             setProviders(bundle.providers || []);
             setFxInfo(bundle.fxInfo || null);
             setSelectedDayId(mergedCachedTrip.days[0]?.id ?? null);
+            await hydrateOfflineQueuesForTrip(
+              mergedCachedTrip,
+              bundle.expenses || [],
+              bundle.budgetSummary || null,
+              false,
+              serverScope
+            );
           }
           setIsOffline(true);
+          setIsSnapshotMode(false);
           setOfflineSyncedAt(cached.updatedAt);
-          setPendingEditCount(countPendingDayEdits());
+          setPendingEditCount(countPendingDayEdits(serverScope));
           setError(null);
         } else {
-          setError(`无法连接后端服务 (${(err as Error).message})，请确认 MiniTrip 服务已启动。`);
+          const idbRec = await loadLatestSnapshotFromIdb();
+          if (idbRec && idbRec.bundle?.trip) {
+            await enterSnapshotRecord(idbRec, selectedDayId);
+          } else {
+            // Friendly zero-server pocket landing (works cleanly on GitHub Pages without scary error)
+            setNoBackendLanding(true);
+            setIsSnapshotMode(true);
+            setIsOffline(true);
+            setError(null);
+          }
         }
       }
     } finally {
       setLoading(false);
     }
-  }, [activeTripId, loadTripBundle, selectedDayId]);
+  }, [activeTripId, enterSnapshotRecord, hydrateOfflineQueuesForTrip, importRawSnapshot, loadTripBundle, selectedDayId]);
 
   useEffect(() => {
     bootstrap();
@@ -384,23 +808,26 @@ export default function MiniTripWorkspace() {
   useEffect(() => {
     if (typeof window === "undefined") return;
     const handleOnline = () => {
+      if (isSnapshotMode) return;
       setIsOffline(false);
       void bootstrap();
     };
     const handleOffline = () => setIsOffline(true);
-    setIsOffline(!navigator.onLine);
+    if (!isSnapshotMode) {
+      setIsOffline(!navigator.onLine);
+    }
     window.addEventListener("online", handleOnline);
     window.addEventListener("offline", handleOffline);
     return () => {
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
     };
-  }, [bootstrap]);
+  }, [bootstrap, isSnapshotMode]);
 
-  // Periodically probe `/api/health` while offline so transient backend restarts recover
-  // automatically even when browser `navigator.onLine` never transitioned false -> true.
+  // Periodically probe `/api/health` while offline in server mode so transient backend restarts recover
+  // automatically (disabled in zero-server Snapshot Mode to avoid useless network errors on static hosts).
   useEffect(() => {
-    if (!isOffline || authLocked || typeof window === "undefined") return;
+    if (!isOffline || isSnapshotMode || authLocked || typeof window === "undefined") return;
     let cancelled = false;
     const probe = async () => {
       if (cancelled || document.hidden || navigator.onLine === false) return;
@@ -419,7 +846,7 @@ export default function MiniTripWorkspace() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [isOffline, authLocked, bootstrap]);
+  }, [isOffline, isSnapshotMode, authLocked, bootstrap]);
 
   const handleRetryConnection = async () => {
     try {
@@ -449,8 +876,12 @@ export default function MiniTripWorkspace() {
     }
   };
 
+  useEffect(() => {
+    setSnapshotReadOnlyGuard(isSnapshotMode);
+  }, [isSnapshotMode]);
+
   const handleRefresh = async () => {
-    if (!activeTripId) return;
+    if (isSnapshotMode || !activeTripId) return;
     const list = await api.listTrips();
     setTrips(list);
     await loadTripBundle(activeTripId, selectedDayId);
@@ -470,49 +901,62 @@ export default function MiniTripWorkspace() {
             : d
         );
         const nextTrip = { ...prev, days: nextDays };
-        writeOfflineCache((cache) => {
-          const existing = cache.bundles[String(prev.id)];
-          if (!existing) return cache;
-          return {
-            ...cache,
-            bundles: {
-              ...cache.bundles,
-              [String(prev.id)]: { ...existing, trip: nextTrip },
-            },
-          };
-        });
+        // Security isolation: NEVER mutate the localStorage server offline cache while in Snapshot Mode!
+        if (!isSnapshotMode) {
+          writeOfflineCache((cache) => {
+            const existing = cache.bundles[String(prev.id)];
+            if (!existing) return cache;
+            return {
+              ...cache,
+              bundles: {
+                ...cache.bundles,
+                [String(prev.id)]: { ...existing, trip: nextTrip },
+              },
+            };
+          });
+        }
         return nextTrip;
       });
     },
-    []
+    [isSnapshotMode]
   );
 
   const handleManualSyncQueue = async () => {
     if (syncingOfflineEdits) return;
     setSyncingOfflineEdits(true);
     try {
-      const res = await flushPendingDayEdits({ includeFailed: true });
-      setPendingEditCount(countPendingDayEdits());
-      if (res.authError) {
+      const [res, ledgerRes] = await Promise.all([
+        flushPendingDayEdits({ includeFailed: true }),
+        flushPendingExpensesAndReceipts(),
+      ]);
+      setPendingEditCount(countPendingDayEdits({ originScope: "server" }));
+      if (res.authError || ledgerRes.authError) {
         clearOfflineCacheAndSw(false);
         setAuthRequired(true);
         setAuthLocked(true);
         return;
       }
+      const syncedParts: string[] = [];
+      if (res.synced > 0) syncedParts.push(`${res.synced} 处行程修改`);
+      if (ledgerRes.syncedExpenses > 0) syncedParts.push(`${ledgerRes.syncedExpenses} 笔离线账单`);
+      if (ledgerRes.syncedReceipts > 0) syncedParts.push(`${ledgerRes.syncedReceipts} 张小票`);
+
       if (res.conflicts > 0) {
         setQuickToast(`⚠️ 有 ${res.conflicts} 处日程存在版本冲突，请点开对应日程选择保留本机或服务端版本`);
         setTimeout(() => setQuickToast(null), 4200);
         if (activeTripId) {
           await loadTripBundle(activeTripId, selectedDayId).catch(() => {});
         }
-      } else if (res.synced > 0) {
-        setQuickToast(`✅ 已同步 ${res.synced} 处本地离线修改`);
-        setTimeout(() => setQuickToast(null), 2800);
+      } else if (syncedParts.length > 0) {
+        setQuickToast(`✅ 已同步 ${syncedParts.join("、")}`);
+        setTimeout(() => setQuickToast(null), 3000);
         if (activeTripId) {
           await loadTripBundle(activeTripId, selectedDayId).catch(() => {});
         }
-      } else if (res.failed > 0) {
-        setQuickToast(`⚠️ 同步失败：${res.lastError || "网络未就绪"}，修改已保留在本地`);
+      } else if (res.failed > 0 || ledgerRes.failed > 0) {
+        setQuickToast(
+          `⚠️ 同步失败：${res.lastError || ledgerRes.lastError || "网络未就绪"}，修改已保留在本地`
+        );
         setTimeout(() => setQuickToast(null), 3200);
       }
     } finally {
@@ -520,7 +964,18 @@ export default function MiniTripWorkspace() {
     }
   };
 
-  const handleSwitchTrip = async (id: number) => {
+  const handleSwitchTrip = async (idOrKey: number | string) => {
+    if (isSnapshotMode) {
+      const rec =
+        typeof idOrKey === "string"
+          ? await loadSnapshotByIdFromIdb(idOrKey)
+          : await loadTripSnapshotFromIdb(idOrKey);
+      if (rec) {
+        await enterSnapshotRecord(rec, null);
+      }
+      return;
+    }
+    const id = Number(idOrKey);
     setActiveTripId(id);
     try {
       await loadTripBundle(id, null);
@@ -528,18 +983,25 @@ export default function MiniTripWorkspace() {
       const cached = readOfflineCache();
       const bundle = cached?.bundles?.[String(id)];
       if (bundle) {
-        const merged = applyPendingEditsToTrip(bundle.trip);
+        const serverScope = { originScope: "server" as const };
+        const merged = applyPendingEditsToTrip(bundle.trip, serverScope);
         setTrip(merged);
         setExpenses(bundle.expenses || []);
         setReceipts(bundle.receipts || []);
-        setBudgetSummary(bundle.budgetSummary || null);
         setWatches(bundle.watches || []);
         setProviders(bundle.providers || []);
         setFxInfo(bundle.fxInfo || null);
         setSelectedDayId(merged.days[0]?.id ?? null);
         setIsOffline(true);
         setOfflineSyncedAt(cached?.updatedAt || null);
-        setPendingEditCount(countPendingDayEdits());
+        setPendingEditCount(countPendingDayEdits(serverScope));
+        await hydrateOfflineQueuesForTrip(
+          merged,
+          bundle.expenses || [],
+          bundle.budgetSummary || null,
+          false,
+          serverScope
+        );
         setQuickToast("当前离线，已切换到本地缓存行程（可继续编辑并自动暂存）");
         setTimeout(() => setQuickToast(null), 2600);
       }
@@ -604,7 +1066,7 @@ export default function MiniTripWorkspace() {
   };
 
   const handleAddDay = async () => {
-    if (!trip) return;
+    if (!trip || isSnapshotMode) return;
     const nextNum = Math.max(0, ...trip.days.map((d) => d.day_number)) + 1;
     const created = await api.createDay(trip.id, {
       day_number: nextNum,
@@ -617,12 +1079,40 @@ export default function MiniTripWorkspace() {
 
   const handleToggleDayComplete = async (dayId: number) => {
     if (!trip) return;
+    const offlineNow =
+      isSnapshotMode ||
+      isOffline ||
+      (typeof navigator !== "undefined" && navigator.onLine === false);
+    if (offlineNow) {
+      const target = trip.days.find((d) => d.id === dayId);
+      if (!target) return;
+      const nextCompleted = !target.is_completed;
+      const qScope = isSnapshotMode
+        ? { originScope: "snapshot" as const, snapshotKey: activeSnapshotKey || `snap_${trip.id}` }
+        : { originScope: "server" as const, snapshotKey: null };
+      enqueuePendingDayEdit(trip.id, dayId, { is_completed: nextCompleted }, {
+        baseUpdatedAt: target.updated_at ?? null,
+        originScope: qScope.originScope,
+        snapshotKey: qScope.snapshotKey,
+      });
+      setPendingEditCount(countPendingDayEdits(qScope));
+      setTrip((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          days: prev.days.map((d) => (d.id === dayId ? { ...d, is_completed: nextCompleted } : d)),
+        };
+      });
+      setQuickToast(nextCompleted ? "✓ 已在本地标记该天完成" : "↩ 已恢复为进行中");
+      setTimeout(() => setQuickToast(null), 2000);
+      return;
+    }
     await api.toggleDayComplete(trip.id, dayId);
     await handleRefresh();
   };
 
   const handleDeleteDay = async (targetDay: { id: number; day_number: number; title: string }) => {
-    if (!trip || trip.days.length <= 1) return;
+    if (!trip || isSnapshotMode || trip.days.length <= 1) return;
     const confirmed = window.confirm(
       `确定删除「${targetDay.title}」吗？删除后其余天数会自动顺延编号。`
     );
@@ -638,7 +1128,7 @@ export default function MiniTripWorkspace() {
   const handleDropReorder = async (sourceId: number, targetId: number) => {
     setDraggingDayId(null);
     setDragOverDayId(null);
-    if (!trip || sourceId === targetId) return;
+    if (!trip || isSnapshotMode || sourceId === targetId) return;
 
     const currentActiveIds = activeDays.map((d) => d.id);
     const fromIdx = currentActiveIds.indexOf(sourceId);
@@ -657,18 +1147,252 @@ export default function MiniTripWorkspace() {
     setTimeout(() => setQuickToast(null), 1800);
   };
 
+  const handleLocalAddExpense = useCallback(
+    async (payload: OfflineExpenseDraftInput) => {
+      if (!trip) return;
+      const qScope = isSnapshotMode
+        ? { originScope: "snapshot" as const, snapshotKey: activeSnapshotKey || `snap_${trip.id}` }
+        : { originScope: "server" as const, snapshotKey: null };
+      const item: PendingOfflineExpense = {
+        client_id: generateClientId("exp"),
+        trip_id: trip.id,
+        origin_scope: qScope.originScope,
+        snapshot_key: qScope.snapshotKey,
+        title: payload.title,
+        amount: payload.amount,
+        currency: payload.currency,
+        category: payload.category,
+        day_number: payload.day_number,
+        paid_by: payload.paid_by,
+        split_between: payload.split_between,
+        is_booked: payload.is_booked,
+        notes: payload.notes,
+        created_at: new Date().toISOString(),
+      };
+      await saveOfflineExpense(item);
+      await hydrateOfflineQueuesForTrip(trip, expenses, budgetSummary, isSnapshotMode, qScope);
+      setQuickToast(
+        isSnapshotMode
+          ? activeSnapshotRecord?.isolatedCopy
+            ? "💾 已保存在独立副本本地（不会回写你的真实行程）"
+            : "💾 已离线入账（点上方「同步给 Agent」可一键回传）"
+          : "💾 当前离线：账单已暂存本地，联网后自动同步"
+      );
+      setTimeout(() => setQuickToast(null), 3000);
+    },
+    [trip, expenses, budgetSummary, isSnapshotMode, activeSnapshotKey, activeSnapshotRecord, hydrateOfflineQueuesForTrip]
+  );
+
+  const handleLocalDeleteOfflineExpense = useCallback(
+    async (clientId: string) => {
+      if (!trip) return;
+      const qScope = isSnapshotMode
+        ? { originScope: "snapshot" as const, snapshotKey: activeSnapshotKey || `snap_${trip.id}` }
+        : { originScope: "server" as const, snapshotKey: null };
+      await removeOfflineExpense(clientId);
+      await hydrateOfflineQueuesForTrip(trip, expenses, budgetSummary, isSnapshotMode, qScope);
+    },
+    [trip, expenses, budgetSummary, isSnapshotMode, activeSnapshotKey, hydrateOfflineQueuesForTrip]
+  );
+
+  const handleLocalQueueReceipt = useCallback(
+    async (
+      file: File,
+      opts: { day_number?: number | null; uploaded_by?: string; note?: string; alreadyCompressed?: boolean }
+    ) => {
+      if (!trip) return;
+      const compressed = opts.alreadyCompressed ? file : await compressReceiptImage(file);
+      const qScope = isSnapshotMode
+        ? { originScope: "snapshot" as const, snapshotKey: activeSnapshotKey || `snap_${trip.id}` }
+        : { originScope: "server" as const, snapshotKey: null };
+      const item: PendingOfflineReceipt = {
+        client_id: generateClientId("rcpt"),
+        trip_id: trip.id,
+        origin_scope: qScope.originScope,
+        snapshot_key: qScope.snapshotKey,
+        day_number: opts.day_number ?? null,
+        uploaded_by: opts.uploaded_by || trip.members?.[0] || "我",
+        note: opts.note || "",
+        file_name: compressed.name || "receipt.jpg",
+        mime_type: compressed.type || "image/jpeg",
+        blob: compressed,
+        created_at: new Date().toISOString(),
+      };
+      await saveOfflineReceiptBlob(item);
+      await hydrateOfflineQueuesForTrip(trip, expenses, budgetSummary, isSnapshotMode, qScope);
+      setQuickToast(
+        isSnapshotMode
+          ? "📸 小票已自动压缩并暂存在手机本地（点「同步给 Agent」可一键分享发图）"
+          : "📸 当前离线：小票已压缩并暂存本地，联网后将自动上传"
+      );
+      setTimeout(() => setQuickToast(null), 3000);
+    },
+    [trip, expenses, budgetSummary, isSnapshotMode, activeSnapshotKey, hydrateOfflineQueuesForTrip]
+  );
+
+  const handleLocalDeleteOfflineReceipt = useCallback(
+    async (clientId: string) => {
+      if (!trip) return;
+      const qScope = isSnapshotMode
+        ? { originScope: "snapshot" as const, snapshotKey: activeSnapshotKey || `snap_${trip.id}` }
+        : { originScope: "server" as const, snapshotKey: null };
+      await removeOfflineReceiptBlob(clientId);
+      await hydrateOfflineQueuesForTrip(trip, expenses, budgetSummary, isSnapshotMode, qScope);
+    },
+    [trip, expenses, budgetSummary, isSnapshotMode, activeSnapshotKey, hydrateOfflineQueuesForTrip]
+  );
+
+  const handleOpenAgentSyncModal = () => {
+    if (!trip) return;
+    if (activeSnapshotRecord?.isolatedCopy) {
+      setQuickToast("🔒 当前为独立隔离副本，已禁用回传以免误改你的真实行程");
+      setTimeout(() => setQuickToast(null), 3200);
+      return;
+    }
+    const allDayEdits = Object.values(readPendingDayEdits());
+    const { text, changeCount } = buildAgentSyncPayload(trip, allDayEdits, pendingOfflineExpenses, {
+      tripFingerprint: activeSnapshotRecord?.tripFingerprint ?? null,
+      snapshotKey: activeSnapshotKey,
+    });
+    setSyncModalText(text);
+    setSyncChangeCount(changeCount);
+    setSyncCopied(false);
+    setShowSyncModal(true);
+  };
+
+  const handleCopySyncPayload = async () => {
+    try {
+      await navigator.clipboard.writeText(syncModalText);
+      setSyncCopied(true);
+      setQuickToast("✅ 已复制同步口令，直接粘贴发给你的 Personal Agent 即可");
+      setTimeout(() => setQuickToast(null), 3200);
+    } catch {
+      setQuickToast("请手动全选下方文本框复制");
+      setTimeout(() => setQuickToast(null), 2600);
+    }
+  };
+
+  const handleShareSyncPayload = async () => {
+    if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
+      try {
+        await navigator.share({
+          title: `MiniTrip 离线同步 · ${trip?.title || ""}`,
+          text: syncModalText,
+        });
+        return;
+      } catch {
+        // user cancelled or share unavailable -> fallback to copy
+      }
+    }
+    await handleCopySyncPayload();
+  };
+
+  const handleClearSyncedLocalQueue = async () => {
+    if (!trip) return;
+    const qScope = isSnapshotMode
+      ? { originScope: "snapshot" as const, snapshotKey: activeSnapshotKey || `snap_${trip.id}` }
+      : { originScope: "server" as const, snapshotKey: null };
+    clearPendingDayEdits(qScope);
+    for (const exp of pendingOfflineExpenses) {
+      await removeOfflineExpense(exp.client_id);
+    }
+    setPendingEditCount(0);
+    await hydrateOfflineQueuesForTrip(trip, expenses, budgetSummary, isSnapshotMode, qScope);
+    setShowSyncModal(false);
+    setQuickToast("✅ 已清空本机待同步队列");
+    setTimeout(() => setQuickToast(null), 2400);
+  };
+
+  const handleExportIcs = () => {
+    if (!trip) return;
+    try {
+      const ics = buildClientIcs(trip, watches);
+      const safeName = (trip.title || "minitrip").replace(/[\\/:*?"<>|]/g, "_");
+      triggerTextDownload(`${safeName}.ics`, ics, "text/calendar;charset=utf-8");
+      setQuickToast("📅 已生成 .ics 日历文件，点开即可一键导入手机系统日历");
+      setTimeout(() => setQuickToast(null), 3000);
+    } catch (err) {
+      setQuickToast(`⚠️ ${(err as Error).message}`);
+      setTimeout(() => setQuickToast(null), 3600);
+    }
+  };
+
+  const handleImportSnapshotFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const txt = await file.text();
+      const parsed = JSON.parse(txt) as RawOfflineSnapshot;
+      const outcome = await importRawSnapshot(parsed, "file");
+      if (outcome === "imported") {
+        setQuickToast("✅ 已导入离线行程文件");
+        setTimeout(() => setQuickToast(null), 2800);
+      }
+    } catch (err) {
+      setQuickToast(`导入失败：${(err as Error).message}`);
+      setTimeout(() => setQuickToast(null), 3400);
+    } finally {
+      e.target.value = "";
+    }
+  };
+
+  const handleLoadPastedSnapshot = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPasteSnapshotError(null);
+    const raw = pasteSnapshotInput.trim();
+    if (!raw) return;
+    try {
+      const decoded = raw.startsWith("{")
+        ? (JSON.parse(raw) as RawOfflineSnapshot)
+        : await decodeSnapshotToken(raw);
+      const outcome = await importRawSnapshot(decoded, "hash");
+      setPasteSnapshotInput("");
+      if (outcome === "imported") {
+        setQuickToast("✅ 已导入离线口袋行程");
+        setTimeout(() => setQuickToast(null), 3000);
+      }
+    } catch (err) {
+      setPasteSnapshotError((err as Error).message || "无法解析离线链接，请确认完整粘贴了 #s=v1... 链接");
+    }
+  };
+
   const handleMobileQuickReceipt = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !trip) return;
-    await api.uploadReceipt(trip.id, file, {
+    const opts = {
       day_number: selectedDay?.day_number ?? 1,
       uploaded_by: trip.members?.[0] || "我",
       note: "手机随手拍",
-    });
-    e.target.value = "";
-    await handleRefresh();
-    setQuickToast("📸 小票已收入待识别箱，回来让 Agent 一键记账");
-    setTimeout(() => setQuickToast(null), 2600);
+    };
+    const offlineNow =
+      isSnapshotMode ||
+      isOffline ||
+      (typeof navigator !== "undefined" && navigator.onLine === false);
+    try {
+      if (offlineNow) {
+        await handleLocalQueueReceipt(file, opts);
+      } else {
+        const compressed = await compressReceiptImage(file);
+        try {
+          await api.uploadReceipt(trip.id, compressed, opts);
+          await handleRefresh();
+          setQuickToast("📸 小票已压缩并收入待识别箱，回来让 Agent 一键记账");
+          setTimeout(() => setQuickToast(null), 2600);
+        } catch (err) {
+          const isNetErr = !(err instanceof ApiError) || err.status >= 500;
+          if (isNetErr) {
+            await handleLocalQueueReceipt(compressed, { ...opts, alreadyCompressed: true });
+          } else {
+            throw err;
+          }
+        }
+      }
+    } catch (err) {
+      setQuickToast(`⚠️ 拍照上传失败：${(err as Error).message}`);
+      setTimeout(() => setQuickToast(null), 3000);
+    } finally {
+      e.target.value = "";
+    }
   };
 
   const activeDays = useMemo(() => (trip?.days || []).filter((d) => !d.is_completed), [trip]);
@@ -678,9 +1402,11 @@ export default function MiniTripWorkspace() {
     [trip, selectedDayId]
   );
   const pendingReceiptCount = useMemo(
-    () => receipts.filter((r) => r.status === "pending").length,
-    [receipts]
+    () => receipts.filter((r) => r.status === "pending").length + pendingOfflineReceipts.length,
+    [receipts, pendingOfflineReceipts.length]
   );
+  const totalUnsyncedChanges =
+    pendingEditCount + pendingOfflineExpenses.length + pendingOfflineReceipts.length;
 
   const visibleNavItems = useMemo(() => {
     if (!bricks) return NAV_ITEMS;
@@ -731,47 +1457,73 @@ export default function MiniTripWorkspace() {
               {appDisplayName}
             </span>
 
-            {isOffline && (
-              <button
-                type="button"
-                onClick={handleRetryConnection}
-                className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800 hover:bg-amber-100 cursor-pointer"
-                title={
-                  offlineSyncedAt
-                    ? `离线缓存同步于 ${new Date(offlineSyncedAt).toLocaleString()}（点击立即尝试重连，每 15 秒也会自动重连）`
-                    : "离线编辑模式：点击立即尝试重连，修改已自动暂存本地"
-                }
+            {isSnapshotMode && trip ? (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[#CBE4DB] bg-[#ECF6F2] px-2.5 py-0.5 text-[10px] font-bold text-[#2F6F5E]">
+                📱 离线口袋版
+              </span>
+            ) : (
+              isOffline && (
+                <button
+                  type="button"
+                  onClick={handleRetryConnection}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800 hover:bg-amber-100 cursor-pointer"
+                  title={
+                    offlineSyncedAt
+                      ? `离线缓存同步于 ${new Date(offlineSyncedAt).toLocaleString()}（点击立即尝试重连，每 15 秒也会自动重连）`
+                      : "离线编辑模式：点击立即尝试重连，修改已自动暂存本地"
+                  }
+                >
+                  <WifiOff className="h-3 w-3" />
+                  离线编辑中 · 重连
+                </button>
+              )
+            )}
+
+            {isSnapshotMode && storedSnapshots.length > 0 ? (
+              <select
+                value={activeSnapshotKey ?? ""}
+                onChange={(e) => handleSwitchTrip(e.target.value)}
+                className="min-w-0 max-w-[168px] sm:max-w-[260px] truncate rounded-xl border border-[#E8DFD1] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#2C2621] focus:border-[#C96A3B] focus:outline-none"
               >
-                <WifiOff className="h-3 w-3" />
-                离线编辑中 · 重连
+                {storedSnapshots.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.isolatedCopy
+                      ? `🔒 ${s.bundle.trip.title}（独立副本）`
+                      : s.source === "server"
+                      ? `💾 ${s.bundle.trip.title}（本机缓存）`
+                      : s.bundle.trip.title}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <select
+                value={activeTripId ?? ""}
+                onChange={(e) => handleSwitchTrip(Number(e.target.value))}
+                className="min-w-0 max-w-[148px] sm:max-w-[240px] truncate rounded-xl border border-[#E8DFD1] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#2C2621] focus:border-[#C96A3B] focus:outline-none"
+              >
+                {trips.length === 0 ? (
+                  <option value="">暂无行程</option>
+                ) : (
+                  trips.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.title}
+                    </option>
+                  ))
+                )}
+              </select>
+            )}
+
+            {!isSnapshotMode && (
+              <button
+                onClick={() => setShowNewTrip(true)}
+                className="inline-flex shrink-0 items-center justify-center rounded-xl border border-[#E8DFD1] bg-white p-1.5 text-[#6B5F54] hover:bg-[#F3ECE1] cursor-pointer"
+                title="新建行程"
+              >
+                <Plus className="h-4 w-4" />
               </button>
             )}
 
-            <select
-              value={activeTripId ?? ""}
-              onChange={(e) => handleSwitchTrip(Number(e.target.value))}
-              className="min-w-0 max-w-[148px] sm:max-w-[240px] truncate rounded-xl border border-[#E8DFD1] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#2C2621] focus:border-[#C96A3B] focus:outline-none"
-            >
-              {trips.length === 0 ? (
-                <option value="">暂无行程</option>
-              ) : (
-                trips.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.title}
-                  </option>
-                ))
-              )}
-            </select>
-
-            <button
-              onClick={() => setShowNewTrip(true)}
-              className="inline-flex shrink-0 items-center justify-center rounded-xl border border-[#E8DFD1] bg-white p-1.5 text-[#6B5F54] hover:bg-[#F3ECE1] cursor-pointer"
-              title="新建行程"
-            >
-              <Plus className="h-4 w-4" />
-            </button>
-
-            {trip && (
+            {trip && !isSnapshotMode && (
               <button
                 onClick={() => setShowDeleteTrip(true)}
                 className="inline-flex shrink-0 items-center justify-center rounded-xl border border-[#E8DFD1] bg-white p-1.5 text-[#9A8A78] hover:border-[#E7C2B0] hover:bg-[#FDF0E9] hover:text-[#C96A3B] transition cursor-pointer"
@@ -807,30 +1559,61 @@ export default function MiniTripWorkspace() {
             </nav>
           )}
 
-          {/* Right: Phone QR Pairing + Notifications + Optional Logout for Paired/Remote Sessions */}
+          {/* Right: Snapshot Actions OR Phone QR Pairing + Notifications + Optional Logout */}
           <div className="flex items-center gap-1.5 shrink-0">
-            {canPairPhone && !authLocked && !isOffline && (
-              <button
-                type="button"
-                onClick={() => setShowPhonePair(true)}
-                title="生成一次性二维码，手机扫码免密打开"
-                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-[#E8DFD1] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#5C4D40] hover:bg-[#F3ECE1] transition cursor-pointer"
-              >
-                <Smartphone className="h-3.5 w-3.5 text-[#C96A3B]" />
-                <span className="hidden sm:inline">手机打开</span>
-              </button>
+            {isSnapshotMode && trip ? (
+              <>
+                <button
+                  type="button"
+                  onClick={handleExportIcs}
+                  title="导出 .ics 文件一键导入手机系统日历"
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-[#E8DFD1] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#5C4D40] hover:bg-[#F3ECE1] transition cursor-pointer"
+                >
+                  <CalendarPlus className="h-3.5 w-3.5 text-[#2F6F5E]" />
+                  <span className="hidden sm:inline">导入日历</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleOpenAgentSyncModal}
+                  className="relative inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-[#C96A3B] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#B2562A] transition cursor-pointer"
+                >
+                  <Share2 className="h-3.5 w-3.5" />
+                  <span>同步给 Agent</span>
+                  {totalUnsyncedChanges > 0 && (
+                    <span className="ml-0.5 rounded-full bg-white/25 px-1.5 py-0.5 text-[10px] font-bold">
+                      {totalUnsyncedChanges}
+                    </span>
+                  )}
+                </button>
+              </>
+            ) : (
+              <>
+                {canPairPhone && !authLocked && !isOffline && (
+                  <button
+                    type="button"
+                    onClick={() => setShowPhonePair(true)}
+                    title="生成一次性二维码，手机扫码免密打开"
+                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-[#E8DFD1] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#5C4D40] hover:bg-[#F3ECE1] transition cursor-pointer"
+                  >
+                    <Smartphone className="h-3.5 w-3.5 text-[#C96A3B]" />
+                    <span className="hidden sm:inline">手机打开</span>
+                  </button>
+                )}
+                {!noBackendLanding && (
+                  <button
+                    onClick={() => setShowSettings(true)}
+                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-[#2F6F5E] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#24594B] transition cursor-pointer"
+                  >
+                    <Bell className="h-3.5 w-3.5" />
+                    <span>消息通知</span>
+                  </button>
+                )}
+              </>
             )}
-            <button
-              onClick={() => setShowSettings(true)}
-              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-[#2F6F5E] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#24594B] transition cursor-pointer"
-            >
-              <Bell className="h-3.5 w-3.5" />
-              <span>消息通知</span>
-            </button>
             {authRequired && !trustedLocal && !authLocked && (
               <button
                 onClick={async () => {
-                  const unsynced = countPendingDayEdits();
+                  const unsynced = countPendingDayEdits({ originScope: "server" });
                   if (
                     unsynced > 0 &&
                     !window.confirm(
@@ -895,33 +1678,75 @@ export default function MiniTripWorkspace() {
                 </button>
               );
             })}
-            <button
-              onClick={handleAddDay}
-              className="shrink-0 inline-flex items-center gap-0.5 rounded-full border border-dashed border-[#D8C7B2] px-2.5 py-1 text-xs font-medium text-[#786D62]"
-            >
-              <Plus className="h-3 w-3" />
-            </button>
+            {!isSnapshotMode && (
+              <button
+                onClick={handleAddDay}
+                className="shrink-0 inline-flex items-center gap-0.5 rounded-full border border-dashed border-[#D8C7B2] px-2.5 py-1 text-xs font-medium text-[#786D62]"
+              >
+                <Plus className="h-3 w-3" />
+              </button>
+            )}
           </div>
         )}
       </header>
 
       {/* Main Content */}
       <main className="mx-auto max-w-[1360px] px-4 py-5 sm:px-6">
-        {pendingEditCount > 0 && !authLocked && (() => {
-          const qs = getPendingQueueSummary();
+        {isSnapshotMode && trip && !authLocked && (
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#CBE4DB] bg-[#ECF6F2]/85 px-4 py-2.5 text-xs text-[#235648] shadow-[0_1px_2px_rgba(44,38,33,0.03)]">
+            <span className="font-medium">
+              📱 <strong>零服务器离线口袋模式</strong>：行程与账本已存入手机本地 IndexedDB，飞行模式也能随时浏览、打钩、记账与拍小票。
+              {offlineSyncedAt ? `（快照时间 ${new Date(offlineSyncedAt).toLocaleString()}）` : ""}
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="inline-flex items-center gap-1 rounded-xl border border-[#BBDACD] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#235648] hover:bg-[#F3FAF7] cursor-pointer">
+                <Upload className="h-3 w-3" />
+                导入离线包
+                <input
+                  type="file"
+                  accept=".json,.minitrip.json,application/json"
+                  onChange={handleImportSnapshotFile}
+                  className="hidden"
+                />
+              </label>
+              <button
+                type="button"
+                onClick={handleExportIcs}
+                className="inline-flex items-center gap-1 rounded-xl border border-[#BBDACD] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#235648] hover:bg-[#F3FAF7] cursor-pointer"
+              >
+                <CalendarPlus className="h-3 w-3" />
+                导出日历 .ics
+              </button>
+              <button
+                type="button"
+                onClick={handleOpenAgentSyncModal}
+                className="inline-flex items-center gap-1 rounded-xl bg-[#2F6F5E] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[#24594B] cursor-pointer"
+              >
+                <Share2 className="h-3 w-3" />
+                同步回 Agent{totalUnsyncedChanges > 0 ? ` (${totalUnsyncedChanges})` : ""}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {!isSnapshotMode &&
+          (pendingEditCount > 0 || pendingOfflineExpenses.length > 0 || pendingOfflineReceipts.length > 0) &&
+          !authLocked && (() => {
+          const qs = getPendingQueueSummary({ originScope: "server" });
+          const totalItems = qs.total + pendingOfflineExpenses.length + pendingOfflineReceipts.length;
           return (
             <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-200 bg-amber-50/90 px-4 py-2.5 text-xs text-amber-900 shadow-[0_1px_2px_rgba(44,38,33,0.03)]">
               <span className="inline-flex items-center gap-1.5 font-medium">
                 <CloudOff className="h-3.5 w-3.5 shrink-0 text-amber-700" />
                 {qs.conflict > 0
                   ? `有 ${qs.conflict} 处离线日程与服务端最新版本冲突，请打开对应日程选择保留版本。`
-                  : qs.failed > 0 && qs.pending === 0
+                  : qs.failed > 0 && qs.pending === 0 && pendingOfflineExpenses.length === 0 && pendingOfflineReceipts.length === 0
                   ? `有 ${qs.failed} 处离线草稿被服务端拒绝（已停止自动重试），可在对应日程查看原因并重试或放弃。`
                   : isOffline
-                  ? `当前离线：已为你暂存 ${qs.total} 处行程修改到本地，恢复连接后将自动同步。`
-                  : `检测到 ${qs.total} 处本地暂存的行程修改待同步。`}
+                  ? `当前离线：已为你暂存 ${totalItems} 项离线修改/记账/小票到本地，恢复连接后将自动同步。`
+                  : `检测到 ${totalItems} 项本地暂存的离线修改/记账/小票待同步。`}
               </span>
-              {!isOffline && qs.pending + qs.failed > 0 && (
+              {!isOffline && (qs.pending + qs.failed + pendingOfflineExpenses.length + pendingOfflineReceipts.length) > 0 && (
                 <button
                   type="button"
                   disabled={syncingOfflineEdits}
@@ -1040,7 +1865,68 @@ export default function MiniTripWorkspace() {
           </div>
         )}
 
-        {!loading && !error && !authLocked && !trip && (
+        {!loading && !error && !authLocked && !trip && noBackendLanding && (
+          <div className="mx-auto mt-10 max-w-lg rounded-2xl border border-[#E8DFD1] bg-white p-6 sm:p-8 shadow-[0_1px_4px_rgba(44,38,33,0.05)] space-y-5">
+            <div className="space-y-1.5 text-center">
+              <span className="inline-flex items-center gap-1 rounded-full bg-[#ECF6F2] px-3 py-1 text-[11px] font-bold text-[#2F6F5E]">
+                📱 MiniTrip 零服务器离线口袋版
+              </span>
+              <h2 className="text-lg font-extrabold text-[#2C2621]">
+                把 Personal Agent 做的攻略装进手机口袋
+              </h2>
+              <p className="text-xs leading-relaxed text-[#786D62]">
+                无需租服务器、无需电脑开机。让你的 Personal Agent（Meta Muse / OpenAI Dots / Claude Duet / WorkBuddy）调用{" "}
+                <code className="rounded bg-[#F3ECE1] px-1 py-0.5 text-[11px] text-[#2C2621]">
+                  trip(action=&quot;offline_link&quot;)
+                </code>{" "}
+                生成链接直接点开，或在此粘贴离线链接 / 导入离线包，数据仅存留在你的手机本地 IndexedDB。
+              </p>
+            </div>
+
+            <form onSubmit={handleLoadPastedSnapshot} className="space-y-2.5">
+              <input
+                value={pasteSnapshotInput}
+                onChange={(e) => setPasteSnapshotInput(e.target.value)}
+                placeholder="粘贴 Agent 生成的 #s=v1... 离线链接或快照文本"
+                className="w-full rounded-xl border border-[#DFD4C5] bg-[#FBF8F3] px-3.5 py-2.5 text-xs focus:border-[#C96A3B] focus:outline-none"
+              />
+              {pasteSnapshotError && (
+                <div className="text-xs font-medium text-[#C96A3B]">{pasteSnapshotError}</div>
+              )}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-1.5 rounded-xl border border-[#E8DFD1] bg-[#FBF8F3] px-3.5 py-2 text-xs font-semibold text-[#5C4D40] hover:bg-[#F3ECE1] cursor-pointer">
+                  <Upload className="h-3.5 w-3.5 text-[#2F6F5E]" />
+                  导入 .minitrip.json 文件
+                  <input
+                    type="file"
+                    accept=".json,.minitrip.json,application/json"
+                    onChange={handleImportSnapshotFile}
+                    className="hidden"
+                  />
+                </label>
+                <button
+                  type="submit"
+                  className="rounded-xl bg-[#C96A3B] px-5 py-2 text-xs font-semibold text-white hover:bg-[#B2562A] cursor-pointer"
+                >
+                  打开离线行程
+                </button>
+              </div>
+            </form>
+
+            <div className="border-t border-[#F2ECE2] pt-3 text-center text-[11px] text-[#9A8A78]">
+              如果你正在本地电脑运行 MiniTrip 后端服务，请确认服务已启动后{" "}
+              <button
+                type="button"
+                onClick={() => void bootstrap()}
+                className="font-semibold text-[#C96A3B] underline cursor-pointer"
+              >
+                点击重新连接
+              </button>
+            </div>
+          </div>
+        )}
+
+        {!loading && !error && !authLocked && !trip && !noBackendLanding && (
           <div className="mx-auto mt-12 max-w-md rounded-2xl border border-dashed border-[#DFD4C5] bg-white p-8 text-center shadow-[0_1px_2px_rgba(44,38,33,0.04)]">
             <div className="text-base font-bold text-[#2C2621]">还没有行程</div>
             <p className="mt-1.5 text-xs text-[#786D62]">
@@ -1067,13 +1953,15 @@ export default function MiniTripWorkspace() {
                       <span className="text-xs font-bold tracking-wide text-[#786D62]">
                         日程 ({activeDays.length})
                       </span>
-                      <button
-                        onClick={handleAddDay}
-                        className="inline-flex items-center gap-1 rounded-lg border border-[#E8DFD1] bg-[#FBF8F3] px-2 py-1 text-[11px] font-semibold text-[#2C2621] hover:bg-[#F3ECE1] cursor-pointer"
-                      >
-                        <Plus className="h-3 w-3" />
-                        加一天
-                      </button>
+                      {!isSnapshotMode && (
+                        <button
+                          onClick={handleAddDay}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[#E8DFD1] bg-[#FBF8F3] px-2 py-1 text-[11px] font-semibold text-[#2C2621] hover:bg-[#F3ECE1] cursor-pointer"
+                        >
+                          <Plus className="h-3 w-3" />
+                          加一天
+                        </button>
+                      )}
                     </div>
 
                     <div className="space-y-1.5">
@@ -1083,7 +1971,7 @@ export default function MiniTripWorkspace() {
                         return (
                           <div
                             key={d.id}
-                            draggable
+                            draggable={!isSnapshotMode}
                             onDragStart={(e) => {
                               setDraggingDayId(d.id);
                               e.dataTransfer.effectAllowed = "move";
@@ -1164,7 +2052,7 @@ export default function MiniTripWorkspace() {
                                     {d.date_str.slice(5)}
                                   </span>
                                 )}
-                                {trip.days.length > 1 && (
+                                {!isSnapshotMode && trip.days.length > 1 && (
                                   <button
                                     type="button"
                                     onClick={(e) => {
@@ -1262,15 +2150,26 @@ export default function MiniTripWorkspace() {
                     <ItineraryView
                       tripId={trip.id}
                       day={selectedDay}
-                      canDelete={trip.days.length > 1}
-                      isOffline={isOffline}
+                      canDelete={!isSnapshotMode && trip.days.length > 1}
+                      isOffline={isOffline || isSnapshotMode}
+                      isSnapshotMode={isSnapshotMode}
+                      snapshotKey={activeSnapshotKey}
                       onRefresh={handleRefresh}
                       onDeleteDay={handleDeleteDay}
+                      onToggleComplete={handleToggleDayComplete}
                       onLocalDayChange={handleLocalDayChange}
-                      onPendingQueueChange={() => setPendingEditCount(countPendingDayEdits())}
+                      onPendingQueueChange={() =>
+                        setPendingEditCount(
+                          countPendingDayEdits(
+                            isSnapshotMode
+                              ? { originScope: "snapshot", snapshotKey: activeSnapshotKey || `snap_${trip.id}` }
+                              : { originScope: "server" }
+                          )
+                        )
+                      }
                       onAuthExpired={() => {
                         clearOfflineCacheAndSw(false);
-                        setPendingEditCount(countPendingDayEdits());
+                        setPendingEditCount(countPendingDayEdits({ originScope: "server" }));
                         setAuthRequired(true);
                         setAuthLocked(true);
                       }}
@@ -1288,6 +2187,8 @@ export default function MiniTripWorkspace() {
               <MapPanel
                 trip={trip}
                 activeDayNumber={selectedDay?.day_number ?? null}
+                isSnapshotMode={isSnapshotMode}
+                isOffline={isOffline}
                 onRefresh={handleRefresh}
               />
             )}
@@ -1298,6 +2199,8 @@ export default function MiniTripWorkspace() {
                 days={trip.days}
                 watches={watches}
                 providers={providers}
+                isSnapshotMode={isSnapshotMode}
+                isOffline={isOffline}
                 onRefresh={handleRefresh}
               />
             )}
@@ -1314,6 +2217,14 @@ export default function MiniTripWorkspace() {
                 activeDayNumber={selectedDay?.day_number ?? null}
                 enableGroupSplit={groupSplitEnabled}
                 enableReceiptInbox={receiptInboxEnabled}
+                isOffline={isOffline}
+                isSnapshotMode={isSnapshotMode}
+                pendingOfflineExpenses={pendingOfflineExpenses}
+                pendingOfflineReceipts={pendingOfflineReceipts}
+                onLocalAddExpense={handleLocalAddExpense}
+                onLocalDeleteOfflineExpense={handleLocalDeleteOfflineExpense}
+                onLocalQueueReceipt={handleLocalQueueReceipt}
+                onLocalDeleteOfflineReceipt={handleLocalDeleteOfflineReceipt}
                 onRefresh={handleRefresh}
               />
             )}
@@ -1474,6 +2385,205 @@ export default function MiniTripWorkspace() {
           </form>
         </div>
       )}
+      {showSyncModal && trip && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#2C2621]/40 p-4 backdrop-blur-[2px]">
+          <div className="w-full max-w-lg space-y-3 rounded-2xl border border-[#E8DFD1] bg-white p-5 shadow-2xl">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-base font-bold text-[#2C2621]">
+                📤 同步离线更新给 Personal Agent
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowSyncModal(false)}
+                className="rounded-lg p-1 text-[#A89B8D] hover:bg-[#F3ECE1] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <p className="text-xs leading-relaxed text-[#6B5F54]">
+              {syncChangeCount > 0 ? (
+                <>
+                  检测到 <strong>{syncChangeCount}</strong> 项离线修改/新记账（含唯一幂等 ID，重复粘贴不会重复入账）。点下方复制后直接发给你的{" "}
+                  <strong>Meta Muse / OpenAI Dots / Claude Duet / WorkBuddy</strong> 即可自动合并回数据库。
+                </>
+              ) : (
+                "当前还没有待同步的离线行程修改或新增账单（你随时可以直接打钩、改笔记或记一笔）。"
+              )}
+            </p>
+
+            {pendingOfflineReceipts.length > 0 && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
+                📸 另有 <strong>{pendingOfflineReceipts.length}</strong> 张离线拍的小票保存在本机拍照箱中，回到聊天窗直接把照片发给 Agent 识图入账即可。
+              </div>
+            )}
+
+            <textarea
+              readOnly
+              rows={8}
+              value={syncModalText}
+              onFocus={(e) => e.currentTarget.select()}
+              className="w-full rounded-xl border border-[#DFD4C5] bg-[#FBF8F3] p-3 font-mono text-[11px] text-[#2C2621] focus:outline-none"
+            />
+
+            {pendingOfflineReceipts.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2.5 text-xs text-amber-900">
+                <span>
+                  📸 本机还有 <strong>{pendingOfflineReceipts.length}</strong> 张离线暂存小票照片，可一键分享发给 Personal Agent 识图入账：
+                </span>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const outcome = await shareReceiptFilesToAgent(
+                      pendingOfflineReceipts,
+                      trip?.title || "MiniTrip"
+                    );
+                    if (outcome === "shared") {
+                      setQuickToast("✅ 已调起系统分享发送小票给 Agent");
+                      setTimeout(() => setQuickToast(null), 2600);
+                    } else if (outcome === "downloaded") {
+                      setQuickToast("💾 已导出压缩后的小票图片，可直接拖给 Agent 识图");
+                      setTimeout(() => setQuickToast(null), 2800);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[#2F6F5E] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#25594B] cursor-pointer"
+                >
+                  <Share2 className="h-3.5 w-3.5" />
+                  一键分享小票给 Agent
+                </button>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              {syncChangeCount > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => void handleClearSyncedLocalQueue()}
+                  className="rounded-xl border border-[#E8DFD1] px-3 py-2 text-xs font-medium text-[#786D62] hover:bg-[#FBF8F3] cursor-pointer"
+                >
+                  已发给 Agent · 清空待同步标记
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleCopySyncPayload()}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#E8DFD1] bg-[#FBF8F3] px-3.5 py-2 text-xs font-semibold text-[#2C2621] hover:bg-[#F3ECE1] cursor-pointer"
+                >
+                  {syncCopied ? <Check className="h-3.5 w-3.5 text-[#2F6F5E]" /> : <Copy className="h-3.5 w-3.5" />}
+                  {syncCopied ? "已复制" : "一键复制"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleShareSyncPayload()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#C96A3B] px-4 py-2 text-xs font-semibold text-white hover:bg-[#B2562A] cursor-pointer"
+                >
+                  <Share2 className="h-3.5 w-3.5" />
+                  分享发给 Agent
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingSnapshotConflict && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#2C2621]/50 p-4 backdrop-blur-[2px]">
+          <div className="w-full max-w-md space-y-3.5 rounded-2xl border border-[#E8DFD1] bg-white p-5 shadow-2xl">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-base font-bold text-[#2C2621]">
+                  ⚠️ 检测到同编号本地行程，请确认导入方式
+                </h3>
+                <p className="mt-1 text-xs leading-relaxed text-[#6B5F54]">
+                  这个离线快照链接携带的行程编号为{" "}
+                  <strong className="font-mono">#{pendingSnapshotConflict.incoming.bundle.trip.id}</strong>
+                  ，与你本机已有的行程编号相同。为防止外部链接覆盖你的个人行程，请确认打开方式：
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingSnapshotConflict(null)}
+                className="rounded-lg p-1 text-[#A89B8D] hover:bg-[#F3ECE1] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 rounded-xl border border-[#EFE7DB] bg-[#FBF8F3] p-3 text-xs">
+              <div>
+                <div className="text-[11px] font-semibold text-[#786D62]">
+                  本机已有行程（{pendingSnapshotConflict.existingSource === "server" ? "服务端本机缓存" : "本地离线快照"}）
+                </div>
+                <div className="mt-0.5 font-bold text-[#2C2621]">{pendingSnapshotConflict.existingTitle}</div>
+                {(pendingSnapshotConflict.existingDest || pendingSnapshotConflict.existingDates) && (
+                  <div className="text-[11px] text-[#786D62]">
+                    {[pendingSnapshotConflict.existingDest, pendingSnapshotConflict.existingDates].filter(Boolean).join(" · ")}
+                  </div>
+                )}
+              </div>
+              <div className="border-t border-dashed border-[#E8DFD1] pt-2">
+                <div className="text-[11px] font-semibold text-[#C96A3B]">即将导入的新快照</div>
+                <div className="mt-0.5 font-bold text-[#2C2621]">
+                  {pendingSnapshotConflict.incoming.bundle.trip.title}
+                </div>
+                <div className="text-[11px] text-[#786D62]">
+                  {[
+                    pendingSnapshotConflict.incoming.bundle.trip.destination,
+                    [
+                      pendingSnapshotConflict.incoming.bundle.trip.start_date,
+                      pendingSnapshotConflict.incoming.bundle.trip.end_date,
+                    ]
+                      .filter(Boolean)
+                      .join(" ~ "),
+                  ]
+                    .filter(Boolean)
+                    .join(" · ") || "无日期信息"}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-2 pt-1">
+              <button
+                type="button"
+                onClick={async () => {
+                  const item = pendingSnapshotConflict;
+                  setPendingSnapshotConflict(null);
+                  await commitImportedSnapshot(item.incoming, item.source, "isolated_copy");
+                  setQuickToast("🔒 已作为独立隔离副本打开（不覆盖原行程、绝不回写服务端）");
+                  setTimeout(() => setQuickToast(null), 3600);
+                }}
+                className="w-full rounded-xl bg-[#2F6F5E] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#25594B] cursor-pointer"
+              >
+                以独立副本打开（推荐 · 不覆盖原行程、不回写服务端）
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const item = pendingSnapshotConflict;
+                  setPendingSnapshotConflict(null);
+                  await commitImportedSnapshot(item.incoming, item.source, "replace_snapshot");
+                  setQuickToast("✅ 已更新离线快照（本机服务端缓存仍安全保留）");
+                  setTimeout(() => setQuickToast(null), 3200);
+                }}
+                className="w-full rounded-xl border border-[#E8DFD1] bg-[#FBF8F3] px-4 py-2 text-xs font-semibold text-[#2C2621] hover:bg-[#F3ECE1] cursor-pointer"
+              >
+                这是我自己的最新行程 · 更新离线快照
+              </button>
+              <button
+                type="button"
+                onClick={() => setPendingSnapshotConflict(null)}
+                className="w-full rounded-xl px-4 py-1.5 text-xs font-medium text-[#786D62] hover:bg-[#F3ECE1] cursor-pointer"
+              >
+                取消导入
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <PhonePairModal open={showPhonePair} onClose={() => setShowPhonePair(false)} />
     </div>
   );

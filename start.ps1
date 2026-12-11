@@ -20,13 +20,10 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
 Write-Host "[1/3] Syncing Python dependencies with uv..." -ForegroundColor Yellow
 $IsFirstInstall = -not (Test-Path "$Root\backend\.venv")
 Push-Location "$Root\backend"
-uv sync
+uv sync --no-dev --inexact
 if ($IsFirstInstall) {
-    try {
-        uv run playwright install chromium
-    } catch {
-        Write-Host "[!] Playwright Chromium 下载失败或超时，将先启动核心功能（行程/地图/账本立刻可用，后续可再运行 uv run playwright install chromium）。" -ForegroundColor DarkYellow
-    }
+    Write-Host "[i] 轻量核心依赖已就绪（免浏览器协议查价 + 微信/Bark/Telegram 原生直推开箱即用）。" -ForegroundColor DarkGray
+    Write-Host "    如需本机无头 Chromium 渲染可选运行: cd backend; uv sync --extra browser; uv run playwright install chromium" -ForegroundColor DarkGray
 }
 Pop-Location
 
@@ -121,4 +118,4 @@ Write-Host "  Press Ctrl+C to stop." -ForegroundColor DarkGray
 Write-Host ""
 
 Set-Location "$Root\backend"
-uv run uvicorn app.main:app --host $BindHost --port $BindPort
+uv run --no-sync uvicorn app.main:app --host $BindHost --port $BindPort

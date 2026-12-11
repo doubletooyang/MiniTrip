@@ -1,27 +1,18 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
-import { useEditor, EditorContent } from "@tiptap/react";
-import StarterKit from "@tiptap/starter-kit";
-import TaskList from "@tiptap/extension-task-list";
-import TaskItem from "@tiptap/extension-task-item";
-import Placeholder from "@tiptap/extension-placeholder";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import {
   CheckCircle2,
   RotateCcw,
   Trash2,
-  Bold,
-  Code,
-  Strikethrough,
-  Heading2,
-  CheckSquare,
-  List,
   CloudOff,
   AlertCircle,
   RefreshCw,
+  Pencil,
+  Check,
 } from "lucide-react";
-import { api, ApiError, TripDay } from "@/lib/api";
-import { markdownToTiptapHtml, tiptapJsonToMarkdown } from "@/lib/markdownBridge";
+import { api, ApiError, isSafeHttpUrl, TripDay } from "@/lib/api";
 import {
   enqueuePendingDayEdit,
   forceOverwritePendingDayEdit,
@@ -30,101 +21,13 @@ import {
   removePendingDayEdit,
 } from "@/lib/offlineQueue";
 
-const CHECK_SVG = `<svg viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg" class="task-check-icon"><path d="M2.75 7.3L5.6 10.15L11.25 4.25" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
-
-/**
- * Custom Tiptap TaskItem:
- * 1) Uses a non-input <button role="checkbox"> inside contenteditable="false" with ProseMirror
- *    `stopEvent` isolation so tapping a checkbox on mobile NEVER pops up the virtual keyboard.
- * 2) Preserves exact chronological document order in Markdown; visual sinking to bottom is handled
- *    by CSS flex `order: 1` on `[data-checked="true"]` so unchecking ALWAYS restores exact original position!
- */
-const AutoSinkTaskItem = TaskItem.extend({
-  addNodeView() {
-    return ({ node, HTMLAttributes, getPos, editor }) => {
-      let currentNode = node;
-
-      const listItem = document.createElement("li");
-      Object.entries(HTMLAttributes).forEach(([k, v]) => {
-        if (v !== undefined && v !== null) listItem.setAttribute(k, String(v));
-      });
-      listItem.setAttribute("data-type", "taskItem");
-      listItem.setAttribute("data-checked", String(Boolean(currentNode.attrs.checked)));
-
-      const checkboxWrapper = document.createElement("label");
-      checkboxWrapper.contentEditable = "false";
-      checkboxWrapper.className = "task-check-wrap";
-
-      const checkboxBtn = document.createElement("button");
-      checkboxBtn.type = "button";
-      checkboxBtn.tabIndex = -1;
-      checkboxBtn.setAttribute("role", "checkbox");
-      checkboxBtn.setAttribute("aria-label", "完成此项");
-      checkboxBtn.className = "task-check-btn";
-
-      const syncVisual = (checked: boolean) => {
-        listItem.setAttribute("data-checked", String(checked));
-        checkboxBtn.setAttribute("aria-checked", String(checked));
-        checkboxBtn.innerHTML = checked ? CHECK_SVG : "";
-      };
-      syncVisual(Boolean(currentNode.attrs.checked));
-
-      const preventFocus = (e: Event) => {
-        e.preventDefault();
-        e.stopPropagation();
-      };
-      checkboxBtn.addEventListener("mousedown", preventFocus);
-      checkboxBtn.addEventListener("pointerdown", (e) => {
-        e.stopPropagation();
-      });
-
-      const handleToggle = (e: Event) => {
-        e.preventDefault();
-        e.stopPropagation();
-        const pos = typeof getPos === "function" ? getPos() : undefined;
-        if (typeof pos !== "number") return;
-
-        // Ensure mobile soft keyboard stays closed
-        if (document.activeElement instanceof HTMLElement && editor.view.dom.contains(document.activeElement)) {
-          document.activeElement.blur();
-        }
-
-        const { state, view } = editor;
-        const nextChecked = !currentNode.attrs.checked;
-        const tr = state.tr.setNodeMarkup(pos, undefined, {
-          ...currentNode.attrs,
-          checked: nextChecked,
-        });
-        view.dispatch(tr);
-      };
-
-      checkboxBtn.addEventListener("click", handleToggle);
-      checkboxWrapper.appendChild(checkboxBtn);
-
-      const content = document.createElement("div");
-      listItem.appendChild(checkboxWrapper);
-      listItem.appendChild(content);
-
-      return {
-        dom: listItem,
-        contentDOM: content,
-        update(updatedNode) {
-          if (updatedNode.type !== currentNode.type) return false;
-          currentNode = updatedNode;
-          syncVisual(Boolean(updatedNode.attrs.checked));
-          return true;
-        },
-        stopEvent(event) {
-          return checkboxWrapper.contains(event.target as Node);
-        },
-        ignoreMutation(mutation) {
-          if (checkboxWrapper.contains(mutation.target)) return true;
-          if (mutation.type === "attributes" && mutation.target === listItem) return true;
-          return false;
-        },
-      };
-    };
-  },
+const TiptapDayEditor = dynamic(() => import("@/components/TiptapDayEditor"), {
+  ssr: false,
+  loading: () => (
+    <div className="rounded-xl border border-dashed border-[#E8DFD1] bg-[#FBF8F3] py-8 text-center text-xs text-[#8C7E70]">
+      正在加载富文本编辑器…
+    </div>
+  ),
 });
 
 interface Props {
@@ -132,16 +35,207 @@ interface Props {
   day: TripDay;
   canDelete: boolean;
   isOffline?: boolean;
+  isSnapshotMode?: boolean;
+  snapshotKey?: string | null;
   onRefresh: () => Promise<void>;
   onDeleteDay: (day: TripDay) => Promise<void>;
+  onToggleComplete?: (dayId: number) => Promise<void>;
   onLocalDayChange?: (dayId: number, patch: { title?: string; content_md?: string }) => void;
   onPendingQueueChange?: () => void;
   onAuthExpired?: () => void;
 }
 
-interface FloatingPos {
-  top: number;
-  left: number;
+const TASK_LINE_RE = /^(\s*)([-*]\s+\[)([ xX])(\]\s+)(.*)$/;
+const BULLET_LINE_RE = /^(\s*)[-*•]\s+(.*)$/;
+const ORDERED_LINE_RE = /^(\s*)\d+\.\s+(.*)$/;
+
+function renderInlineMarkdown(text: string, depth = 0): React.ReactNode[] {
+  if (!text || depth > 3) return [text];
+  const nodes: React.ReactNode[] = [];
+  // Matches `code`, **bold**, ~~strike~~, [label](url), or *italic* (lookbehind-free for older iOS WebViews)
+  const tokenRe = /(`[^`]+`|\*\*(?:[^*]|\*(?!\*))+\*\*|~~[^~]+~~|\[[^\]]+\]\([^)]+\)|\*[^\s*](?:[^*\n]*[^\s*])?\*)/g;
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  let keyIdx = 0;
+
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > lastIdx) {
+      nodes.push(text.slice(lastIdx, match.index));
+    }
+    const tok = match[0];
+    if (tok.startsWith("`") && tok.endsWith("`")) {
+      nodes.push(<code key={keyIdx++}>{tok.slice(1, -1)}</code>);
+    } else if (tok.startsWith("**") && tok.endsWith("**")) {
+      nodes.push(<strong key={keyIdx++}>{renderInlineMarkdown(tok.slice(2, -2), depth + 1)}</strong>);
+    } else if (tok.startsWith("~~") && tok.endsWith("~~")) {
+      nodes.push(<s key={keyIdx++}>{renderInlineMarkdown(tok.slice(2, -2), depth + 1)}</s>);
+    } else if (tok.startsWith("*") && tok.endsWith("*") && tok.length > 2) {
+      nodes.push(<em key={keyIdx++}>{renderInlineMarkdown(tok.slice(1, -1), depth + 1)}</em>);
+    } else if (tok.startsWith("[")) {
+      const mLink = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(tok);
+      if (mLink && isSafeHttpUrl(mLink[2])) {
+        nodes.push(
+          <a
+            key={keyIdx++}
+            href={mLink[2]}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-[#2F6F5E] underline underline-offset-2 hover:text-[#C96A3B]"
+          >
+            {renderInlineMarkdown(mLink[1], depth + 1)}
+          </a>
+        );
+      } else {
+        nodes.push(tok);
+      }
+    } else {
+      nodes.push(tok);
+    }
+    lastIdx = match.index + tok.length;
+  }
+  if (lastIdx < text.length) {
+    nodes.push(text.slice(lastIdx));
+  }
+  return nodes;
+}
+
+type MdBlock =
+  | { type: "heading"; level: 1 | 2 | 3 | 4; text: string; key: string }
+  | { type: "hr"; key: string }
+  | { type: "code"; lang: string; text: string; key: string }
+  | { type: "quote"; lines: string[]; key: string }
+  | { type: "tasks"; items: Array<{ lineIdx: number; checked: boolean; text: string; indent: number }>; key: string }
+  | { type: "bullets"; items: Array<{ text: string; indent: number }>; key: string }
+  | { type: "ordered"; items: Array<{ text: string; indent: number }>; key: string }
+  | { type: "paragraph"; lines: string[]; key: string };
+
+function calcIndentLevel(leadingWs: string): number {
+  const expanded = leadingWs.replace(/\t/g, "  ").length;
+  return Math.min(3, Math.floor(expanded / 2));
+}
+
+function parseMarkdownBlocks(md: string): MdBlock[] {
+  const rawLines = (md || "").split(/\r?\n/);
+  const blocks: MdBlock[] = [];
+  let i = 0;
+
+  while (i < rawLines.length) {
+    const raw = rawLines[i];
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+
+    if (trimmed.startsWith("```")) {
+      const start = i;
+      const lang = trimmed.slice(3).trim();
+      const codeLines: string[] = [];
+      i += 1;
+      while (i < rawLines.length && !rawLines[i].trim().startsWith("```")) {
+        codeLines.push(rawLines[i]);
+        i += 1;
+      }
+      if (i < rawLines.length && rawLines[i].trim().startsWith("```")) {
+        i += 1;
+      }
+      blocks.push({ type: "code", lang, text: codeLines.join("\n"), key: `code-${start}` });
+      continue;
+    }
+
+    const hMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
+    if (hMatch) {
+      blocks.push({
+        type: "heading",
+        level: Math.min(4, hMatch[1].length) as 1 | 2 | 3 | 4,
+        text: hMatch[2].trim(),
+        key: `h-${i}`,
+      });
+      i += 1;
+      continue;
+    }
+
+    if (/^([-*_]){3,}$/.test(trimmed)) {
+      blocks.push({ type: "hr", key: `hr-${i}` });
+      i += 1;
+      continue;
+    }
+
+    if (TASK_LINE_RE.test(raw)) {
+      const start = i;
+      const items: Array<{ lineIdx: number; checked: boolean; text: string; indent: number }> = [];
+      while (i < rawLines.length && TASK_LINE_RE.test(rawLines[i])) {
+        const m = TASK_LINE_RE.exec(rawLines[i])!;
+        items.push({
+          lineIdx: i,
+          checked: m[3].toLowerCase() === "x",
+          text: m[5].trim(),
+          indent: calcIndentLevel(m[1]),
+        });
+        i += 1;
+      }
+      blocks.push({ type: "tasks", items, key: `tk-${start}` });
+      continue;
+    }
+
+    if (BULLET_LINE_RE.test(raw)) {
+      const start = i;
+      const items: Array<{ text: string; indent: number }> = [];
+      while (
+        i < rawLines.length &&
+        BULLET_LINE_RE.test(rawLines[i]) &&
+        !TASK_LINE_RE.test(rawLines[i])
+      ) {
+        const m = BULLET_LINE_RE.exec(rawLines[i])!;
+        items.push({ text: m[2].trim(), indent: calcIndentLevel(m[1]) });
+        i += 1;
+      }
+      blocks.push({ type: "bullets", items, key: `ul-${start}` });
+      continue;
+    }
+
+    if (ORDERED_LINE_RE.test(raw)) {
+      const start = i;
+      const items: Array<{ text: string; indent: number }> = [];
+      while (i < rawLines.length && ORDERED_LINE_RE.test(rawLines[i])) {
+        const m = ORDERED_LINE_RE.exec(rawLines[i])!;
+        items.push({ text: m[2].trim(), indent: calcIndentLevel(m[1]) });
+        i += 1;
+      }
+      blocks.push({ type: "ordered", items, key: `ol-${start}` });
+      continue;
+    }
+
+    if (/^>\s?/.test(trimmed)) {
+      const start = i;
+      const qLines: string[] = [];
+      while (i < rawLines.length && /^>\s?/.test(rawLines[i].trim())) {
+        qLines.push(rawLines[i].trim().replace(/^>\s?/, ""));
+        i += 1;
+      }
+      blocks.push({ type: "quote", lines: qLines, key: `q-${start}` });
+      continue;
+    }
+
+    const start = i;
+    const pLines: string[] = [];
+    while (
+      i < rawLines.length &&
+      rawLines[i].trim() !== "" &&
+      !rawLines[i].trim().startsWith("```") &&
+      !/^(#{1,4})\s+/.test(rawLines[i].trim()) &&
+      !/^([-*_]){3,}$/.test(rawLines[i].trim()) &&
+      !TASK_LINE_RE.test(rawLines[i]) &&
+      !BULLET_LINE_RE.test(rawLines[i]) &&
+      !ORDERED_LINE_RE.test(rawLines[i]) &&
+      !/^>\s?/.test(rawLines[i].trim())
+    ) {
+      pLines.push(rawLines[i].trim());
+      i += 1;
+    }
+    blocks.push({ type: "paragraph", lines: pLines, key: `p-${start}` });
+  }
+  return blocks;
 }
 
 export default function ItineraryView({
@@ -149,14 +243,26 @@ export default function ItineraryView({
   day,
   canDelete,
   isOffline = false,
+  isSnapshotMode = false,
+  snapshotKey = null,
   onRefresh,
   onDeleteDay,
+  onToggleComplete,
   onLocalDayChange,
   onPendingQueueChange,
   onAuthExpired,
 }: Props) {
-  const initialDraft = typeof window !== "undefined" ? getPendingDayEdit(tripId, day.id) : null;
+  const queueScope = isSnapshotMode
+    ? ({ originScope: "snapshot", snapshotKey: snapshotKey || `snap_${tripId}` } as const)
+    : ({ originScope: "server" } as const);
+  const queueScopeRef = useRef(queueScope);
+  queueScopeRef.current = queueScope;
+
+  const initialDraft =
+    typeof window !== "undefined" ? getPendingDayEdit(tripId, day.id, queueScope) : null;
   const [title, setTitle] = useState(initialDraft?.title ?? day.title);
+  const [contentMd, setContentMd] = useState(initialDraft?.content_md ?? day.content_md ?? "");
+  const [isEditingBody, setIsEditingBody] = useState(false);
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "queued" | "error">(
     initialDraft
       ? initialDraft.syncStatus === "conflict" || initialDraft.syncStatus === "failed"
@@ -171,9 +277,7 @@ export default function ItineraryView({
       : null
   );
   const [resolvingIssue, setResolvingIssue] = useState(false);
-  const [bubblePos, setBubblePos] = useState<FloatingPos | null>(null);
 
-  const canvasWrapRef = useRef<HTMLDivElement | null>(null);
   const titleAreaRef = useRef<HTMLTextAreaElement | null>(null);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingBufferRef = useRef<{
@@ -185,7 +289,6 @@ export default function ItineraryView({
   const lastDayIdRef = useRef<number>(day.id);
   const dayUpdatedAtRef = useRef<string | null>(day.updated_at ?? null);
   const lastSavedMdRef = useRef<string>(initialDraft?.content_md ?? day.content_md ?? "");
-  const isHydratingRef = useRef<boolean>(false);
 
   const persistPatch = async (
     targetTripId: number,
@@ -194,10 +297,17 @@ export default function ItineraryView({
     baseUpdatedAt: string | null = dayUpdatedAtRef.current
   ) => {
     const offlineNow =
-      isOffline || (typeof navigator !== "undefined" && navigator.onLine === false);
+      isSnapshotMode || isOffline || (typeof navigator !== "undefined" && navigator.onLine === false);
 
     if (offlineNow) {
-      enqueuePendingDayEdit(targetTripId, targetDayId, patch, { baseUpdatedAt });
+      enqueuePendingDayEdit(targetTripId, targetDayId, patch, {
+        baseUpdatedAt,
+        originScope: queueScopeRef.current.originScope,
+        snapshotKey:
+          queueScopeRef.current.originScope === "snapshot"
+            ? queueScopeRef.current.snapshotKey
+            : null,
+      });
       if (patch.content_md !== undefined && targetDayId === lastDayIdRef.current) {
         lastSavedMdRef.current = patch.content_md;
       }
@@ -217,7 +327,7 @@ export default function ItineraryView({
 
     try {
       const updated = await api.updateDay(targetTripId, targetDayId, patch);
-      removePendingDayEdit(targetTripId, targetDayId);
+      removePendingDayEdit(targetTripId, targetDayId, queueScopeRef.current);
       onPendingQueueChange?.();
       if (targetDayId === lastDayIdRef.current) {
         if (updated?.updated_at) {
@@ -248,6 +358,11 @@ export default function ItineraryView({
           baseUpdatedAt,
           syncStatus: isPermanentClientErr ? "failed" : "pending",
           lastError: (err as Error).message || null,
+          originScope: queueScopeRef.current.originScope,
+          snapshotKey:
+            queueScopeRef.current.originScope === "snapshot"
+              ? queueScopeRef.current.snapshotKey
+              : null,
         });
         onPendingQueueChange?.();
       }
@@ -256,16 +371,16 @@ export default function ItineraryView({
         return;
       }
       if (targetDayId === lastDayIdRef.current) {
+        if (patch.content_md !== undefined) {
+          lastSavedMdRef.current = patch.content_md;
+        }
         if (isNetworkOrServer) {
-          if (patch.content_md !== undefined) {
-            lastSavedMdRef.current = patch.content_md;
-          }
           setSaveError(null);
           setDraftIssue(null);
           setSaveState("queued");
         } else {
           setSaveError((err as Error).message || "保存失败，内容已暂存本地");
-          setDraftIssue(getPendingDayEdit(targetTripId, targetDayId));
+          setDraftIssue(getPendingDayEdit(targetTripId, targetDayId, queueScopeRef.current));
           setSaveState("error");
         }
       }
@@ -284,7 +399,6 @@ export default function ItineraryView({
   };
 
   const scheduleAutoSave = (nextPatch: { title?: string; content_md?: string }) => {
-    // Keep parent state and offline cache updated immediately so switching days never loses typing
     onLocalDayChange?.(day.id, nextPatch);
 
     const prev = pendingBufferRef.current;
@@ -297,7 +411,6 @@ export default function ItineraryView({
       };
     } else {
       if (prev) {
-        // Flush any buffered edit from a previous day before replacing buffer
         void persistPatch(prev.tripId, prev.dayId, prev.patch, prev.baseUpdatedAt);
       }
       pendingBufferRef.current = {
@@ -311,12 +424,22 @@ export default function ItineraryView({
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     setSaveError(null);
     setDraftIssue(null);
-    setSaveState(
-      isOffline || (typeof navigator !== "undefined" && navigator.onLine === false)
-        ? "queued"
-        : "saving"
-    );
 
+    const offlineNow =
+      isSnapshotMode || isOffline || (typeof navigator !== "undefined" && navigator.onLine === false);
+    if (offlineNow) {
+      // H3: Zero network cost in offline/snapshot mode — write immediately to localStorage so tapping
+      // "同步给 Agent" right after toggling a checkbox never loses the last edit!
+      const buf = pendingBufferRef.current;
+      pendingBufferRef.current = null;
+      setSaveState("queued");
+      if (buf) {
+        void persistPatch(buf.tripId, buf.dayId, buf.patch, buf.baseUpdatedAt);
+      }
+      return;
+    }
+
+    setSaveState("saving");
     saveTimerRef.current = setTimeout(() => {
       saveTimerRef.current = null;
       const buf = pendingBufferRef.current;
@@ -326,12 +449,23 @@ export default function ItineraryView({
     }, 500);
   };
 
+  const handleToggleMarkdownCheckbox = (lineIdx: number) => {
+    const lines = (contentMd || "").split(/\r?\n/);
+    if (lineIdx < 0 || lineIdx >= lines.length) return;
+    const m = TASK_LINE_RE.exec(lines[lineIdx]);
+    if (!m) return;
+    const nextMark = m[3].toLowerCase() === "x" ? " " : "x";
+    lines[lineIdx] = `${m[1]}${m[2]}${nextMark}${m[4]}${m[5]}`;
+    const nextMd = lines.join("\n");
+    setContentMd(nextMd);
+    scheduleAutoSave({ content_md: nextMd });
+  };
+
   const handleRetrySave = async () => {
-    const draft = getPendingDayEdit(tripId, day.id);
+    const draft = getPendingDayEdit(tripId, day.id, queueScopeRef.current);
     const patch: { title?: string; content_md?: string } = {
       title: draft?.title ?? title,
-      content_md:
-        draft?.content_md ?? (editor ? tiptapJsonToMarkdown(editor.getJSON()) : day.content_md),
+      content_md: draft?.content_md ?? contentMd,
     };
     await persistPatch(tripId, day.id, patch, draft?.baseUpdatedAt ?? dayUpdatedAtRef.current);
   };
@@ -356,11 +490,10 @@ export default function ItineraryView({
   const handleDiscardLocalDraft = async () => {
     setResolvingIssue(true);
     try {
-      removePendingDayEdit(tripId, day.id);
+      removePendingDayEdit(tripId, day.id, queueScopeRef.current);
       setDraftIssue(null);
       setSaveError(null);
       setSaveState("idle");
-      editor?.commands.blur();
       lastSavedMdRef.current = "";
       onPendingQueueChange?.();
       await onRefresh();
@@ -369,60 +502,23 @@ export default function ItineraryView({
     }
   };
 
-  const editor = useEditor({
-    immediatelyRender: false,
-    extensions: [
-      StarterKit.configure({
-        heading: { levels: [1, 2, 3] },
-        link: {
-          openOnClick: false,
-          autolink: true,
-        },
-      }),
-      TaskList,
-      AutoSinkTaskItem.configure({ nested: true }),
-      Placeholder.configure({
-        placeholder: "这是一张白纸：让你的 Personal Agent 写入行程，或者直接点击这里输入与微调…",
-      }),
-    ],
-    content: markdownToTiptapHtml(initialDraft?.content_md ?? day.content_md ?? ""),
-    onUpdate: ({ editor: ed }) => {
-      if (isHydratingRef.current) return;
-      const md = tiptapJsonToMarkdown(ed.getJSON());
-      scheduleAutoSave({ content_md: md });
-    },
-    onSelectionUpdate: ({ editor: ed }) => {
-      const { empty, from, to } = ed.state.selection;
-      if (empty || to - from < 1 || !canvasWrapRef.current) {
-        setBubblePos(null);
-        return;
-      }
-      try {
-        const start = ed.view.coordsAtPos(from);
-        const end = ed.view.coordsAtPos(to);
-        const box = canvasWrapRef.current.getBoundingClientRect();
-        const midX = (start.left + end.right) / 2 - box.left;
-        const topY = start.top - box.top - 44;
-        setBubblePos({
-          top: Math.max(4, topY),
-          left: Math.min(Math.max(100, midX), Math.max(120, box.width - 110)),
-        });
-      } catch {
-        setBubblePos(null);
-      }
-    },
-  });
-
   useEffect(() => {
     const isDaySwitched = lastDayIdRef.current !== day.id;
     if (isDaySwitched) {
       flushBufferedNow();
+      setIsEditingBody(false);
     }
     if (day.updated_at) {
       dayUpdatedAtRef.current = day.updated_at;
     }
 
-    const draft = getPendingDayEdit(tripId, day.id);
+    // Do NOT overwrite active in-flight keystrokes/checkbox toggles on the same day from stale
+    // localStorage draft during the 500ms debounce window!
+    if (!isDaySwitched && pendingBufferRef.current?.dayId === day.id) {
+      return;
+    }
+
+    const draft = getPendingDayEdit(tripId, day.id, queueScopeRef.current);
     const effectiveTitle = draft?.title ?? day.title;
     const effectiveMd = draft?.content_md ?? day.content_md ?? "";
 
@@ -443,21 +539,13 @@ export default function ItineraryView({
       setSaveError(null);
     }
 
-    if (!editor) return;
-
-    const incomingMd = effectiveMd.trim();
-    const changedExternally = !editor.isFocused && incomingMd !== lastSavedMdRef.current.trim();
-
-    if (isDaySwitched || changedExternally) {
-      isHydratingRef.current = true;
-      editor.commands.setContent(markdownToTiptapHtml(effectiveMd));
-      isHydratingRef.current = false;
+    if (isDaySwitched || effectiveMd.trim() !== lastSavedMdRef.current.trim()) {
+      setContentMd(effectiveMd);
       lastDayIdRef.current = day.id;
       lastSavedMdRef.current = effectiveMd;
-      setBubblePos(null);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tripId, day.id, day.title, day.content_md, day.updated_at, editor]);
+  }, [tripId, day.id, day.title, day.content_md, day.updated_at]);
 
   useEffect(() => {
     if (titleAreaRef.current) {
@@ -472,6 +560,11 @@ export default function ItineraryView({
       if (buf) {
         enqueuePendingDayEdit(buf.tripId, buf.dayId, buf.patch, {
           baseUpdatedAt: buf.baseUpdatedAt,
+          originScope: queueScopeRef.current.originScope,
+          snapshotKey:
+            queueScopeRef.current.originScope === "snapshot"
+              ? queueScopeRef.current.snapshotKey
+              : null,
         });
       }
     };
@@ -486,6 +579,10 @@ export default function ItineraryView({
   const handleToggleComplete = async () => {
     try {
       setSaveError(null);
+      if (onToggleComplete) {
+        await onToggleComplete(day.id);
+        return;
+      }
       await api.toggleDayComplete(tripId, day.id);
       await onRefresh();
     } catch (err) {
@@ -498,11 +595,10 @@ export default function ItineraryView({
     }
   };
 
+  const blocks = useMemo(() => parseMarkdownBlocks(contentMd), [contentMd]);
+
   return (
-    <div
-      ref={canvasWrapRef}
-      className="relative rounded-2xl border border-[#E8DFD1] bg-white px-5 py-6 sm:px-9 sm:py-8 shadow-[0_1px_3px_rgba(44,38,33,0.04)]"
-    >
+    <div className="relative rounded-2xl border border-[#E8DFD1] bg-white px-5 py-6 sm:px-9 sm:py-8 shadow-[0_1px_3px_rgba(44,38,33,0.04)]">
       {/* Warm Minimalist Top Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-[#F2ECE2]">
         <div className="flex items-center gap-2.5">
@@ -527,7 +623,7 @@ export default function ItineraryView({
           {saveState === "queued" && (
             <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
               <CloudOff className="h-3 w-3" />
-              已暂存本地 · 联网自动同步
+              {isSnapshotMode ? "已存本地 · 可点上方同步给 Agent" : "已暂存本地 · 联网自动同步"}
             </span>
           )}
           {saveState === "error" && (
@@ -547,6 +643,31 @@ export default function ItineraryView({
         </div>
 
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              if (isEditingBody) flushBufferedNow();
+              setIsEditingBody((v) => !v);
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
+              isEditingBody
+                ? "border border-[#C96A3B] bg-[#FDF0E9] text-[#C96A3B]"
+                : "border border-[#E8DFD1] bg-[#FBF8F3] text-[#2C2621] hover:bg-[#F3ECE1]"
+            }`}
+          >
+            {isEditingBody ? (
+              <>
+                <Check className="h-3.5 w-3.5" />
+                完成编辑
+              </>
+            ) : (
+              <>
+                <Pencil className="h-3.5 w-3.5 text-[#C96A3B]" />
+                编辑正文
+              </>
+            )}
+          </button>
+
           <button
             onClick={handleToggleComplete}
             className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
@@ -635,81 +756,149 @@ export default function ItineraryView({
         className="mt-5 mb-4 w-full resize-none overflow-hidden bg-transparent text-xl sm:text-2xl font-bold leading-snug tracking-tight text-[#2C2621] placeholder:text-[#C7B9A8] focus:outline-none"
       />
 
-      {/* Warm Espresso Floating Selection Toolbar */}
-      {editor && bubblePos && (
-        <div
-          style={{ top: bubblePos.top, left: bubblePos.left, transform: "translateX(-50%)" }}
-          onMouseDown={(e) => e.preventDefault()}
-          className="absolute z-20 flex items-center gap-0.5 rounded-xl bg-[#3A312A] px-1.5 py-1 text-[#FBF8F3] shadow-xl"
-        >
-          <button
-            type="button"
-            onClick={() => editor.chain().focus().toggleBold().run()}
-            className={`rounded-lg p-1.5 hover:bg-white/15 cursor-pointer ${
-              editor.isActive("bold") ? "bg-white/20 text-[#F5C79E]" : ""
-            }`}
-            title="加粗"
-          >
-            <Bold className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => editor.chain().focus().toggleCode().run()}
-            className={`rounded-lg p-1.5 hover:bg-white/15 cursor-pointer ${
-              editor.isActive("code") ? "bg-white/20 text-[#F5C79E]" : ""
-            }`}
-            title="行内标注"
-          >
-            <Code className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => editor.chain().focus().toggleStrike().run()}
-            className={`rounded-lg p-1.5 hover:bg-white/15 cursor-pointer ${
-              editor.isActive("strike") ? "bg-white/20 text-[#F5C79E]" : ""
-            }`}
-            title="删除线"
-          >
-            <Strikethrough className="h-3.5 w-3.5" />
-          </button>
-          <span className="mx-0.5 h-4 w-px bg-white/20" />
-          <button
-            type="button"
-            onClick={() => editor.chain().focus().toggleHeading({ level: 2 }).run()}
-            className={`rounded-lg p-1.5 hover:bg-white/15 cursor-pointer ${
-              editor.isActive("heading", { level: 2 }) ? "bg-white/20 text-[#F5C79E]" : ""
-            }`}
-            title="小节标题"
-          >
-            <Heading2 className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => editor.chain().focus().toggleTaskList().run()}
-            className={`rounded-lg p-1.5 hover:bg-white/15 cursor-pointer ${
-              editor.isActive("taskList") ? "bg-white/20 text-[#A7DFCA]" : ""
-            }`}
-            title="复选框待办"
-          >
-            <CheckSquare className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => editor.chain().focus().toggleBulletList().run()}
-            className={`rounded-lg p-1.5 hover:bg-white/15 cursor-pointer ${
-              editor.isActive("bulletList") ? "bg-white/20 text-[#F5C79E]" : ""
-            }`}
-            title="无序列表"
-          >
-            <List className="h-3.5 w-3.5" />
-          </button>
+      {/* Default: Ultra-light zero-Tiptap interactive Markdown reader; click "编辑正文" to lazy-load Tiptap */}
+      {isEditingBody ? (
+        <TiptapDayEditor
+          dayId={day.id}
+          markdown={contentMd}
+          onChangeMarkdown={(nextMd) => {
+            setContentMd(nextMd);
+            scheduleAutoSave({ content_md: nextMd });
+          }}
+        />
+      ) : (
+        <div className="notion-canvas">
+          {blocks.length === 0 ? (
+            <button
+              type="button"
+              onClick={() => setIsEditingBody(true)}
+              className="w-full rounded-xl border border-dashed border-[#E8DFD1] bg-[#FDFBF7] py-10 text-center text-sm text-[#A89B8D] hover:border-[#C96A3B]/50 hover:text-[#6B5F54] transition cursor-pointer"
+            >
+              这是一张白纸：让你的 Personal Agent 写入行程，或者点击这里开始编辑…
+            </button>
+          ) : (
+            <div className="ProseMirror space-y-2.5">
+              {blocks.map((blk) => {
+                if (blk.type === "heading") {
+                  if (blk.level === 1) return <h1 key={blk.key}>{renderInlineMarkdown(blk.text)}</h1>;
+                  if (blk.level === 2) return <h2 key={blk.key}>{renderInlineMarkdown(blk.text)}</h2>;
+                  if (blk.level === 3) return <h3 key={blk.key}>{renderInlineMarkdown(blk.text)}</h3>;
+                  return (
+                    <h4 key={blk.key} className="text-sm font-bold text-[#2C2621] mt-2">
+                      {renderInlineMarkdown(blk.text)}
+                    </h4>
+                  );
+                }
+                if (blk.type === "hr") {
+                  return <hr key={blk.key} className="my-3 border-[#EFE7DB]" />;
+                }
+                if (blk.type === "code") {
+                  return (
+                    <pre
+                      key={blk.key}
+                      className="overflow-x-auto rounded-xl border border-[#EFE7DB] bg-[#FBF8F3] p-3 text-xs text-[#2C2621]"
+                    >
+                      <code>{blk.text}</code>
+                    </pre>
+                  );
+                }
+                if (blk.type === "quote") {
+                  return (
+                    <blockquote key={blk.key}>
+                      {blk.lines.map((ln, idx) => (
+                        <p key={idx}>{renderInlineMarkdown(ln)}</p>
+                      ))}
+                    </blockquote>
+                  );
+                }
+                if (blk.type === "tasks") {
+                  return (
+                    <ul key={blk.key} data-type="taskList">
+                      {blk.items.map((item) => (
+                        <li
+                          key={item.lineIdx}
+                          data-type="taskItem"
+                          data-checked={String(item.checked)}
+                          style={item.indent > 0 ? { marginLeft: `${item.indent * 18}px` } : undefined}
+                        >
+                          <label className="task-check-wrap">
+                            <button
+                              type="button"
+                              role="checkbox"
+                              aria-checked={item.checked}
+                              aria-label="完成此项"
+                              onClick={() => handleToggleMarkdownCheckbox(item.lineIdx)}
+                              className="task-check-btn cursor-pointer"
+                            >
+                              {item.checked ? (
+                                <svg
+                                  viewBox="0 0 14 14"
+                                  fill="none"
+                                  xmlns="http://www.w3.org/2000/svg"
+                                  className="task-check-icon"
+                                >
+                                  <path
+                                    d="M2.75 7.3L5.6 10.15L11.25 4.25"
+                                    stroke="currentColor"
+                                    strokeWidth="2.1"
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                  />
+                                </svg>
+                              ) : null}
+                            </button>
+                          </label>
+                          <div>
+                            <p>{renderInlineMarkdown(item.text)}</p>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  );
+                }
+                if (blk.type === "bullets") {
+                  return (
+                    <ul key={blk.key}>
+                      {blk.items.map((item, idx) => (
+                        <li
+                          key={idx}
+                          style={item.indent > 0 ? { marginLeft: `${item.indent * 18}px` } : undefined}
+                        >
+                          <p>{renderInlineMarkdown(item.text)}</p>
+                        </li>
+                      ))}
+                    </ul>
+                  );
+                }
+                if (blk.type === "ordered") {
+                  return (
+                    <ol key={blk.key} className="list-decimal pl-5 space-y-1">
+                      {blk.items.map((item, idx) => (
+                        <li
+                          key={idx}
+                          style={item.indent > 0 ? { marginLeft: `${item.indent * 18}px` } : undefined}
+                        >
+                          <p>{renderInlineMarkdown(item.text)}</p>
+                        </li>
+                      ))}
+                    </ol>
+                  );
+                }
+                return (
+                  <p key={blk.key}>
+                    {blk.lines.map((ln, idx) => (
+                      <React.Fragment key={idx}>
+                        {idx > 0 && <br />}
+                        {renderInlineMarkdown(ln)}
+                      </React.Fragment>
+                    ))}
+                  </p>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
-
-      {/* Warm White-Canvas WYSIWYG Document */}
-      <div className="notion-canvas">
-        <EditorContent editor={editor} />
-      </div>
     </div>
   );
 }

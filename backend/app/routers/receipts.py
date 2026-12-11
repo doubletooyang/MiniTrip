@@ -107,8 +107,13 @@ def serve_receipt_image(receipt_id: int, db: Session = Depends(get_db)):
     receipt = db.get(ReceiptPhoto, receipt_id)
     if not receipt:
         raise HTTPException(status_code=404, detail="Receipt not found")
-    path = settings.resolved_receipts_dir / receipt.file_name
-    if not path.exists():
+    receipts_root = settings.resolved_receipts_dir.resolve()
+    path = (receipts_root / receipt.file_name).resolve()
+    try:
+        path.relative_to(receipts_root)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid receipt file path") from exc
+    if not path.is_file():
         raise HTTPException(status_code=404, detail="Receipt image file missing")
     safe_mime = SAFE_IMAGE_MIME_BY_EXT.get(path.suffix.lower(), "application/octet-stream")
     return FileResponse(path, media_type=safe_mime, headers={"X-Content-Type-Options": "nosniff"})

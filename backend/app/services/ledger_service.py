@@ -1,16 +1,22 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import Expense, ReceiptPhoto, Trip
 from app.services.currency import normalize_currency_code
 
+_SYNC_TAG_RE = re.compile(r"\[sync:([a-zA-Z0-9_-]{4,64})\]")
+
 
 def _validate_finite_non_negative(value: float, label: str = "金额") -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{label}不能为布尔值")
     try:
         fval = float(value)
     except (TypeError, ValueError) as exc:
@@ -60,13 +66,35 @@ def create_expense_record(
     split_shares: dict[str, float] | None = None,
     is_booked: bool = False,
     receipt_id: int | None = None,
+    client_sync_id: str | None = None,
     notes: str = "",
+    commit: bool = True,
 ) -> Expense:
     safe_amount = _validate_finite_non_negative(amount, "消费金额")
     payer = (paid_by or "我").strip() or "我"
     participants = [p.strip() for p in (split_between or [payer]) if p and p.strip()] or [payer]
     norm_shares = _validate_non_negative_shares(split_shares)
     norm_curr = normalize_currency_code(currency, fallback=trip.base_currency) or trip.base_currency or "CNY"
+
+    resolved_sync_id = (
+        client_sync_id.strip()
+        if isinstance(client_sync_id, str) and client_sync_id.strip()
+        else None
+    )
+    if resolved_sync_id is None and notes:
+        m_tag = _SYNC_TAG_RE.search(notes)
+        if m_tag:
+            resolved_sync_id = m_tag.group(1)
+
+    if resolved_sync_id is not None:
+        existing_exp = db.scalar(
+            select(Expense).where(
+                Expense.trip_id == trip.id,
+                Expense.client_sync_id == resolved_sync_id,
+            )
+        )
+        if existing_exp is not None:
+            return existing_exp
 
     exp = Expense(
         trip_id=trip.id,
@@ -80,12 +108,29 @@ def create_expense_record(
         split_shares=norm_shares,
         is_booked=bool(is_booked),
         receipt_id=receipt_id,
+        client_sync_id=resolved_sync_id,
         notes=notes or "",
     )
     db.add(exp)
     _sync_trip_members(trip, [payer, *participants, *norm_shares.keys()])
-    db.commit()
-    db.refresh(exp)
+    if commit:
+        try:
+            db.commit()
+            db.refresh(exp)
+        except IntegrityError:
+            db.rollback()
+            if resolved_sync_id is not None:
+                existing_exp = db.scalar(
+                    select(Expense).where(
+                        Expense.trip_id == trip.id,
+                        Expense.client_sync_id == resolved_sync_id,
+                    )
+                )
+                if existing_exp is not None:
+                    return existing_exp
+            raise
+    else:
+        db.flush()
     return exp
 
 
@@ -137,6 +182,14 @@ def convert_receipt_record(
     notes: str = "",
     ai_summary: str = "",
 ) -> Expense:
+    # Idempotency guard: retries / double-clicks on an already-processed receipt never duplicate expenses
+    if receipt.status == "processed":
+        if receipt.expense_id:
+            existing_exp = db.get(Expense, receipt.expense_id)
+            if existing_exp is not None and existing_exp.trip_id == trip.id:
+                return existing_exp
+        raise ValueError("该小票已完成入账，请勿重复转换")
+
     safe_amount = _validate_finite_non_negative(amount, "消费金额")
     payer = (paid_by or receipt.uploaded_by or "我").strip() or "我"
     participants = [p.strip() for p in (split_between or [payer]) if p and p.strip()] or [payer]

@@ -92,10 +92,14 @@ def build_workspace_snapshot(
     view: str = "itinerary",
     highlight_watch_id: int | None = None,
     surface_hint: str = "workspace",
+    include_receipt_thumbs: bool | None = None,
+    include_offline_url: bool = False,
 ) -> dict[str, Any]:
     """Build a compact, self-contained workspace state dict for rendering MiniTrip inside
     MCP Apps (`ui://minitrip/app.html`) inline, in side pane, or full-page sidebar.
-    Always stays compact (<< 1 MiB) and works seamlessly even on empty input `{}`.
+    - Zero blocking network I/O (FX & update check use `cache_only=True`).
+    - Omits heavy `#s=` `offline_pwa_url` by default (fetched on demand via `app_get_offline_link`).
+    - Embeds base64 receipt thumbnails ONLY when viewing `ledger` or full `workspace`.
     """
     init_db()
     bricks = load_bricks_config()
@@ -153,7 +157,7 @@ def build_workspace_snapshot(
                 "view": view,
                 "surface_hint": surface_hint,
                 "bricks": bricks,
-                "update_info": check_for_updates(),
+                "update_info": check_for_updates(cache_only=True),
                 "trips": [],
                 "active_trip": None,
             }
@@ -269,6 +273,11 @@ def build_workspace_snapshot(
             for e in sorted(t.expenses, key=lambda x: x.id, reverse=True)[:30]
         ]
 
+        should_embed_thumbs = (
+            include_receipt_thumbs
+            if include_receipt_thumbs is not None
+            else (view in ("ledger", "budget") or surface_hint == "workspace")
+        )
         pending_receipts = [
             {
                 "id": r.id,
@@ -276,7 +285,7 @@ def build_workspace_snapshot(
                 "original_filename": r.original_filename,
                 "uploaded_by": r.uploaded_by,
                 "note": r.note,
-                "thumb_data_uri": _read_receipt_data_uri(r),
+                "thumb_data_uri": _read_receipt_data_uri(r) if should_embed_thumbs else None,
                 "created_at": r.created_at.strftime("%m/%d %H:%M"),
             }
             for r in sorted(t.receipts, key=lambda x: x.created_at)
@@ -284,14 +293,33 @@ def build_workspace_snapshot(
         ][:8]
 
         local_curr = infer_local_currency(t.destination, t.title, explicit_local=t.local_currency)
-        fx_ref = get_trip_fx_reference(t.base_currency, local_curr)
+        fx_ref = get_trip_fx_reference(t.base_currency, local_curr, cache_only=True)
+
+        # Keep routine snapshots lean: generate heavy `#s=` offline URL ONLY when explicitly requested
+        # (MCP App fetches it lazily via `app_get_offline_link` when the user clicks "离线大屏版").
+        offline_pwa_url: str | None = None
+        if include_offline_url:
+            try:
+                from app.services.snapshot_link import (
+                    build_trip_offline_snapshot_dict,
+                    encode_offline_snapshot,
+                    resolve_static_pwa_base_url,
+                )
+
+                snap_token = encode_offline_snapshot(
+                    build_trip_offline_snapshot_dict(t, include_watches=True, include_expenses=True, cache_only_fx=True)
+                )
+                if len(snap_token) <= 16_000:
+                    offline_pwa_url = f"{resolve_static_pwa_base_url()}/#s={snap_token}"
+            except Exception:
+                offline_pwa_url = None
 
         return {
             "view": view,
             "surface_hint": surface_hint,
             "highlight_watch_id": highlight_watch_id,
             "bricks": bricks,
-            "update_info": check_for_updates(),
+            "update_info": check_for_updates(cache_only=True),
             "trips": trip_summaries,
             "active_trip": {
                 "id": t.id,
@@ -306,6 +334,7 @@ def build_workspace_snapshot(
                 "map_provider": t.map_provider,
                 "map_url": t.map_url,
                 "fx_display": fx_ref["display_text"] if fx_ref else None,
+                "offline_pwa_url": offline_pwa_url,
                 "days": days_payload,
                 "watches": watches_payload,
                 "totals_by_currency": totals_by_curr,

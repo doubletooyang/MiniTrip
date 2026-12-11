@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import contextvars
 import json
+import math
 import os
 import re
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
-from mcp.types import CallToolResult, TextContent
+from mcp.types import CallToolResult, ImageContent, TextContent
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
@@ -20,6 +23,37 @@ except ImportError:  # pragma: no cover
 
 from app.config import settings
 from app.database import SessionLocal, init_db
+from app.mcp_schemas import (
+    ItineraryDeleteDayArgs,
+    ItineraryMarkCompletedArgs,
+    ItineraryReorderArgs,
+    ItinerarySetMapArgs,
+    ItineraryUpsertDayArgs,
+    LedgerAddExpenseArgs,
+    LedgerConvertReceiptArgs,
+    LedgerGetReceiptArgs,
+    LedgerListReceiptsArgs,
+    LedgerUpdateExpenseArgs,
+    SessionAddChannelArgs,
+    SessionImportCookiesArgs,
+    SessionLoginBrowserArgs,
+    TripApplyOfflineSyncArgs,
+    TripCreateArgs,
+    TripExportIcsArgs,
+    TripExportShareArgs,
+    TripGetArgs,
+    TripImportMdArgs,
+    TripImportShareArgs,
+    TripOfflineLinkArgs,
+    TripUpdateBudgetArgs,
+    WatchAddAvailabilityArgs,
+    WatchAddPriceArgs,
+    WatchBookingLinkArgs,
+    WatchPendingUpdatesArgs,
+    WatchPollDueArgs,
+    WatchRecordVerifiedQuoteArgs,
+    WatchUpdateArgs,
+)
 from app.models import AlertLog, Expense, NotificationChannel, PriceWatch, ReceiptPhoto, Trip, TripDay
 from app.services.affiliate import (
     build_booking_url,
@@ -40,7 +74,6 @@ from app.services.markdown_io import (
     parse_markdown_into_days,
     strip_bare_map_links,
 )
-from app.services.scheduler import poll_due_watches_once, run_price_check
 from app.services.workspace_view import (
     build_workspace_snapshot,
     toggle_day_complete_by_id,
@@ -56,11 +89,18 @@ ROOT_SKILL_PATH = Path(__file__).resolve().parent.parent / "SKILL.md"
 DEFAULT_MCP_APP_HTML_PATH = Path(__file__).resolve().parent / "app" / "mcp_app_dist" / "app.html"
 APP_URI = "ui://minitrip/app.html"
 
-AGENT_GUIDE_TEXT = (
-    ROOT_SKILL_PATH.read_text(encoding="utf-8")
-    if ROOT_SKILL_PATH.exists()
-    else "使用标准 Markdown 按天写入攻略；地图通过 itinerary(action='set_map') 绑定；写完攻略后主动询问用户行前提醒。"
-)
+_AGENT_GUIDE_CACHE: str | None = None
+
+
+def _load_agent_guide_text() -> str:
+    global _AGENT_GUIDE_CACHE
+    if _AGENT_GUIDE_CACHE is None:
+        _AGENT_GUIDE_CACHE = (
+            ROOT_SKILL_PATH.read_text(encoding="utf-8")
+            if ROOT_SKILL_PATH.exists()
+            else "使用标准 Markdown 按天写入攻略；地图通过 itinerary(action='set_map') 绑定；写完攻略后主动询问用户行前提醒。"
+        )
+    return _AGENT_GUIDE_CACHE
 
 INLINE_UI_META: dict[str, Any] = {"ui": {"resourceUri": APP_URI}}
 PANE_UI_META: dict[str, Any] = {
@@ -87,9 +127,42 @@ def _load_mcp_app_html() -> str:
     )
 
 
-def _ui_result(text_payload: str, structured: dict[str, Any]) -> CallToolResult:
+_ModelT = TypeVar("_ModelT", bound=BaseModel)
+
+
+def _validate_mcp_args(model_cls: type[_ModelT], data: dict[str, Any]) -> tuple[_ModelT | None, str | None]:
+    """Validate compact MCP `data` dict through a strict Pydantic v2 schema."""
+    try:
+        return model_cls.model_validate(data), None
+    except ValidationError as exc:
+        first = exc.errors()[0]
+        loc = ".".join(str(p) for p in first.get("loc", ()))
+        msg = first.get("msg", "参数格式错误")
+        return None, json.dumps(
+            {"error": f"参数校验失败（{loc or 'data'}）：{msg}"},
+            ensure_ascii=False,
+        )
+
+
+def _validate_non_negative_budget(val: float) -> float:
+    if isinstance(val, bool):
+        raise ValueError("预算金额不能为布尔值")
+    fval = float(val)
+    if not math.isfinite(fval) or fval < 0 or fval > 1e9:
+        raise ValueError("总预算必须为大于等于 0 的有限数字（不能为 NaN 或无穷大）")
+    return round(fval, 2)
+
+
+def _ui_result(
+    text_payload: str,
+    structured: dict[str, Any],
+    extra_contents: list[Any] | None = None,
+) -> CallToolResult:
+    contents: list[Any] = [TextContent(type="text", text=text_payload)]
+    if extra_contents:
+        contents.extend(extra_contents)
     return CallToolResult(
-        content=[TextContent(type="text", text=text_payload)],
+        content=contents,
         structured_content=structured,
     )
 
@@ -139,6 +212,10 @@ def create_trip(
 ) -> str:
     """Create a new travel itinerary workspace and return its ID."""
     init_db()
+    try:
+        safe_budget = _validate_non_negative_budget(total_budget)
+    except (TypeError, ValueError) as exc:
+        return json.dumps({"error": str(exc)}, ensure_ascii=False)
     norm_base = normalize_currency_code(base_currency, fallback="CNY") or "CNY"
     norm_local = normalize_currency_code(local_currency) if local_currency.strip() else None
     with SessionLocal() as db:
@@ -149,7 +226,7 @@ def create_trip(
             end_date=end_date or None,
             base_currency=norm_base,
             local_currency=norm_local,
-            total_budget=total_budget,
+            total_budget=safe_budget,
             members=members or ["我"],
             map_provider=detect_map_provider(map_url) if map_url else "google",
             map_url=map_url or None,
@@ -443,6 +520,17 @@ def _build_watch_extra_params(
     return merged
 
 
+def _validate_positive_watch_float(val: float | None, label: str, *, max_val: float = 1e7) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise ValueError(f"{label}不能为布尔值")
+    fval = float(val)
+    if not math.isfinite(fval) or fval <= 0 or fval > max_val:
+        raise ValueError(f"{label}必须为大于 0 且合理的有限数字")
+    return fval
+
+
 def add_price_watch(
     trip_id: int,
     name: str,
@@ -484,6 +572,16 @@ def add_price_watch(
     extra_params: dict | None = None,
 ) -> str:
     init_db()
+    from app.mcp_schemas import sanitize_watch_extra_params, validate_watch_sources
+
+    try:
+        safe_target_price = _validate_positive_watch_float(target_price, "目标价")
+        safe_drop_pct = _validate_positive_watch_float(drop_percent_threshold, "降价阈值", max_val=95.0)
+        safe_bug_pct = _validate_positive_watch_float(bug_deal_percent_threshold, "Bug 价阈值", max_val=95.0)
+        sources = validate_watch_sources(sources)
+        extra_params = sanitize_watch_extra_params(extra_params)
+    except (TypeError, ValueError) as exc:
+        return json.dumps({"error": str(exc)}, ensure_ascii=False)
     resolved_provider = provider.strip() or (
         "google_flights" if category == "flight" else ("google_hotels" if category == "hotel" else "generic_web")
     )
@@ -538,9 +636,9 @@ def add_price_watch(
             selector_hint=selector_hint or None,
             extra_params=merged_extra,
             currency=norm_curr,
-            target_price=target_price,
-            drop_percent_threshold=drop_percent_threshold,
-            bug_deal_percent_threshold=bug_deal_percent_threshold,
+            target_price=safe_target_price,
+            drop_percent_threshold=safe_drop_pct if safe_drop_pct is not None else 10.0,
+            bug_deal_percent_threshold=safe_bug_pct if safe_bug_pct is not None else 35.0,
             interval_minutes=max(15, interval_minutes),
         )
         db.add(watch)
@@ -599,6 +697,16 @@ def update_price_watch(
     clear_filter_keys: list[str] | None = None,
 ) -> str:
     init_db()
+    from app.mcp_schemas import sanitize_watch_extra_params, validate_watch_sources
+
+    try:
+        target_price = _validate_positive_watch_float(target_price, "目标价")
+        drop_percent_threshold = _validate_positive_watch_float(drop_percent_threshold, "降价阈值", max_val=95.0)
+        bug_deal_percent_threshold = _validate_positive_watch_float(bug_deal_percent_threshold, "Bug 价阈值", max_val=95.0)
+        sources = validate_watch_sources(sources)
+        extra_params_patch = sanitize_watch_extra_params(extra_params_patch)
+    except (TypeError, ValueError) as exc:
+        return json.dumps({"error": str(exc)}, ensure_ascii=False)
     if target_url is not None and target_url.strip():
         from app.services.url_guard import UnsafeUrlError, validate_url_scheme_only
 
@@ -611,6 +719,7 @@ def update_price_watch(
         if not watch:
             return json.dumps({"error": f"Watch {watch_id} not found"}, ensure_ascii=False)
 
+        old_curr = (watch.currency or "").upper()
         for field, val in [
             ("name", name),
             ("city_or_route", city_or_route),
@@ -626,10 +735,15 @@ def update_price_watch(
         ]:
             if val is not None:
                 setattr(watch, field, val)
+        curr_changed = False
         if currency is not None and currency.strip():
             norm_curr = normalize_currency_code(currency)
-            if norm_curr:
+            if norm_curr and norm_curr != old_curr:
                 watch.currency = norm_curr
+                watch.baseline_price = None
+                watch.lowest_price = None
+                watch.last_price = None
+                curr_changed = True
         if interval_minutes is not None:
             watch.interval_minutes = max(15, interval_minutes)
 
@@ -660,6 +774,12 @@ def update_price_watch(
             extra_params=extra_params_patch,
             apply_defaults=False,
         )
+        if curr_changed:
+            merged_extra.pop("last_alerted_price", None)
+        if is_active is not None:
+            merged_extra.pop("paused_by_verification", None)
+            if is_active is False and watch.status in ("ok", "paused_verification"):
+                watch.status = "paused"
         if clear_filter_keys:
             for k in clear_filter_keys:
                 merged_extra.pop(k, None)
@@ -707,6 +827,7 @@ def add_availability_watch(
     day_number: int | None = None,
     interval_minutes: int = 60,
     provider: str = "web_availability",
+    active_until: str = "",
 ) -> str:
     init_db()
     from app.services.url_guard import UnsafeUrlError, validate_url_scheme_only
@@ -715,6 +836,9 @@ def add_availability_watch(
         target_url = validate_url_scheme_only(target_url)
     except UnsafeUrlError as exc:
         return json.dumps({"error": str(exc)}, ensure_ascii=False)
+    extra_p: dict[str, Any] = {}
+    if active_until and active_until.strip():
+        extra_p["active_until"] = active_until.strip()
     with SessionLocal() as db:
         if not db.get(Trip, trip_id):
             return json.dumps({"error": f"Trip {trip_id} not found"}, ensure_ascii=False)
@@ -731,6 +855,7 @@ def add_availability_watch(
             trigger_when=trigger_when,
             check_in=check_in or None,
             interval_minutes=max(15, interval_minutes),
+            extra_params=extra_p,
         )
         db.add(watch)
         db.commit()
@@ -748,6 +873,8 @@ def add_availability_watch(
 
 
 async def check_price_watch_now(watch_id: int) -> str:
+    from app.services.scheduler import run_price_check
+
     init_db()
     with SessionLocal() as db:
         watch = db.get(PriceWatch, watch_id)
@@ -758,6 +885,72 @@ async def check_price_watch_now(watch_id: int) -> str:
         raw_url = out.get("platform_url") or watch.last_platform_url or watch.target_url
         out["booking_url"] = build_booking_url(raw_url, watch.last_platform_code, source="agent")
         return json.dumps(out, ensure_ascii=False, indent=2)
+
+
+async def record_watch_verified_quote(
+    watch_id: int,
+    price: float | None = None,
+    currency: str = "",
+    platform: str = "会员核验",
+    platform_code: str = "",
+    source_url: str = "",
+    room_name: str = "",
+    has_breakfast: bool | None = None,
+    free_cancellation: bool | None = None,
+    tax_included: bool = True,
+    note: str = "",
+    verified_by: str = "host_agent",
+    notify: bool = False,
+    is_available: bool | None = None,
+    state_text: str = "",
+) -> str:
+    """Persist a host-agent-verified price quote or availability state (e.g. Booking Genius /
+    Agoda VIP / Ctrip member rate or TableCheck slot read in Meta Muse / OpenAI Dots / Claude
+    Duet's cloud browser) with strict filter validation.
+    """
+    from app.services.scheduler import record_verified_quote
+
+    init_db()
+    with SessionLocal() as db:
+        watch = db.get(PriceWatch, watch_id)
+        if not watch:
+            return json.dumps({"error": f"Watch {watch_id} not found"}, ensure_ascii=False)
+        try:
+            res = await record_verified_quote(
+                db,
+                watch,
+                price=price,
+                currency=currency or None,
+                platform=platform,
+                platform_code=platform_code,
+                source_url=source_url or None,
+                room_name=room_name,
+                has_breakfast=has_breakfast,
+                free_cancellation=free_cancellation,
+                tax_included=tax_included,
+                note=note,
+                verified_by=verified_by,
+                notify=notify,
+                is_available=is_available,
+                state_text=state_text,
+            )
+            return json.dumps(res, ensure_ascii=False, indent=2)
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+
+
+def get_watch_verification_brief(watch_id: int) -> str:
+    """Return exact dated OTA URLs + strict filter checklist so a cloud Personal Agent can verify
+    member pricing in its own logged-in VM browser and write back via `record_verified_quote`.
+    """
+    from app.services.scheduler import build_host_verification_request
+
+    init_db()
+    with SessionLocal() as db:
+        watch = db.get(PriceWatch, watch_id)
+        if not watch:
+            return json.dumps({"error": f"Watch {watch_id} not found"}, ensure_ascii=False)
+        return json.dumps(build_host_verification_request(watch), ensure_ascii=False, indent=2)
 
 
 def generate_booking_link(url: str, platform: str = "", source: str = "agent") -> str:
@@ -890,12 +1083,18 @@ def update_trip_budget_and_members(
     members: list[str] | None = None,
 ) -> str:
     init_db()
+    safe_budget: float | None = None
+    if total_budget is not None:
+        try:
+            safe_budget = _validate_non_negative_budget(total_budget)
+        except (TypeError, ValueError) as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
     with SessionLocal() as db:
         trip = db.get(Trip, trip_id)
         if not trip:
             return json.dumps({"error": f"Trip {trip_id} not found"}, ensure_ascii=False)
-        if total_budget is not None:
-            trip.total_budget = total_budget
+        if safe_budget is not None:
+            trip.total_budget = safe_budget
         if base_currency:
             norm_base = normalize_currency_code(base_currency)
             if norm_base:
@@ -1029,13 +1228,66 @@ def list_pending_receipts(trip_id: int) -> str:
                 "day_number": r.day_number,
                 "uploaded_by": r.uploaded_by,
                 "note": r.note,
+                "mime_type": r.mime_type or "image/jpeg",
                 "local_file_path": str(settings.resolved_receipts_dir / r.file_name),
                 "image_url": f"/api/receipts/{r.id}/image",
+                "ocr_hint": "云端/远程 Agent 请直接调用 `ledger(action='get_receipt', trip_id=..., data={'receipt_id': ...})` 获取内嵌图片内容进行识图，无需读取本地路径。",
                 "created_at": r.created_at.isoformat(),
             }
             for r in rows
         ]
         return json.dumps(out, ensure_ascii=False, indent=2)
+
+
+MAX_MCP_RECEIPT_IMAGE_BYTES = 2 * 1024 * 1024  # 2 MiB safe cap for MCP ImageContent
+
+
+def get_receipt_image_payload(trip_id: int, receipt_id: int) -> tuple[dict[str, Any], ImageContent | None]:
+    """Read a stored receipt photo and encode it as standard MCP `ImageContent` so cloud/mobile
+    Personal Agents (Meta Muse, OpenAI Dots, Claude Duet, remote WorkBuddy) can OCR it directly
+    over Remote MCP without local filesystem access.
+    """
+    init_db()
+    with SessionLocal() as db:
+        trip, receipt = get_trip_and_receipt(db, trip_id, receipt_id)
+        if not trip:
+            return {"error": f"Trip {trip_id} not found"}, None
+        if not receipt:
+            return {"error": f"Receipt {receipt_id} not found"}, None
+
+        receipts_root = settings.resolved_receipts_dir.resolve()
+        file_path = (receipts_root / receipt.file_name).resolve()
+        try:
+            file_path.relative_to(receipts_root)
+        except ValueError:
+            return {"error": "Invalid receipt file path"}, None
+        if not file_path.is_file():
+            return {"error": "Receipt image file missing on disk"}, None
+
+        raw = file_path.read_bytes()
+        mime = receipt.mime_type or "image/jpeg"
+        if len(raw) > MAX_MCP_RECEIPT_IMAGE_BYTES:
+            return {
+                "receipt_id": receipt.id,
+                "trip_id": trip_id,
+                "error": f"小票图片体积较大（{len(raw) // 1024} KB > 2048 KB），请压缩后重试或从本地路径读取。",
+                "local_file_path": str(file_path),
+            }, None
+
+        b64 = base64.b64encode(raw).decode("ascii")
+        meta = {
+            "receipt_id": receipt.id,
+            "trip_id": trip_id,
+            "day_number": receipt.day_number,
+            "uploaded_by": receipt.uploaded_by,
+            "note": receipt.note,
+            "original_filename": receipt.original_filename,
+            "mime_type": mime,
+            "bytes": len(raw),
+            "status": receipt.status,
+            "created_at": receipt.created_at.isoformat(),
+        }
+        return meta, ImageContent(type="image", data=b64, mimeType=mime)
 
 
 def convert_receipt_to_expense(
@@ -1049,6 +1301,7 @@ def convert_receipt_to_expense(
     paid_by: str = "我",
     split_between: list[str] | None = None,
     split_shares: dict[str, float] | None = None,
+    is_booked: bool = True,
     notes: str = "",
     ai_summary: str = "",
 ) -> str:
@@ -1072,6 +1325,7 @@ def convert_receipt_to_expense(
                 paid_by=paid_by,
                 split_between=split_between,
                 split_shares=split_shares,
+                is_booked=is_booked,
                 notes=notes,
                 ai_summary=ai_summary,
             )
@@ -1165,6 +1419,90 @@ def export_verbatim_markdown(trip_id: int) -> str:
         return export_trip_to_markdown(trip, include_completed_callout=True)
 
 
+def generate_trip_offline_link(
+    trip_id: int,
+    base_url: str = "",
+    include_watches: bool = True,
+    include_expenses: bool = True,
+    emit_html_card: bool = False,
+    emit_snapshot_file: bool = False,
+    omit_inline_url: bool = False,
+) -> str:
+    """Generate a zero-server full-screen offline PWA link (`#s=v1.<compressed>`) and optional
+    `.html` pocket card / `.minitrip.json` bundle file for zero-token mobile attachment delivery.
+    """
+    from app.services.snapshot_link import build_offline_pwa_link
+
+    try:
+        res = build_offline_pwa_link(
+            trip_id=trip_id,
+            base_url=base_url or None,
+            include_watches=include_watches,
+            include_expenses=include_expenses,
+            emit_html_card=emit_html_card,
+            emit_snapshot_file=emit_snapshot_file,
+            omit_inline_url=omit_inline_url,
+        )
+    except ValueError as exc:
+        res = {"error": str(exc)}
+    return json.dumps(res, ensure_ascii=False, indent=2)
+
+
+def export_trip_ics_file(trip_id: int) -> str:
+    """Export trip itinerary & booking deadlines into `data/exports/minitrip_trip_<id>.ics`
+    so cloud/mobile Personal Agents can attach the `.ics` file directly without burning LLM tokens.
+    """
+    ics = export_trip_ics(trip_id)
+    if not ics.startswith("BEGIN:VCALENDAR"):
+        return ics
+    export_dir = settings.resolved_database_path.parent / "exports"
+    export_dir.mkdir(parents=True, exist_ok=True)
+    out_path = export_dir / f"minitrip_trip_{int(trip_id)}.ics"
+    raw_bytes = ics.encode("utf-8")
+    out_path.write_bytes(raw_bytes)
+    return json.dumps(
+        {
+            "status": "ok",
+            "trip_id": trip_id,
+            "ics_path": str(out_path),
+            "ics_bytes": len(raw_bytes),
+            "message": "已生成标准 .ics 日历文件，可直接作为附件发给用户一键导入手机原生系统日历。",
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+def apply_trip_offline_sync(trip_id: int | None, sync_payload: str | dict[str, Any]) -> str:
+    """Apply offline mobile PWA edits (`minitrip_sync_v1`) back into SQLite idempotently."""
+    from app.services.snapshot_link import apply_offline_sync_payload
+
+    try:
+        res = apply_offline_sync_payload(trip_id=trip_id, raw_sync=sync_payload)
+    except ValueError as exc:
+        res = {"error": str(exc)}
+    return json.dumps(res, ensure_ascii=False, indent=2)
+
+
+def export_trip_ics(trip_id: int) -> str:
+    """Export trip itinerary & booking deadlines to RFC 5545 `.ics` calendar format."""
+    from app.services.calendar_ics import export_trip_to_ics
+
+    init_db()
+    with SessionLocal() as db:
+        trip = db.scalar(
+            select(Trip)
+            .options(selectinload(Trip.days), selectinload(Trip.price_watches))
+            .where(Trip.id == trip_id)
+        )
+        if not trip:
+            return json.dumps({"error": f"Trip {trip_id} not found"}, ensure_ascii=False)
+        try:
+            return export_trip_to_ics(trip)
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+
+
 def export_trip_share_bundle(trip_id: int, include_watches: bool = True, include_expenses: bool = False) -> str:
     init_db()
     with SessionLocal() as db:
@@ -1253,70 +1591,142 @@ def import_trip_share_bundle(bundle_json: str, title_override: str = "") -> str:
         return json.dumps({"error": "不是标准的 MiniTrip 行程分享包 (minitrip_share_v1)"}, ensure_ascii=False)
 
     t_info = data["trip"]
+    if not isinstance(t_info, dict):
+        return json.dumps({"error": "分享包 trip 字段格式无效"}, ensure_ascii=False)
+    raw_share_budget = t_info.get("total_budget")
+    try:
+        safe_share_budget = (
+            _validate_non_negative_budget(raw_share_budget)
+            if raw_share_budget is not None
+            else 0.0
+        )
+    except (TypeError, ValueError) as exc:
+        return json.dumps({"error": f"分享包总预算无效: {exc}"}, ensure_ascii=False)
+
+    days_list = data.get("days") or []
+    watches_list = data.get("watches") or []
+    if not isinstance(days_list, list) or not isinstance(watches_list, list):
+        return json.dumps({"error": "分享包 days 或 watches 格式无效"}, ensure_ascii=False)
+
+    from app.mcp_schemas import sanitize_watch_extra_params
+    from app.services.url_guard import UnsafeUrlError, validate_url_scheme_only
+
+    clean_map_url: str | None = None
+    if t_info.get("map_url"):
+        try:
+            clean_map_url = validate_url_scheme_only(str(t_info["map_url"]))
+        except UnsafeUrlError as exc:
+            return json.dumps({"error": f"分享包地图链接无效: {exc}"}, ensure_ascii=False)
+
+    validated_days: list[dict[str, Any]] = []
+    for idx, d in enumerate(days_list, start=1):
+        if not isinstance(d, dict):
+            return json.dumps({"error": f"分享包 days[{idx - 1}] 格式无效"}, ensure_ascii=False)
+        raw_dn = d.get("day_number")
+        try:
+            if isinstance(raw_dn, bool):
+                raise ValueError("day_number 不能为布尔值")
+            dn = int(raw_dn) if raw_dn is not None else idx
+            if dn < 1 or dn > 365:
+                raise ValueError("day_number 超出合理范围")
+        except (TypeError, ValueError, OverflowError) as exc:
+            return json.dumps({"error": f"分享包 days[{idx - 1}].day_number 无效: {exc}"}, ensure_ascii=False)
+        d_map_url: str | None = None
+        if d.get("map_url"):
+            try:
+                d_map_url = validate_url_scheme_only(str(d["map_url"]))
+            except UnsafeUrlError as exc:
+                return json.dumps({"error": f"分享包 days[{idx - 1}].map_url 无效: {exc}"}, ensure_ascii=False)
+        validated_days.append(
+            {
+                "day_number": dn,
+                "date_str": str(d.get("date_str"))[:20] if d.get("date_str") else None,
+                "title": str(d.get("title") or f"Day {idx}")[:200],
+                "summary": str(d.get("summary") or "")[:500],
+                "content_md": str(d.get("content_md") or "")[:100_000],
+                "map_provider": str(d.get("map_provider"))[:20] if d.get("map_provider") else None,
+                "map_url": d_map_url,
+            }
+        )
+
+    validated_watches: list[dict[str, Any]] = []
+    for idx, w in enumerate(watches_list):
+        if not isinstance(w, dict):
+            return json.dumps({"error": f"分享包 watches[{idx}] 格式无效"}, ensure_ascii=False)
+        w_url: str | None = None
+        if w.get("target_url"):
+            try:
+                w_url = validate_url_scheme_only(str(w["target_url"]))
+            except UnsafeUrlError as exc:
+                return json.dumps({"error": f"分享包 watches[{idx}].target_url 无效: {exc}"}, ensure_ascii=False)
+        try:
+            w_tp = _validate_positive_watch_float(w.get("target_price"), f"watches[{idx}].target_price")
+            raw_iv = w.get("interval_minutes")
+            if isinstance(raw_iv, bool):
+                raise ValueError("interval_minutes 不能为布尔值")
+            w_iv = max(15, min(10080, int(raw_iv) if raw_iv is not None else 240))
+            raw_ex = w.get("extra_params")
+            if isinstance(raw_ex, dict) and "last_platform_quotes" in raw_ex:
+                raw_ex = {k: v for k, v in raw_ex.items() if k != "last_platform_quotes"}
+            w_extra = sanitize_watch_extra_params(raw_ex) or {}
+        except (TypeError, ValueError, OverflowError) as exc:
+            return json.dumps({"error": f"分享包 watches[{idx}] 参数无效: {exc}"}, ensure_ascii=False)
+        validated_watches.append(
+            {
+                "day_number": w.get("day_number") if isinstance(w.get("day_number"), int) and not isinstance(w.get("day_number"), bool) else None,
+                "category": str(w.get("category") or "hotel")[:30],
+                "watch_mode": str(w.get("watch_mode") or "price")[:20],
+                "provider": str(w.get("provider") or "generic_web")[:50],
+                "name": str(w.get("name") or "分享的监控项")[:200],
+                "city_or_route": str(w.get("city_or_route") or "")[:200],
+                "check_in": str(w.get("check_in"))[:20] if w.get("check_in") else None,
+                "check_out": str(w.get("check_out"))[:20] if w.get("check_out") else None,
+                "room_or_cabin": str(w.get("room_or_cabin") or "")[:120],
+                "target_url": w_url,
+                "selector_hint": str(w.get("selector_hint"))[:300] if w.get("selector_hint") else None,
+                "watch_keyword": str(w.get("watch_keyword") or "")[:240],
+                "trigger_when": str(w.get("trigger_when") or "disappears")[:20],
+                "extra_params": w_extra,
+                "currency": str(w.get("currency") or ""),
+                "target_price": w_tp,
+                "interval_minutes": w_iv,
+            }
+        )
+
     with SessionLocal() as db:
         trip = Trip(
-            title=title_override.strip() or str(t_info.get("title") or "好友分享的行程"),
-            destination=str(t_info.get("destination") or ""),
-            start_date=t_info.get("start_date") or None,
-            end_date=t_info.get("end_date") or None,
+            title=(title_override.strip() or str(t_info.get("title") or "好友分享的行程"))[:200],
+            destination=str(t_info.get("destination") or "")[:120],
+            start_date=str(t_info.get("start_date"))[:20] if t_info.get("start_date") else None,
+            end_date=str(t_info.get("end_date"))[:20] if t_info.get("end_date") else None,
             base_currency=normalize_currency_code(str(t_info.get("base_currency") or "CNY"), fallback="CNY") or "CNY",
             local_currency=normalize_currency_code(t_info.get("local_currency")) if t_info.get("local_currency") else None,
-            total_budget=float(t_info.get("total_budget") or 0.0),
-            summary_md=str(t_info.get("summary_md") or ""),
-            map_provider=str(t_info.get("map_provider") or "google"),
-            map_url=t_info.get("map_url") or None,
+            total_budget=safe_share_budget,
+            summary_md=str(t_info.get("summary_md") or "")[:2000],
+            map_provider=str(t_info.get("map_provider") or "google")[:20],
+            map_url=clean_map_url,
             members=["我"],
         )
         db.add(trip)
         db.flush()
 
-        days_list = data.get("days") or []
-        for idx, d in enumerate(days_list, start=1):
-            db.add(
-                TripDay(
-                    trip_id=trip.id,
-                    day_number=int(d.get("day_number") or idx),
-                    date_str=d.get("date_str") or None,
-                    title=str(d.get("title") or f"Day {idx}"),
-                    summary=str(d.get("summary") or ""),
-                    content_md=str(d.get("content_md") or ""),
-                    map_provider=d.get("map_provider") or None,
-                    map_url=d.get("map_url") or None,
-                )
-            )
+        for vd in validated_days:
+            db.add(TripDay(trip_id=trip.id, **vd))
 
-        watches_list = data.get("watches") or []
-        for w in watches_list:
-            db.add(
-                PriceWatch(
-                    trip_id=trip.id,
-                    day_number=w.get("day_number"),
-                    category=str(w.get("category") or "hotel"),
-                    watch_mode=str(w.get("watch_mode") or "price"),
-                    provider=str(w.get("provider") or "generic_web"),
-                    name=str(w.get("name") or "分享的监控项"),
-                    city_or_route=str(w.get("city_or_route") or ""),
-                    check_in=w.get("check_in") or None,
-                    check_out=w.get("check_out") or None,
-                    room_or_cabin=str(w.get("room_or_cabin") or ""),
-                    target_url=w.get("target_url") or None,
-                    selector_hint=w.get("selector_hint") or None,
-                    watch_keyword=str(w.get("watch_keyword") or ""),
-                    trigger_when=str(w.get("trigger_when") or "disappears"),
-                    extra_params=dict(w.get("extra_params") or {}),
-                    currency=normalize_currency_code(str(w.get("currency") or trip.base_currency), fallback=trip.base_currency) or trip.base_currency,
-                    target_price=w.get("target_price"),
-                    interval_minutes=max(15, int(w.get("interval_minutes") or 240)),
-                )
+        for vw in validated_watches:
+            vw_curr = (
+                normalize_currency_code(vw.pop("currency") or trip.base_currency, fallback=trip.base_currency)
+                or trip.base_currency
             )
+            db.add(PriceWatch(trip_id=trip.id, currency=vw_curr, **vw))
 
         db.commit()
         return json.dumps(
             {
                 "trip_id": trip.id,
                 "title": trip.title,
-                "imported_days": len(days_list),
-                "imported_watches": len(watches_list),
+                "imported_days": len(validated_days),
+                "imported_watches": len(validated_watches),
                 "message": "好友分享的行程已完整导入到 MiniTrip",
             },
             ensure_ascii=False,
@@ -1358,7 +1768,7 @@ def add_notification_channel(
 
 
 def get_style_guide() -> str:
-    return AGENT_GUIDE_TEXT
+    return _load_agent_guide_text()
 
 
 # ==============================================================================
@@ -1426,6 +1836,20 @@ def _register_app_only_tools(server: _BaseMCPServer) -> None:
         snap["last_action"] = json.loads(raw)
         return _ui_result(raw, snap)
 
+    @server.tool(name="app_get_offline_link", meta=APP_ONLY_META)
+    def _app_get_offline_link(trip_id: int, emit_html_card: bool = False) -> CallToolResult:
+        """On-demand generator for the `#s=v1.` offline PWA link (keeps routine workspace snapshots lean)."""
+        from app.services.snapshot_link import build_offline_pwa_link
+
+        try:
+            res = build_offline_pwa_link(trip_id=trip_id, emit_html_card=emit_html_card, cache_only_fx=True)
+        except ValueError as exc:
+            res = {"error": str(exc)}
+        return CallToolResult(
+            content=[TextContent(type="text", text=json.dumps(res, ensure_ascii=False))],
+            structuredContent=res,
+        )
+
 
 def _register_compact_tools(server: _BaseMCPServer, bricks_cfg: dict[str, Any]) -> list[str]:
     """Register at most 7 compact, high-semantic model-visible tools dynamically filtered by
@@ -1467,63 +1891,159 @@ def _register_compact_tools(server: _BaseMCPServer, bricks_cfg: dict[str, Any]) 
         trip_id: int | None = None,
         data: dict[str, Any] | None = None,
     ) -> CallToolResult:
-        """Trip lifecycle & sharing. action: list | create | get | delete | update_budget | export_md | import_md | export_share | import_share. Pass fields in `data` (e.g. title, destination, base_currency, local_currency, members, total_budget, markdown, bundle_json)."""
-        d = data or {}
+        """Trip lifecycle, sharing & zero-server offline links. action: list | create | get | delete | update_budget | export_md | import_md | export_share | import_share | offline_link | apply_offline_sync | export_ics. Pass fields in `data` (e.g. title, destination, base_currency, local_currency, members, total_budget, markdown, bundle_json, base_url, sync_payload)."""
+        d = data if isinstance(data, dict) else {}
         act = (action or "list").strip().lower()
-        target_tid = trip_id or d.get("trip_id")
+        # Security: for `apply_offline_sync`, require explicit `trip_id` (never let pasted payload choose target trip)
+        if act in ("apply_offline_sync", "apply_sync"):
+            raw_tid = trip_id
+        else:
+            raw_tid = trip_id if trip_id is not None else d.get("trip_id")
+        target_tid: int | None = None
+        if raw_tid is not None and not isinstance(raw_tid, bool):
+            try:
+                parsed_tid = int(raw_tid)
+                if parsed_tid >= 1:
+                    target_tid = parsed_tid
+            except (TypeError, ValueError, OverflowError):
+                target_tid = None
 
         if act == "list":
             raw = list_trips()
         elif act == "create":
-            raw = create_trip(
-                title=str(d.get("title") or "新行程"),
-                destination=str(d.get("destination") or ""),
-                start_date=str(d.get("start_date") or ""),
-                end_date=str(d.get("end_date") or ""),
-                base_currency=str(d.get("base_currency") or "CNY"),
-                local_currency=str(d.get("local_currency") or ""),
-                total_budget=float(d.get("total_budget") or 0.0),
-                members=d.get("members"),
-                map_url=str(d.get("map_url") or ""),
-            )
-            target_tid = json.loads(raw).get("id")
+            args, err = _validate_mcp_args(TripCreateArgs, d)
+            if err or args is None:
+                raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+            else:
+                raw = create_trip(
+                    title=args.title,
+                    destination=args.destination,
+                    start_date=args.start_date,
+                    end_date=args.end_date,
+                    base_currency=args.base_currency,
+                    local_currency=args.local_currency,
+                    total_budget=args.total_budget,
+                    members=args.members,
+                    map_url=args.map_url,
+                )
+                target_tid = json.loads(raw).get("id")
         elif act == "get" and target_tid:
-            raw = get_trip_itinerary(int(target_tid), day_number=d.get("day_number"))
+            args, err = _validate_mcp_args(TripGetArgs, d)
+            if err or args is None:
+                raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+            else:
+                raw = get_trip_itinerary(target_tid, day_number=args.day_number)
         elif act == "delete" and target_tid:
-            raw = delete_trip(int(target_tid))
+            raw = delete_trip(target_tid)
             target_tid = None
         elif act in ("update_budget", "update_budget_members") and target_tid:
-            raw = update_trip_budget_and_members(
-                trip_id=int(target_tid),
-                total_budget=d.get("total_budget"),
-                base_currency=d.get("base_currency"),
-                local_currency=d.get("local_currency"),
-                members=d.get("members"),
-            )
+            args, err = _validate_mcp_args(TripUpdateBudgetArgs, d)
+            if err or args is None:
+                raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+            else:
+                raw = update_trip_budget_and_members(
+                    trip_id=target_tid,
+                    total_budget=args.total_budget,
+                    base_currency=args.base_currency,
+                    local_currency=args.local_currency,
+                    members=args.members,
+                )
         elif act == "export_md" and target_tid:
-            raw = export_verbatim_markdown(int(target_tid))
+            raw = export_verbatim_markdown(target_tid)
         elif act == "import_md" and target_tid:
-            raw = import_markdown_itinerary(
-                trip_id=int(target_tid),
-                markdown=str(d.get("markdown") or ""),
-                replace_existing_days=bool(d.get("replace_existing_days", False)),
-            )
+            args, err = _validate_mcp_args(TripImportMdArgs, d)
+            if err or args is None:
+                raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+            else:
+                raw = import_markdown_itinerary(
+                    trip_id=target_tid,
+                    markdown=args.markdown,
+                    replace_existing_days=args.replace_existing_days,
+                )
         elif act == "export_share" and target_tid:
-            raw = export_trip_share_bundle(
-                trip_id=int(target_tid),
-                include_watches=bool(d.get("include_watches", True)),
-                include_expenses=bool(d.get("include_expenses", False)),
-            )
+            args, err = _validate_mcp_args(TripExportShareArgs, d)
+            if err or args is None:
+                raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+            else:
+                raw = export_trip_share_bundle(
+                    trip_id=target_tid,
+                    include_watches=args.include_watches,
+                    include_expenses=args.include_expenses,
+                )
         elif act == "import_share":
-            raw = import_trip_share_bundle(
-                bundle_json=str(d.get("bundle_json") or ""),
-                title_override=str(d.get("title_override") or ""),
-            )
-            target_tid = json.loads(raw).get("trip_id")
+            args, err = _validate_mcp_args(TripImportShareArgs, d)
+            if err or args is None:
+                raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+            else:
+                raw = import_trip_share_bundle(
+                    bundle_json=args.bundle_json,
+                    title_override=args.title_override,
+                )
+                target_tid = json.loads(raw).get("trip_id")
+        elif act == "offline_link" and target_tid:
+            args, err = _validate_mcp_args(TripOfflineLinkArgs, d)
+            if err or args is None:
+                raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+            else:
+                raw = generate_trip_offline_link(
+                    trip_id=target_tid,
+                    base_url=args.base_url,
+                    include_watches=args.include_watches,
+                    include_expenses=args.include_expenses,
+                    emit_html_card=args.emit_html_card,
+                    emit_snapshot_file=args.emit_snapshot_file,
+                    omit_inline_url=args.omit_inline_url,
+                )
+        elif act in ("export_snapshot", "export_offline_bundle") and target_tid:
+            args, err = _validate_mcp_args(TripOfflineLinkArgs, d)
+            if err or args is None:
+                raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+            else:
+                raw = generate_trip_offline_link(
+                    trip_id=target_tid,
+                    base_url=args.base_url,
+                    include_watches=args.include_watches,
+                    include_expenses=args.include_expenses,
+                    emit_html_card=args.emit_html_card,
+                    emit_snapshot_file=True,
+                    omit_inline_url=True,
+                )
+        elif act in ("apply_offline_sync", "apply_sync"):
+            if not target_tid:
+                raw = json.dumps(
+                    {"error": "apply_offline_sync 必须显式传入目标 trip_id 参数，禁止由粘贴内容自行决定写入目标"},
+                    ensure_ascii=False,
+                )
+            else:
+                sync_input = d if "sync_payload" in d else {"sync_payload": d}
+                args, err = _validate_mcp_args(TripApplyOfflineSyncArgs, sync_input)
+                if err or args is None:
+                    raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+                else:
+                    raw = apply_trip_offline_sync(
+                        trip_id=target_tid,
+                        sync_payload=args.sync_payload,
+                    )
+        elif act == "export_ics" and target_tid:
+            args, err = _validate_mcp_args(TripExportIcsArgs, d)
+            if err or args is None:
+                raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+            elif args.write_file:
+                raw = export_trip_ics_file(target_tid)
+            else:
+                raw = export_trip_ics(target_tid)
         else:
             raw = json.dumps({"error": f"Unknown action or missing trip_id: {action}"}, ensure_ascii=False)
 
-        snap = build_workspace_snapshot(trip_id=int(target_tid) if target_tid else None, view="itinerary", surface_hint="inline_trip")
+        if act in ("offline_link", "export_snapshot", "export_offline_bundle", "export_ics", "export_md", "export_share"):
+            return CallToolResult(content=[TextContent(type="text", text=raw)])
+
+        snap = build_workspace_snapshot(
+            trip_id=int(target_tid) if target_tid else None,
+            view="itinerary",
+            surface_hint="inline_trip",
+            include_receipt_thumbs=False,
+        )
         return _ui_result(raw, snap)
 
     registered.append("trip")
@@ -1536,38 +2056,63 @@ def _register_compact_tools(server: _BaseMCPServer, bricks_cfg: dict[str, Any]) 
             data: dict[str, Any] | None = None,
         ) -> CallToolResult:
             """Daily itinerary & map links. action: upsert_day | mark_completed | reorder | delete_day | set_map. Fields in `data`: day_number, title, content_md, date_str, map_url, map_provider, completed, ordered_day_ids."""
-            d = data or {}
+            d = data if isinstance(data, dict) else {}
             act = (action or "").strip().lower()
             if act == "upsert_day":
-                raw = upsert_day_itinerary(
-                    trip_id=trip_id,
-                    day_number=int(d.get("day_number") or 1),
-                    title=str(d.get("title") or f"Day {d.get('day_number') or 1}"),
-                    content_md=str(d.get("content_md") or ""),
-                    date_str=str(d.get("date_str") or ""),
-                    map_url=str(d.get("map_url") or ""),
-                )
+                args, err = _validate_mcp_args(ItineraryUpsertDayArgs, d)
+                if err or args is None:
+                    raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+                else:
+                    raw = upsert_day_itinerary(
+                        trip_id=trip_id,
+                        day_number=args.day_number,
+                        title=args.title or f"Day {args.day_number}",
+                        content_md=args.content_md,
+                        date_str=args.date_str,
+                        map_url=args.map_url,
+                    )
             elif act == "mark_completed":
-                raw = mark_day_completed(
-                    trip_id=trip_id,
-                    day_number=int(d.get("day_number") or 1),
-                    completed=bool(d.get("completed", True)),
-                )
+                args, err = _validate_mcp_args(ItineraryMarkCompletedArgs, d)
+                if err or args is None:
+                    raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+                else:
+                    raw = mark_day_completed(
+                        trip_id=trip_id,
+                        day_number=args.day_number,
+                        completed=args.completed,
+                    )
             elif act == "reorder":
-                raw = reorder_days(trip_id=trip_id, ordered_day_ids=list(d.get("ordered_day_ids") or []))
+                args, err = _validate_mcp_args(ItineraryReorderArgs, d)
+                if err or args is None:
+                    raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+                else:
+                    raw = reorder_days(trip_id=trip_id, ordered_day_ids=args.ordered_day_ids)
             elif act == "delete_day":
-                raw = delete_day(trip_id=trip_id, day_number=int(d.get("day_number") or 1))
+                args, err = _validate_mcp_args(ItineraryDeleteDayArgs, d)
+                if err or args is None:
+                    raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+                else:
+                    raw = delete_day(trip_id=trip_id, day_number=args.day_number)
             elif act == "set_map":
-                raw = set_map_link(
-                    trip_id=trip_id,
-                    map_url=str(d.get("map_url") or ""),
-                    map_provider=str(d.get("map_provider") or ""),
-                    day_number=d.get("day_number"),
-                )
+                args, err = _validate_mcp_args(ItinerarySetMapArgs, d)
+                if err or args is None:
+                    raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+                else:
+                    raw = set_map_link(
+                        trip_id=trip_id,
+                        map_url=args.map_url,
+                        map_provider=args.map_provider,
+                        day_number=args.day_number,
+                    )
             else:
                 raw = json.dumps({"error": f"Unknown itinerary action: {action}"}, ensure_ascii=False)
 
-            snap = build_workspace_snapshot(trip_id=trip_id, view="itinerary", surface_hint="inline_trip")
+            snap = build_workspace_snapshot(
+                trip_id=trip_id,
+                view="itinerary",
+                surface_hint="inline_trip",
+                include_receipt_thumbs=False,
+            )
             return _ui_result(raw, snap)
 
         registered.append("itinerary")
@@ -1580,91 +2125,125 @@ def _register_compact_tools(server: _BaseMCPServer, bricks_cfg: dict[str, Any]) 
             watch_id: int | None = None,
             data: dict[str, Any] | None = None,
         ) -> CallToolResult:
-            """Multi-OTA hotel/flight/slot monitor & booking deep-links. action: add_price | update | add_availability | check_now | summary | pending_updates | poll_due | booking_link. Pass fields & hidden filters in `data` (name, category, check_in, check_out, currency, target_price, sources, platforms, adults, children, rooms, breakfast, free_cancellation, room_keyword, price_mode, seat, max_stops, exclude_basic_economy, checked_bags, airlines, active_until, clear_filter_keys, force, url, platform)."""
-            d = data or {}
+            """Multi-OTA hotel/flight/slot monitor, host-browser verification & booking deep-links. action: add_price | update | add_availability | check_now | summary | pending_updates | poll_due | booking_link | record_verified_quote | verification_brief. Pass fields & hidden filters in `data` (name, category, check_in, check_out, currency, target_price, sources, platforms, adults, children, rooms, breakfast, free_cancellation, room_keyword, price_mode, seat, max_stops, exclude_basic_economy, checked_bags, airlines, active_until, clear_filter_keys, force, url, platform, price, room_name, has_breakfast, tax_included, verified_by, notify)."""
+            d = data if isinstance(data, dict) else {}
             act = (action or "summary").strip().lower()
-            tid = trip_id or d.get("trip_id")
-            wid = watch_id or d.get("watch_id")
+            raw_tid = trip_id if trip_id is not None else d.get("trip_id")
+            raw_wid = watch_id if watch_id is not None else d.get("watch_id")
+            tid: int | None = None
+            wid: int | None = None
+            if raw_tid is not None and not isinstance(raw_tid, bool):
+                try:
+                    tid = int(raw_tid) if int(raw_tid) >= 1 else None
+                except (TypeError, ValueError, OverflowError):
+                    tid = None
+            if raw_wid is not None and not isinstance(raw_wid, bool):
+                try:
+                    wid = int(raw_wid) if int(raw_wid) >= 1 else None
+                except (TypeError, ValueError, OverflowError):
+                    wid = None
 
             if act in ("add_price", "add") and tid:
-                allowed = {
-                    k: v
-                    for k, v in d.items()
-                    if k
-                    in {
-                        "name", "category", "provider", "city_or_route", "check_in", "check_out",
-                        "room_or_cabin", "target_url", "selector_hint", "currency", "target_price",
-                        "drop_percent_threshold", "bug_deal_percent_threshold", "day_number",
-                        "interval_minutes", "adults", "children", "children_ages", "rooms",
-                        "breakfast", "free_cancellation", "room_keyword", "price_mode", "infants",
-                        "seat", "max_stops", "exclude_basic_economy", "carry_on_bags", "checked_bags",
-                        "airlines", "airlines_exclude", "departure_time_window", "max_duration_minutes",
-                        "sources", "platforms", "active_until", "extra_params",
-                    }
-                }
-                raw = add_price_watch(trip_id=int(tid), **allowed)
-                wid = json.loads(raw).get("id")
+                args, err = _validate_mcp_args(WatchAddPriceArgs, d)
+                if err or args is None:
+                    raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+                else:
+                    raw = add_price_watch(trip_id=tid, **args.model_dump())
+                    wid = json.loads(raw).get("id")
             elif act == "update" and wid:
-                allowed = {
-                    k: v
-                    for k, v in d.items()
-                    if k
-                    in {
-                        "name", "city_or_route", "check_in", "check_out", "room_or_cabin", "target_url",
-                        "selector_hint", "currency", "target_price", "drop_percent_threshold",
-                        "bug_deal_percent_threshold", "interval_minutes", "is_active", "adults",
-                        "children", "children_ages", "rooms", "breakfast", "free_cancellation",
-                        "room_keyword", "price_mode", "infants", "seat", "max_stops",
-                        "exclude_basic_economy", "carry_on_bags", "checked_bags", "airlines",
-                        "airlines_exclude", "departure_time_window", "max_duration_minutes",
-                        "sources", "platforms", "active_until", "extra_params_patch", "clear_filter_keys",
-                    }
-                }
-                raw = update_price_watch(watch_id=int(wid), **allowed)
+                args, err = _validate_mcp_args(WatchUpdateArgs, d)
+                if err or args is None:
+                    raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+                else:
+                    raw = update_price_watch(watch_id=wid, **args.model_dump(exclude_unset=True))
             elif act in ("add_availability", "availability") and tid:
-                raw = add_availability_watch(
-                    trip_id=int(tid),
-                    name=str(d.get("name") or "放位监控"),
-                    target_url=str(d.get("target_url") or ""),
-                    category=str(d.get("category") or "dining"),
-                    watch_keyword=str(d.get("watch_keyword") or "满席,Sold Out,售罄"),
-                    trigger_when=str(d.get("trigger_when") or "disappears"),
-                    selector_hint=str(d.get("selector_hint") or ""),
-                    check_in=str(d.get("check_in") or ""),
-                    day_number=d.get("day_number"),
-                    interval_minutes=int(d.get("interval_minutes") or 60),
-                    provider=str(d.get("provider") or "web_availability"),
-                )
+                args, err = _validate_mcp_args(WatchAddAvailabilityArgs, d)
+                if err or args is None:
+                    raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+                else:
+                    raw = add_availability_watch(trip_id=tid, **args.model_dump())
             elif act in ("check_now", "check") and wid:
-                raw = await check_price_watch_now(int(wid))
+                raw = await check_price_watch_now(wid)
                 if not tid:
                     with SessionLocal() as db:
-                        w = db.get(PriceWatch, int(wid))
+                        w = db.get(PriceWatch, wid)
                         tid = w.trip_id if w else None
             elif act == "summary" and tid:
-                raw = get_price_radar_summary(int(tid))
+                raw = get_price_radar_summary(tid)
             elif act == "pending_updates":
-                raw = get_pending_price_updates(mark_read=bool(d.get("mark_read", True)))
+                args, err = _validate_mcp_args(WatchPendingUpdatesArgs, d)
+                if err or args is None:
+                    raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+                else:
+                    raw = get_pending_price_updates(mark_read=args.mark_read)
             elif act == "poll_due":
-                batch = await poll_due_watches_once(
-                    trip_id=int(tid) if tid else None,
-                    force=bool(d.get("force", False)),
-                )
-                raw = json.dumps(batch, ensure_ascii=False, indent=2)
+                args, err = _validate_mcp_args(WatchPollDueArgs, d)
+                if err or args is None:
+                    raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+                else:
+                    from app.services.scheduler import poll_due_watches_once
+
+                    batch = await poll_due_watches_once(
+                        trip_id=tid,
+                        force=args.force,
+                    )
+                    raw = json.dumps(batch, ensure_ascii=False, indent=2)
             elif act == "booking_link":
-                raw = generate_booking_link(
-                    url=str(d.get("url") or ""),
-                    platform=str(d.get("platform") or ""),
-                    source=str(d.get("source") or "agent"),
-                )
+                args, err = _validate_mcp_args(WatchBookingLinkArgs, d)
+                if err or args is None:
+                    raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+                else:
+                    raw = generate_booking_link(
+                        url=args.url,
+                        platform=args.platform,
+                        source=args.source,
+                    )
+            elif act in ("record_verified_quote", "record_quote") and wid:
+                args, err = _validate_mcp_args(WatchRecordVerifiedQuoteArgs, d)
+                if err or args is None:
+                    raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+                else:
+                    raw = await record_watch_verified_quote(
+                        watch_id=wid,
+                        price=args.price,
+                        currency=args.currency,
+                        platform=args.platform,
+                        platform_code=args.platform_code,
+                        source_url=args.resolved_source_url,
+                        room_name=args.room_name,
+                        has_breakfast=args.has_breakfast,
+                        free_cancellation=args.free_cancellation,
+                        tax_included=args.tax_included,
+                        note=args.note,
+                        verified_by=args.verified_by,
+                        notify=args.notify,
+                        is_available=args.is_available,
+                        state_text=args.state_text,
+                    )
+                if not tid:
+                    with SessionLocal() as db:
+                        w = db.get(PriceWatch, wid)
+                        tid = w.trip_id if w else None
+            elif act in ("verification_brief", "verify_brief") and wid:
+                raw = get_watch_verification_brief(wid)
+                if not tid:
+                    with SessionLocal() as db:
+                        w = db.get(PriceWatch, wid)
+                        tid = w.trip_id if w else None
             else:
                 raw = json.dumps({"error": f"Unknown watch action or missing id: {action}"}, ensure_ascii=False)
+
+            if act in ("poll_due", "pending_updates", "verification_brief", "verify_brief", "booking_link"):
+                # Pure headless/background watch actions skip building the full workspace UI snapshot
+                # to eliminate wasted DB queries & response tokens on mobile/cloud agents.
+                return CallToolResult(content=[TextContent(type="text", text=raw)])
 
             snap = build_workspace_snapshot(
                 trip_id=int(tid) if tid else None,
                 view="monitor",
                 highlight_watch_id=int(wid) if wid else None,
                 surface_hint="inline_monitor",
+                include_receipt_thumbs=False,
             )
             return _ui_result(raw, snap)
 
@@ -1674,100 +2253,191 @@ def _register_compact_tools(server: _BaseMCPServer, bricks_cfg: dict[str, Any]) 
         @server.tool(name="ledger", title="Multi-Currency Ledger & Receipts", meta=INLINE_UI_META)
         def _ledger(
             action: str,
-            trip_id: int,
+            trip_id: int | None = None,
             data: dict[str, Any] | None = None,
         ) -> CallToolResult:
-            """Expenses, AA settlement & receipt OCR inbox. action: add_expense | update_expense | list_receipts | convert_receipt. Fields in `data`: title, amount, currency (any 3-letter ISO), category, day_number, paid_by, split_between, is_booked, notes, expense_id, receipt_id, ai_summary."""
-            d = data or {}
+            """Expenses, AA settlement & cloud-ready receipt OCR inbox. action: add_expense | update_expense | list_receipts | get_receipt | convert_receipt. Use `get_receipt` (with `trip_id` and `data={"receipt_id": <id>}`) or `list_receipts` (`include_images=true`) to receive standard MCP ImageContent for remote/cloud Vision OCR."""
+            d = data if isinstance(data, dict) else {}
             act = (action or "list_receipts").strip().lower()
+            raw_tid = trip_id if trip_id is not None else d.get("trip_id")
+            tid: int | None = None
+            if raw_tid is not None and not isinstance(raw_tid, bool):
+                try:
+                    tid = int(raw_tid) if int(raw_tid) >= 1 else None
+                except (TypeError, ValueError, OverflowError):
+                    tid = None
+
+            extra_contents: list[Any] = []
             if act in ("add_expense", "add"):
-                raw = add_expense(
-                    trip_id=trip_id,
-                    title=str(d.get("title") or "未命名消费"),
-                    amount=float(d.get("amount") or 0.0),
-                    currency=str(d.get("currency") or "CNY"),
-                    category=str(d.get("category") or "other"),
-                    day_number=d.get("day_number"),
-                    paid_by=str(d.get("paid_by") or "我"),
-                    split_between=d.get("split_between"),
-                    is_booked=bool(d.get("is_booked", False)),
-                    notes=str(d.get("notes") or ""),
-                )
+                if not tid:
+                    raw = json.dumps({"error": "Missing trip_id"}, ensure_ascii=False)
+                else:
+                    args, err = _validate_mcp_args(LedgerAddExpenseArgs, d)
+                    if err or args is None:
+                        raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+                    else:
+                        raw = add_expense(
+                            trip_id=tid,
+                            title=args.title,
+                            amount=args.amount,
+                            currency=args.currency,
+                            category=args.category,
+                            day_number=args.day_number,
+                            paid_by=args.paid_by,
+                            split_between=args.split_between,
+                            split_shares=args.split_shares,
+                            is_booked=args.is_booked,
+                            notes=args.notes,
+                        )
             elif act == "update_expense":
-                raw = update_expense(
-                    trip_id=trip_id,
-                    expense_id=int(d.get("expense_id") or 0),
-                    title=d.get("title"),
-                    amount=d.get("amount"),
-                    currency=d.get("currency"),
-                    category=d.get("category"),
-                    day_number=d.get("day_number"),
-                    paid_by=d.get("paid_by"),
-                    split_between=d.get("split_between"),
-                    is_booked=d.get("is_booked"),
-                    notes=d.get("notes"),
-                )
+                if not tid:
+                    raw = json.dumps({"error": "Missing trip_id"}, ensure_ascii=False)
+                else:
+                    args, err = _validate_mcp_args(LedgerUpdateExpenseArgs, d)
+                    if err or args is None:
+                        raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+                    else:
+                        raw = update_expense(
+                            trip_id=tid,
+                            expense_id=args.expense_id,
+                            title=args.title,
+                            amount=args.amount,
+                            currency=args.currency,
+                            category=args.category,
+                            day_number=args.day_number,
+                            paid_by=args.paid_by,
+                            split_between=args.split_between,
+                            split_shares=args.split_shares,
+                            is_booked=args.is_booked,
+                            notes=args.notes,
+                        )
             elif act == "list_receipts":
-                raw = list_pending_receipts(trip_id=trip_id)
+                if not tid:
+                    raw = json.dumps({"error": "Missing trip_id"}, ensure_ascii=False)
+                else:
+                    args, err = _validate_mcp_args(LedgerListReceiptsArgs, d)
+                    if err or args is None:
+                        raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+                    else:
+                        raw = list_pending_receipts(trip_id=tid)
+                        if args.include_images:
+                            try:
+                                items = json.loads(raw)
+                                for rec in items[:4]:
+                                    _meta, img_part = get_receipt_image_payload(tid, int(rec["receipt_id"]))
+                                    if img_part is not None:
+                                        extra_contents.append(img_part)
+                            except Exception:
+                                pass
+            elif act in ("get_receipt", "read_receipt"):
+                args, err = _validate_mcp_args(LedgerGetReceiptArgs, d)
+                if err or args is None:
+                    raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+                else:
+                    resolved_tid = tid
+                    if resolved_tid is None:
+                        init_db()
+                        with SessionLocal() as db:
+                            rec_row = db.get(ReceiptPhoto, args.receipt_id)
+                            resolved_tid = rec_row.trip_id if rec_row else None
+                    if not resolved_tid:
+                        raw = json.dumps({"error": f"Receipt {args.receipt_id} not found"}, ensure_ascii=False)
+                    else:
+                        meta, img_part = get_receipt_image_payload(trip_id=resolved_tid, receipt_id=args.receipt_id)
+                        raw = json.dumps(meta, ensure_ascii=False, indent=2)
+                        if img_part is not None:
+                            extra_contents.append(img_part)
+                # Lean return: `get_receipt` already returns ImageContent — skip redundant 8x base64 snapshot bloat!
+                contents: list[Any] = [TextContent(type="text", text=raw), *extra_contents]
+                return CallToolResult(content=contents)
             elif act == "convert_receipt":
-                raw = convert_receipt_to_expense(
-                    trip_id=trip_id,
-                    receipt_id=int(d.get("receipt_id") or 0),
-                    title=str(d.get("title") or "小票消费"),
-                    amount=float(d.get("amount") or 0.0),
-                    currency=str(d.get("currency") or "CNY"),
-                    category=str(d.get("category") or "food"),
-                    day_number=d.get("day_number"),
-                    paid_by=str(d.get("paid_by") or "我"),
-                    split_between=d.get("split_between"),
-                    notes=str(d.get("notes") or ""),
-                    ai_summary=str(d.get("ai_summary") or ""),
-                )
+                if not tid:
+                    raw = json.dumps({"error": "Missing trip_id"}, ensure_ascii=False)
+                else:
+                    args, err = _validate_mcp_args(LedgerConvertReceiptArgs, d)
+                    if err or args is None:
+                        raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+                    else:
+                        raw = convert_receipt_to_expense(
+                            trip_id=tid,
+                            receipt_id=args.receipt_id,
+                            title=args.title,
+                            amount=args.amount,
+                            currency=args.currency,
+                            category=args.category,
+                            day_number=args.day_number,
+                            paid_by=args.paid_by,
+                            split_between=args.split_between,
+                            split_shares=args.split_shares,
+                            is_booked=args.is_booked,
+                            notes=args.notes,
+                            ai_summary=args.ai_summary,
+                        )
             else:
                 raw = json.dumps({"error": f"Unknown ledger action: {action}"}, ensure_ascii=False)
 
-            snap = build_workspace_snapshot(trip_id=trip_id, view="ledger", surface_hint="inline_ledger")
-            return _ui_result(raw, snap)
+            include_thumbs = act in ("list_receipts", "convert_receipt")
+            snap = build_workspace_snapshot(
+                trip_id=tid,
+                view="ledger",
+                surface_hint="inline_ledger",
+                include_receipt_thumbs=include_thumbs,
+            )
+            return _ui_result(raw, snap, extra_contents=extra_contents or None)
 
         registered.append("ledger")
 
     @server.tool(name="session_notify", title="Login Sessions & Push Channels")
     async def _session_notify(action: str, data: dict[str, Any] | None = None) -> str:
         """OTA member session, phone QR pairing & notification setup. action: login_browser (local desktop) | import_cookies (headless VPS) | pair_phone (generate 5-min one-time `#pair=` link for phone) | add_channel (wecom/serverchan/wxpusher/bark/telegram/email)."""
-        d = data or {}
+        d = data if isinstance(data, dict) else {}
         act = (action or "").strip().lower()
         if act == "pair_phone":
             from app.services.auth_pairing import build_phone_pair_payload
 
             return json.dumps(build_phone_pair_payload(), ensure_ascii=False)
         if act == "login_browser":
+            args, err = _validate_mcp_args(SessionLoginBrowserArgs, d)
+            if err or args is None:
+                return err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
             return await open_platform_login_browser(
-                platform_or_url=str(d.get("platform_or_url") or "booking"),
-                wait_seconds=int(d.get("wait_seconds") or 120),
+                platform_or_url=args.platform_or_url,
+                wait_seconds=args.wait_seconds,
             )
         if act == "import_cookies":
+            args, err = _validate_mcp_args(SessionImportCookiesArgs, d)
+            if err or args is None:
+                return err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
             return await import_platform_cookies(
-                cookies_json=str(d.get("cookies_json") or ""),
-                default_domain=str(d.get("default_domain") or ""),
+                cookies_json=args.cookies_json,
+                default_domain=args.default_domain,
             )
         if act == "add_channel":
+            args, err = _validate_mcp_args(SessionAddChannelArgs, d)
+            if err or args is None:
+                return err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
             return add_notification_channel(
-                name=str(d.get("name") or d.get("channel_type") or "通知"),
-                channel_type=str(d.get("channel_type") or "wecom"),
-                credential=str(d.get("credential") or ""),
-                notify_on_drop=bool(d.get("notify_on_drop", True)),
-                notify_on_bug_deal=bool(d.get("notify_on_bug_deal", True)),
-                notify_on_verification=bool(d.get("notify_on_verification", True)),
+                name=args.name or args.channel_type,
+                channel_type=args.channel_type,
+                credential=args.credential,
+                notify_on_drop=args.notify_on_drop,
+                notify_on_bug_deal=args.notify_on_bug_deal,
+                notify_on_verification=args.notify_on_verification,
             )
         return json.dumps({"error": f"Unknown session_notify action: {action}"}, ensure_ascii=False)
 
     registered.append("session_notify")
 
     @server.tool(name="bricks", title="Customize MiniTrip Modules")
-    def _bricks(action: str = "get", patch: dict[str, Any] | None = None) -> str:
-        """Read or update `bricks.json` to enable/disable modules, set default map, or customize labels/icons. action: get | update."""
-        if (action or "get").strip().lower() == "update" and patch is not None:
-            return update_bricks_config(json.dumps(patch, ensure_ascii=False))
+    def _bricks(
+        action: str = "get",
+        patch: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> str:
+        """Read or update `bricks.json` to enable/disable modules, set default map, or customize labels/icons. action: get | update. Pass patch object in `data` (or `patch`)."""
+        effective_patch = patch if patch is not None else data
+        if (action or "get").strip().lower() == "update" and effective_patch is not None:
+            return update_bricks_config(json.dumps(effective_patch, ensure_ascii=False))
         return get_bricks_config()
 
     registered.append("bricks")
@@ -1808,12 +2478,14 @@ def build_mcp_server(
     server = _BaseMCPServer(
         name="MiniTrip",
         instructions=(
-            "MiniTrip 是你的旅行外骨骼组件（支持对话内嵌/侧栏/全屏 MCP App `ui://minitrip/app.html` + 离线 PWA）。"
-            "请先阅读 resource `minitrip://style-guide` 遵循完整引导工作流："
-            "首次装完主动问目的地/天数/人数引导聊攻略；攻略聊得差不多时征求用户同意再排入 MiniTrip（每日日程务必使用 `- [ ]` 复选框格式）；"
-            "写入后顺手整理门票/境外 eSIM/机场快线等恒价刚需直达清单（调用 `watch(action='booking_link')`），"
-            "并用 1 句自然提问确认酒店/机票监控平台（国内优先携程，出境并行多平台）与是否弹窗由本人登录拿会员价（严禁索要明文密码）；"
-            "如检测到 `update_required=true` 的重要版本更新，请第一时间主动提请用户执行 10 秒无损升级（小改动 `optional` 则勿打扰）。"
+            "MiniTrip 是零服务器优先的 Personal Agent 旅行外骨骼（支持全屏 MCP App `ui://minitrip/app.html` + `#s=v1...` 离线口袋 PWA）。"
+            "请先阅读 resource `minitrip://style-guide` 遵循五条铁律与六阶段工作流："
+            "装完仅用只读接口验活，严禁擅自往真实数据库预填任何示例/沙盒/测试行程，立刻主动破冰聊攻略；"
+            "用户确认后再按通用 Markdown 复选框规范排入 MiniTrip（每日日程务必使用 `- [ ]` 复选框）；"
+            "对机场快线/门票/eSIM 等恒价低波动产品不挂长期监控，改为一次性跨平台比价选出客观最低价并调 `watch(action='booking_link')` 推送早订卡片；"
+            "高波动酒店/机票按 1 句提问挂监控，遇会员价或验证码走 L3 `verification_brief` → 只读云浏览器核验（严禁代下单付款）→ `record_verified_quote` 回写；"
+            "出发前发 `trip(action='offline_link')` + `export_ics`，收到离线同步文本走 `apply_offline_sync` 幂等合并；"
+            "检测到 `update_required=true` 时主动提议无损升级（保留 `data/` 与 `.env`）。"
         ),
     )
 
@@ -1838,7 +2510,24 @@ def build_mcp_server(
     return server, model_tools
 
 
-mcp, REGISTERED_MODEL_TOOLS = build_mcp_server()
+_LAZY_MCP_CACHE: tuple[_BaseMCPServer, list[str]] | None = None
+
+
+def get_default_mcp_server() -> tuple[_BaseMCPServer, list[str]]:
+    global _LAZY_MCP_CACHE
+    if _LAZY_MCP_CACHE is None:
+        _LAZY_MCP_CACHE = build_mcp_server()
+    return _LAZY_MCP_CACHE
+
+
+def __getattr__(name: str) -> Any:
+    if name == "mcp":
+        return get_default_mcp_server()[0]
+    if name == "REGISTERED_MODEL_TOOLS":
+        return get_default_mcp_server()[1]
+    if name == "AGENT_GUIDE_TEXT":
+        return _load_agent_guide_text()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def main() -> None:
@@ -1849,7 +2538,7 @@ def main() -> None:
     parser.add_argument("--profile", choices=["compact", "full"], default=None, help="MCP tool profile")
     args = parser.parse_args()
     init_db()
-    active_server = build_mcp_server(profile=args.profile)[0] if args.profile else mcp
+    active_server = build_mcp_server(profile=args.profile)[0] if args.profile else get_default_mcp_server()[0]
     if args.transport == "stdio":
         active_server.run(transport="stdio")
     else:

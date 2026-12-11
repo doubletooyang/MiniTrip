@@ -7,12 +7,33 @@ import sys
 from pathlib import Path
 
 from app.providers.base import BasePriceProvider
-from app.providers.generic_web import GenericWebPriceProvider
-from app.providers.google_flights import GoogleFlightsProvider
-from app.providers.google_hotels import GoogleHotelsProvider
-from app.providers.web_availability import WebAvailabilityProvider
 
 logger = logging.getLogger(__name__)
+
+# Lazy built-in provider registry: only imports heavy dependencies (`fli`, `curl_cffi`, `bs4`)
+# when a specific provider is actually requested, cutting CLI & cold-start time significantly.
+_BUILTIN_SPECS: dict[str, tuple[str, str]] = {
+    "google_flights": ("app.providers.google_flights", "GoogleFlightsProvider"),
+    "google_hotels": ("app.providers.google_hotels", "GoogleHotelsProvider"),
+    "generic_web": ("app.providers.generic_web", "GenericWebPriceProvider"),
+    "web_availability": ("app.providers.web_availability", "WebAvailabilityProvider"),
+}
+
+_PROVIDER_CACHE: dict[str, BasePriceProvider] = {}
+_CUSTOM_LOADED = False
+
+
+def _load_builtin(provider_id: str) -> BasePriceProvider | None:
+    spec = _BUILTIN_SPECS.get(provider_id)
+    if not spec:
+        return None
+    if provider_id in _PROVIDER_CACHE:
+        return _PROVIDER_CACHE[provider_id]
+    mod_name, cls_name = spec
+    mod = importlib.import_module(mod_name)
+    inst = getattr(mod, cls_name)()
+    _PROVIDER_CACHE[provider_id] = inst
+    return inst
 
 
 def _discover_custom_providers() -> list[BasePriceProvider]:
@@ -47,32 +68,46 @@ def _discover_custom_providers() -> list[BasePriceProvider]:
 
 
 def build_registry() -> dict[str, BasePriceProvider]:
-    built_ins: list[BasePriceProvider] = [
-        GoogleFlightsProvider(),
-        GoogleHotelsProvider(),
-        GenericWebPriceProvider(),
-        WebAvailabilityProvider(),
-    ]
-    registry = {p.id: p for p in built_ins}
+    global _CUSTOM_LOADED
+    for pid in _BUILTIN_SPECS:
+        _load_builtin(pid)
     for custom in _discover_custom_providers():
-        registry[custom.id] = custom
-    return registry
-
-
-PROVIDER_REGISTRY: dict[str, BasePriceProvider] = build_registry()
+        _PROVIDER_CACHE[custom.id] = custom
+    _CUSTOM_LOADED = True
+    return dict(_PROVIDER_CACHE)
 
 
 def reload_custom_providers() -> list[dict]:
-    global PROVIDER_REGISTRY
-    PROVIDER_REGISTRY = build_registry()
+    global _CUSTOM_LOADED
+    # Remove old custom entries while keeping built-ins
+    for pid in [k for k in _PROVIDER_CACHE if k not in _BUILTIN_SPECS]:
+        _PROVIDER_CACHE.pop(pid, None)
+    _CUSTOM_LOADED = False
+    build_registry()
     return list_providers()
 
 
 def get_provider(provider_id: str) -> BasePriceProvider:
-    if provider_id not in PROVIDER_REGISTRY:
-        raise KeyError(f"未知的监控插件: {provider_id}")
-    return PROVIDER_REGISTRY[provider_id]
+    if provider_id in _PROVIDER_CACHE:
+        return _PROVIDER_CACHE[provider_id]
+    if provider_id in _BUILTIN_SPECS:
+        inst = _load_builtin(provider_id)
+        if inst is not None:
+            return inst
+    if not _CUSTOM_LOADED:
+        build_registry()
+        if provider_id in _PROVIDER_CACHE:
+            return _PROVIDER_CACHE[provider_id]
+    raise KeyError(f"未知的监控插件: {provider_id}")
 
 
 def list_providers() -> list[dict]:
-    return [p.info() for p in PROVIDER_REGISTRY.values()]
+    if not _CUSTOM_LOADED or len(_PROVIDER_CACHE) < len(_BUILTIN_SPECS):
+        build_registry()
+    return [p.info() for p in _PROVIDER_CACHE.values()]
+
+
+def __getattr__(name: str):
+    if name == "PROVIDER_REGISTRY":
+        return build_registry()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

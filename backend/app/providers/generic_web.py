@@ -40,18 +40,21 @@ VERIFICATION_MARKERS = (
 # Number capture uses lookbehind (?<![0-9,]) so "1,200円" is NEVER sliced into "200円".
 _NUM = r"(?<![0-9,])([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{2,7})(?:\.(\d{1,2}))?"
 CURRENCY_PRICE_PATTERNS: list[tuple[str, str]] = [
-    (r"(?:JPY|JP¥)\s*" + _NUM, "JPY"),
+    (r"(?<![A-Z])(?:JPY|JP¥|JP￥)\s*" + _NUM, "JPY"),
     (_NUM + r"\s*(?:円|日元)", "JPY"),
-    (r"(?:CNY|RMB)\s*" + _NUM, "CNY"),
+    (r"(?<![A-Z])(?:CNY|RMB)\s*" + _NUM, "CNY"),
     (_NUM + r"\s*元", "CNY"),
-    (r"(?:HKD|HK\$)\s*" + _NUM, "HKD"),
-    (r"(?:TWD|NT\$)\s*" + _NUM, "TWD"),
-    (r"(?:SGD|S\$)\s*" + _NUM, "SGD"),
-    (r"(?:USD|US\$)\s*" + _NUM, "USD"),
-    (r"(?:EUR|€)\s*" + _NUM, "EUR"),
-    (r"(?:GBP|£)\s*" + _NUM, "GBP"),
-    (r"(?:KRW|₩)\s*" + _NUM, "KRW"),
-    (r"(?:THB|฿)\s*" + _NUM, "THB"),
+    (r"(?<![A-Z])(?:HKD|HK\$)\s*" + _NUM, "HKD"),
+    (r"(?<![A-Z])(?:TWD|NT\$)\s*" + _NUM, "TWD"),
+    (r"(?<![A-Z])(?:AUD|AU\$|A\$)\s*" + _NUM, "AUD"),
+    (r"(?<![A-Z])(?:CAD|CA\$|C\$)\s*" + _NUM, "CAD"),
+    (r"(?<![A-Z])(?:NZD|NZ\$)\s*" + _NUM, "NZD"),
+    (r"(?<![A-Z])(?:SGD|SG\$|S\$)\s*" + _NUM, "SGD"),
+    (r"(?<![A-Z])(?:USD|US\$)\s*" + _NUM, "USD"),
+    (r"(?<![A-Z])(?:EUR|€)\s*" + _NUM, "EUR"),
+    (r"(?<![A-Z])(?:GBP|£)\s*" + _NUM, "GBP"),
+    (r"(?<![A-Z])(?:KRW|₩)\s*" + _NUM, "KRW"),
+    (r"(?<![A-Z])(?:THB|฿)\s*" + _NUM, "THB"),
     (r"(?:￥|¥)\s*" + _NUM, "YEN_OR_CNY"),
     (r"\$\s*" + _NUM, "USD"),
 ]
@@ -95,6 +98,13 @@ async def render_html_with_playwright(
     return pg.html, pg.visible_text
 
 
+def _is_sold_out_jsonld_offer(offer: dict) -> bool:
+    avail = str(offer.get("availability") or "").strip().lower()
+    if not avail:
+        return False
+    return any(tok in avail for tok in ("outofstock", "soldout", "discontinued", "out_of_stock", "sold_out"))
+
+
 def _extract_jsonld_price(soup: BeautifulSoup) -> tuple[float | None, str | None]:
     for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
         raw = script.string or ""
@@ -113,21 +123,37 @@ def _extract_jsonld_price(soup: BeautifulSoup) -> tuple[float | None, str | None
             if isinstance(obj.get("@graph"), list):
                 candidates.extend(x for x in obj["@graph"] if isinstance(x, dict))
         for obj in candidates:
-            offers = obj.get("offers")
-            if isinstance(offers, list) and offers:
-                offers = offers[0]
-            if isinstance(offers, dict):
-                raw_price = offers.get("price") or offers.get("lowPrice")
-                if raw_price is None and isinstance(offers.get("priceSpecification"), dict):
-                    raw_price = offers["priceSpecification"].get("price")
-                currency = offers.get("priceCurrency")
+            offers_raw = obj.get("offers")
+            offer_dicts: list[dict] = []
+            parent_currency: str | None = None
+            if isinstance(offers_raw, list):
+                offer_dicts.extend(x for x in offers_raw if isinstance(x, dict))
+            elif isinstance(offers_raw, dict):
+                parent_currency = str(offers_raw.get("priceCurrency") or "") or None
+                if isinstance(offers_raw.get("offers"), list):
+                    offer_dicts.extend(x for x in offers_raw["offers"] if isinstance(x, dict))
+                offer_dicts.append(offers_raw)
+
+            valid_offers: list[tuple[float, str | None]] = []
+            for offer in offer_dicts:
+                if _is_sold_out_jsonld_offer(offer):
+                    continue
+                raw_price = offer.get("price") or offer.get("lowPrice")
+                if raw_price is None and isinstance(offer.get("priceSpecification"), dict):
+                    raw_price = offer["priceSpecification"].get("price")
+                currency = offer.get("priceCurrency") or parent_currency
                 if raw_price is not None:
                     try:
                         val = float(str(raw_price).replace(",", ""))
                         if val > 0:
-                            return val, str(currency or "")
+                            valid_offers.append((val, str(currency or "") or None))
                     except ValueError:
                         pass
+            if valid_offers:
+                # Pick lowest available in-stock offer
+                best_val, best_curr = min(valid_offers, key=lambda x: x[0])
+                return best_val, best_curr
+
             price_range = obj.get("priceRange")
             if isinstance(price_range, str):
                 m = re.search(r"([0-9]{2,6}(?:,[0-9]{3})*)", price_range)
@@ -203,6 +229,25 @@ def _safe_user_regex_search(pattern: str, text: str, *, timeout_seconds: float =
         raise ValueError(f"自定义正则表达式语法错误：{exc}") from exc
 
 
+_SNIPPET_NUM = r"(?<![0-9,])([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,7})(?:\.(\d{1,2}))?"
+_SNIPPET_CURRENCY_PATTERNS: list[tuple[str, str]] = [
+    (p.replace(_NUM, _SNIPPET_NUM), c) for p, c in CURRENCY_PRICE_PATTERNS
+]
+
+
+def _detect_currency_from_snippet(snippet: str, url: str, fallback_currency: str | None) -> str:
+    """Detect real currency present in a CSS/regex matched text snippet (including single-digit `$5`/`€8`)
+    before falling back to watch.currency.
+    """
+    if snippet:
+        for pattern, detected_curr in _SNIPPET_CURRENCY_PATTERNS:
+            if re.search(pattern, snippet):
+                if detected_curr == "YEN_OR_CNY":
+                    return _resolve_yen_or_cny(url, snippet, fallback_currency)
+                return detected_curr
+    return (fallback_currency or "CNY").upper()
+
+
 def _extract_price_from_document(
     html: str,
     visible_text: str | None,
@@ -211,37 +256,57 @@ def _extract_price_from_document(
     plat_code: str,
     source_tag: str,
 ) -> ProviderResult | None:
-    soup = BeautifulSoup(html, "html.parser")
-    text = visible_text if visible_text is not None else soup.get_text(" ", strip=True)
+    raw_soup = BeautifulSoup(html, "html.parser")
+    # Extract JSON-LD before decomposing `<script>` tags
+    j_price, j_curr = _extract_jsonld_price(raw_soup)
+
+    # ALWAYS derive visible text from `clean_soup` after stripping `<script>`, `<style>`, `<noscript>`,
+    # `<template>`, and strikethrough tags (`<del>`, `<s>`, `<strike>`) — even on the Playwright path —
+    # so hidden JS configs and crossed-out retail prices are NEVER misread as the live selling price!
+    clean_soup = BeautifulSoup(html, "html.parser")
+    for tag in clean_soup(["script", "style", "noscript", "template", "del", "s", "strike"]):
+        tag.decompose()
+    clean_text = clean_soup.get_text(" ", strip=True)
+    text = clean_text if clean_text else (visible_text or "")
 
     # 1. Explicit CSS selector or regex hint (`regex:<pattern>`)
+    # When explicitly configured, NEVER silently fall through to page-wide JSON-LD / `nums[0]` on miss!
     if watch.selector_hint:
         hint = watch.selector_hint.strip()
         if hint.startswith("regex:"):
             pattern = hint[len("regex:") :].strip()
-            m = _safe_user_regex_search(pattern, html) or _safe_user_regex_search(pattern, text)
+            m = _safe_user_regex_search(pattern, text) or _safe_user_regex_search(pattern, html)
             if m:
-                val = float(m.group(1 if m.groups() else 0).replace(",", ""))
-                return ProviderResult(
-                    price=val,
-                    currency=(watch.currency or "CNY").upper(),
-                    source_platform=plat_name,
-                    platform_code=plat_code,
-                    source_url=watch.target_url,
-                    typical_low=watch.typical_low,
-                    typical_high=watch.typical_high,
-                    note=f"{plat_name} 正则提取报价 ({source_tag})",
-                )
+                raw_capture = m.group(1 if m.groups() else 0)
+                m_num = re.search(r"([0-9]{1,7}(?:,[0-9]{3})*(?:\.\d{1,2})?)", raw_capture)
+                if m_num:
+                    val = float(m_num.group(1).replace(",", ""))
+                    detected_curr = _detect_currency_from_snippet(m.group(0), watch.target_url or "", watch.currency)
+                    return ProviderResult(
+                        price=val,
+                        currency=detected_curr,
+                        source_platform=plat_name,
+                        platform_code=plat_code,
+                        source_url=watch.target_url,
+                        typical_low=watch.typical_low,
+                        typical_high=watch.typical_high,
+                        note=f"{plat_name} 正则提取报价 ({source_tag})",
+                    )
+            return None
         else:
-            node = soup.select_one(hint)
+            try:
+                node = clean_soup.select_one(hint)
+            except Exception as exc:
+                raise ValueError(f"无效的 CSS 选择器（{hint}）：{exc}") from exc
             if node:
                 node_text = node.get_text(" ", strip=True)
                 m = re.search(r"([0-9]{1,7}(?:,[0-9]{3})*(?:\.\d{1,2})?)", node_text)
                 if m:
                     val = float(m.group(1).replace(",", ""))
+                    detected_curr = _detect_currency_from_snippet(node_text, watch.target_url or "", watch.currency)
                     return ProviderResult(
                         price=val,
-                        currency=(watch.currency or "CNY").upper(),
+                        currency=detected_curr,
                         source_platform=plat_name,
                         platform_code=plat_code,
                         source_url=watch.target_url,
@@ -249,9 +314,9 @@ def _extract_price_from_document(
                         typical_high=watch.typical_high,
                         note=f"{plat_name} CSS 提取报价 ({source_tag})",
                     )
+            return None
 
     # 2. Structured JSON-LD / OpenGraph offer metadata
-    j_price, j_curr = _extract_jsonld_price(soup)
     if j_price is not None:
         return ProviderResult(
             price=j_price,
@@ -326,7 +391,10 @@ class GenericWebPriceProvider(BasePriceProvider):
         proxy_url = resolve_proxy_url()
         use_auth_profile = True if (watch.extra_params or {}).get("use_authenticated_profile") is True else None
 
-        # Stage 1: Fast SSRF-safe HTTP fetch (validates every redirect hop)
+        # Stage 1: Fast SSRF-safe HTTP fetch (validates every redirect hop).
+        # Compliance invariant: if a site responds with 403/429 or any verification challenge,
+        # back off immediately and hand off to manual/host verification — NEVER spoof TLS
+        # fingerprints or launch a headless browser to bypass anti-bot controls.
         http_failed_err: str | None = None
         effective_url = watch.target_url
         try:
@@ -338,21 +406,22 @@ class GenericWebPriceProvider(BasePriceProvider):
             )
             effective_url = str(resp.url) or watch.target_url
             html = resp.text
-            if _detect_verification(html, resp.status_code):
+            if _detect_verification(html, resp.status_code) or resp.status_code in (403, 429):
                 raise VerificationRequiredError(
-                    f"目标站点返回人机验证提示（HTTP {resp.status_code}），MiniTrip 遵循合规原则不绕过验证，已暂停并通知你人工查看。"
+                    f"目标站点返回访问受限/验证提示（HTTP {resp.status_code}），MiniTrip 遵循合规原则不绕过反爬或伪装重试，已退避暂停并转交人工核验（verification_brief）。"
                 )
-            if resp.status_code < 400:
-                extracted = _extract_price_from_document(html, None, watch, plat_name, plat_code, "HTTP")
-                if extracted is not None:
-                    return extracted
-        except (VerificationRequiredError, UnsafeUrlError, ValueError):
+            if resp.status_code >= 400:
+                raise RuntimeError(f"目标网页返回 HTTP {resp.status_code}")
+            extracted = _extract_price_from_document(html, None, watch, plat_name, plat_code, "HTTP")
+            if extracted is not None:
+                return extracted
+        except (VerificationRequiredError, UnsafeUrlError, ValueError, RuntimeError):
             raise
         except Exception as exc:
             http_failed_err = str(exc)
-            logger.info("HTTP fast-path did not yield price for %s (%s); trying Playwright...", watch.target_url, exc)
+            logger.info("HTTP fast-path did not yield price for %s (%s); trying Playwright JS render...", watch.target_url, exc)
 
-        # Stage 2: Automatic Playwright Headless Chromium JS Fallback (isolated guest context for non-OTA URLs)
+        # Stage 2: Playwright Headless Chromium JS Render (only for HTTP < 400 SPA shells where static HTML had no price)
         try:
             rendered_html, visible_text = await render_html_with_playwright(
                 effective_url,

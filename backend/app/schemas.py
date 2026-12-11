@@ -44,6 +44,12 @@ class TripDayRead(TripDayBase):
     model_config = ConfigDict(from_attributes=True)
 
 
+def _reject_bool_float(v: object) -> object:
+    if isinstance(v, bool):
+        raise ValueError("数值字段不能传入布尔值")
+    return v
+
+
 # --- Trip ---
 class TripBase(BaseModel):
     title: str
@@ -57,6 +63,11 @@ class TripBase(BaseModel):
     map_provider: str = "google"
     map_url: str | None = None
     members: list[str] = Field(default_factory=lambda: ["我"])
+
+    @field_validator("total_budget", mode="before")
+    @classmethod
+    def _no_bool_budget(cls, v: object) -> object:
+        return _reject_bool_float(v)
 
 
 class TripCreate(TripBase):
@@ -75,6 +86,11 @@ class TripUpdate(BaseModel):
     map_provider: str | None = None
     map_url: str | None = None
     members: list[str] | None = None
+
+    @field_validator("total_budget", mode="before")
+    @classmethod
+    def _no_bool_upd_budget(cls, v: object) -> object:
+        return _reject_bool_float(v)
 
 
 class TripSummaryRead(TripBase):
@@ -129,16 +145,22 @@ class ReceiptPhotoRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-def _check_non_negative_shares(v: dict[str, float] | None) -> dict[str, float] | None:
+def _check_non_negative_shares(v: object) -> dict[str, float] | None:
     if v is None:
         return None
+    if not isinstance(v, dict):
+        raise ValueError("split_shares 必须为对象映射")
+    out: dict[str, float] = {}
     for member, val in v.items():
+        if isinstance(val, bool):
+            raise ValueError(f"成员 {member} 的分摊份额不能为布尔值")
         fval = float(val)
         if not math.isfinite(fval):
             raise ValueError(f"成员 {member} 的分摊份额必须为有限数字（不能为 NaN 或无穷大）")
         if fval < 0:
             raise ValueError(f"成员 {member} 的分摊份额不能为负数")
-    return v
+        out[str(member)] = fval
+    return out
 
 
 class ReceiptConvertRequest(BaseModel):
@@ -154,9 +176,14 @@ class ReceiptConvertRequest(BaseModel):
     notes: str = ""
     ai_summary: str = ""
 
-    @field_validator("split_shares")
+    @field_validator("amount", mode="before")
     @classmethod
-    def _validate_receipt_shares(cls, v: dict[str, float]) -> dict[str, float]:
+    def _no_bool_receipt_amt(cls, v: object) -> object:
+        return _reject_bool_float(v)
+
+    @field_validator("split_shares", mode="before")
+    @classmethod
+    def _validate_receipt_shares(cls, v: object) -> dict[str, float]:
         return _check_non_negative_shares(v) or {}
 
 
@@ -174,14 +201,19 @@ class ExpenseBase(BaseModel):
     receipt_id: int | None = None
     notes: str = ""
 
-    @field_validator("split_shares")
+    @field_validator("amount", mode="before")
     @classmethod
-    def _validate_expense_shares(cls, v: dict[str, float]) -> dict[str, float]:
+    def _no_bool_exp_amt(cls, v: object) -> object:
+        return _reject_bool_float(v)
+
+    @field_validator("split_shares", mode="before")
+    @classmethod
+    def _validate_expense_shares(cls, v: object) -> dict[str, float]:
         return _check_non_negative_shares(v) or {}
 
 
 class ExpenseCreate(ExpenseBase):
-    pass
+    client_sync_id: str | None = Field(default=None, max_length=64)
 
 
 class ExpenseUpdate(BaseModel):
@@ -197,7 +229,12 @@ class ExpenseUpdate(BaseModel):
     receipt_id: int | None = None
     notes: str | None = None
 
-    @field_validator("split_shares")
+    @field_validator("amount", mode="before")
+    @classmethod
+    def _no_bool_upd_exp_amt(cls, v: object) -> object:
+        return _reject_bool_float(v)
+
+    @field_validator("split_shares", mode="before")
     @classmethod
     def _validate_update_shares(cls, v: dict[str, float] | None) -> dict[str, float] | None:
         return _check_non_negative_shares(v)
@@ -304,6 +341,13 @@ class PriceWatchCreate(PriceWatchBase):
 
         return validate_url_scheme_only(v)
 
+    @field_validator("extra_params")
+    @classmethod
+    def _validate_create_extra(cls, v: dict) -> dict:
+        from app.mcp_schemas import sanitize_watch_extra_params
+
+        return sanitize_watch_extra_params(v) or {}
+
 
 class PriceWatchUpdate(BaseModel):
     day_number: int | None = None
@@ -338,6 +382,15 @@ class PriceWatchUpdate(BaseModel):
         from app.services.url_guard import validate_url_scheme_only
 
         return validate_url_scheme_only(v)
+
+    @field_validator("extra_params")
+    @classmethod
+    def _validate_update_extra(cls, v: dict | None) -> dict | None:
+        if v is None:
+            return None
+        from app.mcp_schemas import sanitize_watch_extra_params
+
+        return sanitize_watch_extra_params(v)
 
 
 class PriceWatchRead(PriceWatchBase):

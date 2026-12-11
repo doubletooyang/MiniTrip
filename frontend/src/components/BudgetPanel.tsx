@@ -1,7 +1,7 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
-import { echarts } from "@/lib/echartsSlim";
+import React, { useEffect, useMemo, useState } from "react";
+import { CategoryDonutSvgChart } from "@/components/MiniCharts";
 import {
   Plus,
   Trash2,
@@ -16,17 +16,32 @@ import {
   Receipt,
   ArrowRight,
   ArrowLeftRight,
+  Share2,
 } from "lucide-react";
 import {
   api,
+  ApiError,
   BudgetSummary,
-  escapeHtml,
   Expense,
   fullAssetUrl,
   ReceiptPhoto,
   TripDay,
   TripFxInfo,
 } from "@/lib/api";
+import type { PendingOfflineExpense, PendingOfflineReceipt } from "@/lib/idbStore";
+import { compressReceiptImage, shareReceiptFilesToAgent } from "@/lib/imageCompress";
+
+export interface OfflineExpenseDraftInput {
+  title: string;
+  category: string;
+  day_number: number | null;
+  amount: number;
+  currency: string;
+  paid_by: string;
+  split_between: string[];
+  is_booked: boolean;
+  notes: string;
+}
 
 interface Props {
   tripId: number;
@@ -39,6 +54,17 @@ interface Props {
   activeDayNumber: number | null;
   enableGroupSplit?: boolean;
   enableReceiptInbox?: boolean;
+  isOffline?: boolean;
+  isSnapshotMode?: boolean;
+  pendingOfflineExpenses?: PendingOfflineExpense[];
+  pendingOfflineReceipts?: Array<PendingOfflineReceipt & { objectUrl: string }>;
+  onLocalAddExpense?: (payload: OfflineExpenseDraftInput) => Promise<void>;
+  onLocalDeleteOfflineExpense?: (clientId: string) => Promise<void>;
+  onLocalQueueReceipt?: (
+    file: File,
+    opts: { day_number?: number | null; uploaded_by?: string; note?: string; alreadyCompressed?: boolean }
+  ) => Promise<void>;
+  onLocalDeleteOfflineReceipt?: (clientId: string) => Promise<void>;
   onRefresh: () => Promise<void>;
 }
 
@@ -213,6 +239,14 @@ export default function BudgetPanel({
   activeDayNumber,
   enableGroupSplit = true,
   enableReceiptInbox = true,
+  isOffline = false,
+  isSnapshotMode = false,
+  pendingOfflineExpenses = [],
+  pendingOfflineReceipts = [],
+  onLocalAddExpense,
+  onLocalDeleteOfflineExpense,
+  onLocalQueueReceipt,
+  onLocalDeleteOfflineReceipt,
   onRefresh,
 }: Props) {
   const baseCurr = summary?.base_currency || "CNY";
@@ -295,44 +329,16 @@ export default function BudgetPanel({
   const [uploadStatus, setUploadStatus] = useState<string | null>(null);
   const [previewImgUrl, setPreviewImgUrl] = useState<string | null>(null);
 
-  const pieRef = useRef<HTMLDivElement | null>(null);
-
   useEffect(() => {
     setBudgetInput(String(summary?.total_budget ?? 0));
   }, [summary?.total_budget]);
 
-  useEffect(() => {
-    if (!pieRef.current || !summary) return;
-    const catMap = summary.by_category_by_currency?.[chartCurr] || {};
-    const data = Object.entries(catMap).map(([k, v]) => ({
+  const donutChartItems = useMemo(() => {
+    const catMap = summary?.by_category_by_currency?.[chartCurr] || {};
+    return Object.entries(catMap).map(([k, v]) => ({
       name: CAT_LABELS[k] || k,
       value: v,
     }));
-
-    const chart = echarts.init(pieRef.current);
-    chart.setOption({
-      tooltip: {
-        trigger: "item",
-        formatter: (p: { name?: string; value?: number; percent?: number }) =>
-          `${escapeHtml(p?.name)}: ${escapeHtml(p?.value)} ${escapeHtml(chartCurr)} (${escapeHtml(p?.percent)}%)`,
-      },
-      color: ["#C96A3B", "#2F6F5E", "#E09F3E", "#3B6FB6", "#9E6B52", "#6A8D73", "#A89B8D"],
-      series: [
-        {
-          type: "pie",
-          radius: ["48%", "74%"],
-          itemStyle: { borderRadius: 6, borderColor: "#FFFFFF", borderWidth: 2 },
-          label: { fontSize: 11, color: "#5C4D40" },
-          data,
-        },
-      ],
-    });
-    const onResize = () => chart.resize();
-    window.addEventListener("resize", onResize);
-    return () => {
-      window.removeEventListener("resize", onResize);
-      chart.dispose();
-    };
   }, [summary, chartCurr]);
 
   const groupedSettlements = useMemo(() => {
@@ -503,22 +509,42 @@ export default function BudgetPanel({
       form.convertedBaseVal,
       form.notes
     );
+    const expensePayload: OfflineExpenseDraftInput = {
+      title: form.title.trim(),
+      category: form.category,
+      day_number: form.day_number || null,
+      amount: resolved.amount,
+      currency: resolved.currency,
+      paid_by: form.paid_by,
+      split_between: form.split_between.length ? form.split_between : [form.paid_by],
+      is_booked: form.is_booked,
+      notes: resolved.notes,
+    };
+
+    const offlineNow =
+      isSnapshotMode ||
+      isOffline ||
+      (typeof navigator !== "undefined" && navigator.onLine === false);
+
     await runSafeWrite(async () => {
-      await api.createExpense(tripId, {
-        title: form.title.trim(),
-        category: form.category,
-        day_number: form.day_number || null,
-        amount: resolved.amount,
-        currency: resolved.currency,
-        paid_by: form.paid_by,
-        split_between: form.split_between.length ? form.split_between : [form.paid_by],
-        is_booked: form.is_booked,
-        notes: resolved.notes,
-      });
+      if (offlineNow && onLocalAddExpense) {
+        await onLocalAddExpense(expensePayload);
+      } else {
+        try {
+          await api.createExpense(tripId, expensePayload);
+          await onRefresh();
+        } catch (err) {
+          const isNetErr = !(err instanceof ApiError) || err.status >= 500;
+          if (isNetErr && onLocalAddExpense) {
+            await onLocalAddExpense(expensePayload);
+          } else {
+            throw err;
+          }
+        }
+      }
       setForm({ ...form, title: "", amount: "", rateVal: "", convertedBaseVal: "", notes: "" });
       setAddCustomCurrMode(false);
       setShowAddExpense(false);
-      await onRefresh();
     });
   };
 
@@ -574,16 +600,48 @@ export default function BudgetPanel({
     const files = Array.from(e.target.files || []);
     if (files.length === 0) return;
     setActionError(null);
+    const offlineNow =
+      isSnapshotMode ||
+      isOffline ||
+      (typeof navigator !== "undefined" && navigator.onLine === false);
+    let uploadedOnline = false;
     try {
       for (let i = 0; i < files.length; i++) {
-        setUploadStatus(files.length > 1 ? `上传中 (${i + 1}/${files.length})…` : "上传中…");
-        await api.uploadReceipt(tripId, files[i], {
+        setUploadStatus(
+          offlineNow
+            ? files.length > 1
+              ? `本地暂存 (${i + 1}/${files.length})…`
+              : "本地暂存…"
+            : files.length > 1
+            ? `上传中 (${i + 1}/${files.length})…`
+            : "上传中…"
+        );
+        const opts = {
           day_number: activeDayNumber ?? 1,
           uploaded_by: allMembers[0],
           note: "",
-        });
+        };
+        if (offlineNow && onLocalQueueReceipt) {
+          // handleLocalQueueReceipt compresses once internally — avoid double-compression
+          await onLocalQueueReceipt(files[i], opts);
+        } else {
+          const compressedFile = await compressReceiptImage(files[i]);
+          try {
+            await api.uploadReceipt(tripId, compressedFile, opts);
+            uploadedOnline = true;
+          } catch (err) {
+            const isNetErr = !(err instanceof ApiError) || err.status >= 500;
+            if (isNetErr && onLocalQueueReceipt) {
+              await onLocalQueueReceipt(compressedFile, { ...opts, alreadyCompressed: true });
+            } else {
+              throw err;
+            }
+          }
+        }
       }
-      await onRefresh();
+      if (uploadedOnline) {
+        await onRefresh();
+      }
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "上传小票失败");
     } finally {
@@ -603,6 +661,7 @@ export default function BudgetPanel({
     list.includes(member) ? list.filter((m) => m !== member) : [...list, member];
 
   const pendingReceipts = receipts.filter((r) => r.status === "pending");
+  const totalPendingReceipts = pendingReceipts.length + pendingOfflineReceipts.length;
 
   return (
     <div className="space-y-4">
@@ -637,7 +696,7 @@ export default function BudgetPanel({
           <div className="rounded-2xl border border-[#E8DFD1] bg-white p-4 shadow-[0_1px_2px_rgba(44,38,33,0.04)]">
             <div className="flex items-center justify-between text-xs font-medium text-[#786D62]">
               <span>行程总预算</span>
-              {!editingBudget && (
+              {!editingBudget && !isSnapshotMode && (
                 <button
                   onClick={() => setEditingBudget(true)}
                   className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold text-[#2C2621] hover:bg-[#F3ECE1] cursor-pointer"
@@ -647,7 +706,7 @@ export default function BudgetPanel({
                 </button>
               )}
             </div>
-            {editingBudget ? (
+            {editingBudget && !isSnapshotMode ? (
               <div className="mt-1.5 flex items-center gap-1.5">
                 <input
                   autoFocus
@@ -668,6 +727,11 @@ export default function BudgetPanel({
                 >
                   <Check className="h-4 w-4" />
                 </button>
+              </div>
+            ) : isSnapshotMode ? (
+              <div className="mt-1.5 text-left tabular-nums text-xl sm:text-2xl font-extrabold text-[#2C2621]">
+                {summary.total_budget.toLocaleString(undefined, { maximumFractionDigits: 0 })}
+                <span className="ml-1 text-xs font-semibold text-[#A89B8D]">{baseCurr}</span>
               </div>
             ) : (
               <button
@@ -727,18 +791,32 @@ export default function BudgetPanel({
               <h3 className="flex items-center gap-2 text-sm font-bold text-[#2C2621]">
                 <Receipt className="h-4 w-4 text-[#C96A3B]" />
                 小票拍照箱
-                {pendingReceipts.length > 0 && (
+                {totalPendingReceipts > 0 && (
                   <span className="rounded-full bg-[#C96A3B] px-2 py-0.5 text-[10px] font-bold text-white">
-                    {pendingReceipts.length} 张暂存
+                    {totalPendingReceipts} 张暂存
                   </span>
                 )}
               </h3>
               <p className="mt-0.5 text-xs text-[#786D62]">
-                照片暂存于此，随时对你的 Agent 说“把我小票拍照箱里的照片识别并记入消费明细”即可自动入账。
+                {isSnapshotMode
+                  ? "断网也能先拍小票暂存在本机 IndexedDB，回到有网环境后再发给 Personal Agent 识图入账。"
+                  : "照片暂存于此，随时对你的 Agent 说“把我小票拍照箱里的照片识别并记入消费明细”即可自动入账。"}
               </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              {pendingOfflineReceipts.length > 0 && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await shareReceiptFilesToAgent(pendingOfflineReceipts, `行程 #${tripId}`);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-xl bg-[#2F6F5E] px-3 py-2 text-xs font-semibold text-white hover:bg-[#25594B] cursor-pointer"
+                >
+                  <Share2 className="h-3.5 w-3.5" />
+                  分享小票给 Agent ({pendingOfflineReceipts.length})
+                </button>
+              )}
               {pendingReceipts.length > 0 && (
                 <button
                   type="button"
@@ -774,8 +852,42 @@ export default function BudgetPanel({
             </div>
           </div>
 
-          {pendingReceipts.length > 0 && (
+          {totalPendingReceipts > 0 && (
             <div className="mt-4 grid grid-cols-3 gap-2.5 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6">
+              {pendingOfflineReceipts.map((r) => (
+                <div
+                  key={r.client_id}
+                  className="group relative overflow-hidden rounded-xl border border-amber-300 bg-amber-50/40"
+                >
+                  <div
+                    onClick={() => setPreviewImgUrl(r.objectUrl)}
+                    className="relative h-24 w-full overflow-hidden bg-[#F4EFE6] cursor-pointer"
+                  >
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={r.objectUrl}
+                      alt={r.file_name}
+                      className="h-full w-full object-cover transition group-hover:scale-105"
+                    />
+                    <span className="absolute bottom-1 left-1 rounded bg-amber-700/90 px-1.5 py-0.5 text-[9px] font-semibold text-white">
+                      本地暂存
+                    </span>
+                  </div>
+                  {onLocalDeleteOfflineReceipt && (
+                    <button
+                      type="button"
+                      onClick={async (e) => {
+                        e.stopPropagation();
+                        await onLocalDeleteOfflineReceipt(r.client_id);
+                      }}
+                      className="absolute right-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-[#2C2621]/70 text-white hover:bg-[#C96A3B] cursor-pointer"
+                      title="删除本地暂存照片"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              ))}
               {pendingReceipts.map((r) => {
                 const imgUrl = fullAssetUrl(r.image_url) || "";
                 return (
@@ -796,10 +908,12 @@ export default function BudgetPanel({
                     </div>
                     <button
                       type="button"
-                      onClick={async (e) => {
+                      onClick={(e) => {
                         e.stopPropagation();
-                        await api.deleteReceipt(tripId, r.id);
-                        await onRefresh();
+                        void runSafeWrite(async () => {
+                          await api.deleteReceipt(tripId, r.id);
+                          await onRefresh();
+                        });
                       }}
                       className="absolute right-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-[#2C2621]/70 text-white hover:bg-[#C96A3B] cursor-pointer"
                       title="取消此照片"
@@ -824,16 +938,18 @@ export default function BudgetPanel({
                   <Users className="h-4 w-4 text-[#2F6F5E]" />
                   同行成员与 AA 结算
                 </h3>
-                <button
-                  onClick={() => setShowAddMember((v) => !v)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-[#E8DFD1] bg-[#FBF8F3] px-2 py-1 text-[11px] font-semibold text-[#2C2621] hover:bg-[#F3ECE1] cursor-pointer"
-                >
-                  <Plus className="h-3 w-3" />
-                  加成员
-                </button>
+                {!isSnapshotMode && (
+                  <button
+                    onClick={() => setShowAddMember((v) => !v)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#E8DFD1] bg-[#FBF8F3] px-2 py-1 text-[11px] font-semibold text-[#2C2621] hover:bg-[#F3ECE1] cursor-pointer"
+                  >
+                    <Plus className="h-3 w-3" />
+                    加成员
+                  </button>
+                )}
               </div>
 
-              {showAddMember && (
+              {showAddMember && !isSnapshotMode && (
                 <form onSubmit={handleAddMember} className="mt-2.5 flex gap-2">
                   <input
                     autoFocus
@@ -853,7 +969,7 @@ export default function BudgetPanel({
 
               <div className="mt-2.5 flex flex-wrap gap-1.5">
                 {allMembers.map((m) =>
-                  renamingMember === m ? (
+                  renamingMember === m && !isSnapshotMode ? (
                     <form
                       key={m}
                       onSubmit={(e) => {
@@ -885,18 +1001,22 @@ export default function BudgetPanel({
                       key={m}
                       className="inline-flex items-center gap-1 rounded-full border border-[#E8DFD1] bg-[#FBF8F3] px-2.5 py-0.5 text-xs font-medium text-[#2C2621]"
                     >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setRenamingMember(m);
-                          setRenameDraft(m);
-                        }}
-                        title="点击修改昵称"
-                        className="hover:text-[#C96A3B] cursor-pointer"
-                      >
-                        {m}
-                      </button>
-                      {allMembers.length > 1 && (
+                      {isSnapshotMode ? (
+                        <span>{m}</span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRenamingMember(m);
+                            setRenameDraft(m);
+                          }}
+                          title="点击修改昵称"
+                          className="hover:text-[#C96A3B] cursor-pointer"
+                        >
+                          {m}
+                        </button>
+                      )}
+                      {!isSnapshotMode && allMembers.length > 1 && (
                         <button
                           type="button"
                           onClick={() => handleRemoveMember(m)}
@@ -990,7 +1110,7 @@ export default function BudgetPanel({
                 </div>
               )}
             </div>
-            <div ref={pieRef} className="mt-2 h-[220px] w-full" />
+            <CategoryDonutSvgChart key={chartCurr} items={donutChartItems} currency={chartCurr} />
           </div>
         </div>
 
@@ -1223,23 +1343,87 @@ export default function BudgetPanel({
 
           {/* Expense Rows */}
           <div className="mt-3 divide-y divide-[#F2ECE2]">
+            {pendingOfflineExpenses.map((exp) => (
+              <div
+                key={exp.client_id}
+                className="group flex items-center justify-between gap-2 py-3 px-2 -mx-2 rounded-xl bg-amber-50/40 text-xs"
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <div className="mt-0.5 shrink-0">
+                    {exp.is_booked ? (
+                      <CheckCircle2 className="h-4 w-4 text-[#2F6F5E]" />
+                    ) : (
+                      <Circle className="h-4 w-4 text-[#D4C6B4]" />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-semibold text-[#2C2621]">{exp.title}</span>
+                      <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
+                        {isSnapshotMode ? "离线新记 · 待同步给 Agent" : "离线暂存 · 待同步"}
+                      </span>
+                      <span className="rounded bg-[#F3ECE1] px-1.5 py-0.5 text-[10px] text-[#5C4D40]">
+                        {CAT_LABELS[exp.category] || exp.category}
+                      </span>
+                      {exp.day_number && (
+                        <span className="text-[10px] text-[#A89B8D]">Day {exp.day_number}</span>
+                      )}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[#786D62]">
+                      <span>{exp.paid_by} 付</span>
+                      <span> · {exp.split_between.join(" / ")} 分摊</span>
+                      {exp.notes && <span className="text-[#5C4D40]"> · {exp.notes}</span>}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2.5 shrink-0">
+                  <div className="text-right tabular-nums">
+                    <div className="font-bold text-[#2C2621]">
+                      {exp.amount.toLocaleString()} {exp.currency}
+                    </div>
+                  </div>
+                  {onLocalDeleteOfflineExpense && (
+                    <button
+                      type="button"
+                      onClick={() => void onLocalDeleteOfflineExpense(exp.client_id)}
+                      className="text-[#B0A496] hover:text-[#C96A3B] cursor-pointer"
+                      title="删除此条离线账单"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
             {expenses.map((exp) => {
               const receiptUrl = fullAssetUrl(exp.receipt_image_url);
               return (
                 <div
                   key={exp.id}
-                  onClick={() => openEditModal(exp)}
-                  className="group flex items-center justify-between gap-2 py-3 px-2 -mx-2 rounded-xl hover:bg-[#FBF8F3] transition cursor-pointer text-xs"
+                  onClick={() => {
+                    if (!isSnapshotMode) openEditModal(exp);
+                  }}
+                  className={`group flex items-center justify-between gap-2 py-3 px-2 -mx-2 rounded-xl hover:bg-[#FBF8F3] transition text-xs ${
+                    isSnapshotMode ? "" : "cursor-pointer"
+                  }`}
                 >
                   <div className="flex items-start gap-2.5 min-w-0">
                     <button
                       onClick={async (e) => {
                         e.stopPropagation();
-                        await api.updateExpense(tripId, exp.id, { is_booked: !exp.is_booked });
-                        await onRefresh();
+                        if (isSnapshotMode || isOffline) {
+                          setActionError("离线或只读快照模式下暂不支持修改已有服务端账单状态，你可以新增离线账单并在有网时同步给 Agent。");
+                          return;
+                        }
+                        await runSafeWrite(async () => {
+                          await api.updateExpense(tripId, exp.id, { is_booked: !exp.is_booked });
+                          await onRefresh();
+                        });
                       }}
-                      title="切换已支付 / 计划中"
-                      className="mt-0.5 shrink-0 cursor-pointer"
+                      disabled={isSnapshotMode || isOffline}
+                      title={isSnapshotMode || isOffline ? "离线/快照模式只读" : "切换已支付 / 计划中"}
+                      className={`mt-0.5 shrink-0 ${isSnapshotMode || isOffline ? "opacity-75 cursor-default" : "cursor-pointer"}`}
                     >
                       {exp.is_booked ? (
                         <CheckCircle2 className="h-4 w-4 text-[#2F6F5E]" />
@@ -1284,23 +1468,29 @@ export default function BudgetPanel({
                         {exp.amount.toLocaleString()} {exp.currency}
                       </div>
                     </div>
-                    <Pencil className="h-3.5 w-3.5 text-[#D4C6B4] group-hover:text-[#2C2621]" />
-                    <button
-                      onClick={async (e) => {
-                        e.stopPropagation();
-                        await api.deleteExpense(tripId, exp.id);
-                        await onRefresh();
-                      }}
-                      className="text-[#D4C6B4] hover:text-[#C96A3B] cursor-pointer"
-                      title="删除账单"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                    {!isSnapshotMode && (
+                      <>
+                        <Pencil className="h-3.5 w-3.5 text-[#D4C6B4] group-hover:text-[#2C2621]" />
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void runSafeWrite(async () => {
+                              await api.deleteExpense(tripId, exp.id);
+                              await onRefresh();
+                            });
+                          }}
+                          className="text-[#D4C6B4] hover:text-[#C96A3B] cursor-pointer"
+                          title="删除账单"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
               );
             })}
-            {expenses.length === 0 && (
+            {expenses.length === 0 && pendingOfflineExpenses.length === 0 && (
               <div className="py-10 text-center text-xs text-[#9A8A78]">
                 暂无消费记录，可点右上角「记一笔」或把小票传进拍照箱让 Agent 识别录入。
               </div>

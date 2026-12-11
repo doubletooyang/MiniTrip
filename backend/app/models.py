@@ -114,6 +114,7 @@ class Expense(Base):
     split_shares: Mapped[dict[str, float]] = mapped_column(JSON, default=dict)  # optional exact amounts in original currency
     is_booked: Mapped[bool] = mapped_column(Boolean, default=False)
     receipt_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    client_sync_id: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
     notes: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 

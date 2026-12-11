@@ -15,7 +15,7 @@ from app.models import Base
 
 logger = logging.getLogger(__name__)
 
-CURRENT_SCHEMA_VERSION = 6
+CURRENT_SCHEMA_VERSION = 7
 
 engine = create_engine(
     settings.sqlalchemy_database_url,
@@ -204,6 +204,15 @@ def init_db(*, force: bool = False, bind_engine=None) -> None:
                     conn.execute(text(stmt))
 
         Base.metadata.create_all(bind=target_engine)
+
+        # Ensure per-trip idempotency index for offline-synced expenses (lossless & idempotent)
+        with target_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_expenses_trip_client_sync_id "
+                    "ON expenses (trip_id, client_sync_id) WHERE client_sync_id IS NOT NULL"
+                )
+            )
 
         if current_ver < CURRENT_SCHEMA_VERSION:
             _set_user_version(target_engine, CURRENT_SCHEMA_VERSION)

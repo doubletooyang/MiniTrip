@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 SUPPORTED_CURRENCIES: list[str] = [
     "CNY",
     "JPY",
@@ -25,16 +27,16 @@ SUPPORTED_CURRENCIES: list[str] = [
 ]
 
 DESTINATION_CURRENCY_RULES: list[tuple[tuple[str, ...], str]] = [
-    (("日本", "东京", "大阪", "京都", "北海道", "冲绳", "镰仓", "奈良", "富士山", "福冈", "名古屋", "japan", "tokyo", "osaka", "kyoto", "hokkaido", "okinawa"), "JPY"),
+    (("日本", "东京", "大阪", "京都", "北海道", "冲绳", "镰仓", "奈良", "富士山", "福冈", "名古屋", "札幌", "japan", "tokyo", "osaka", "kyoto", "hokkaido", "okinawa", "fukuoka", "nagoya", "nara", "kamakura", "sapporo", "fuji"), "JPY"),
+    (("香港", "hong kong", "hk"), "HKD"),
+    (("澳门", "macau", "macao"), "MOP"),
+    (("台湾", "台北", "高雄", "花莲", "taiwan", "taipei"), "TWD"),
     (("中国", "上海", "北京", "广州", "深圳", "成都", "重庆", "杭州", "西安", "云南", "新疆", "西藏", "三亚", "china", "beijing", "shanghai", "chengdu", "guangzhou", "shenzhen"), "CNY"),
     (("英国", "伦敦", "苏格兰", "爱丁堡", "曼彻斯特", "uk", "united kingdom", "britain", "england", "london", "scotland", "edinburgh"), "GBP"),
     (("美国", "纽约", "洛杉矶", "旧金山", "加州", "夏威夷", "西雅图", "拉斯维加斯", "usa", "united states", "america", "new york", "los angeles", "san francisco", "california", "hawaii"), "USD"),
     (("欧洲", "法国", "巴黎", "意大利", "罗马", "米兰", "威尼斯", "德国", "柏林", "慕尼黑", "西班牙", "巴塞罗那", "马德里", "荷兰", "阿姆斯特丹", "希腊", "葡萄牙", "奥地利", "比利时", "europe", "france", "paris", "italy", "rome", "germany", "spain", "netherlands", "greece"), "EUR"),
     (("新加坡", "singapore"), "SGD"),
-    (("香港", "hong kong", "hk"), "HKD"),
-    (("澳门", "macau", "macao"), "MOP"),
-    (("台湾", "台北", "高雄", "花莲", "taiwan", "taipei"), "TWD"),
-    (("韩国", "首尔", "釜山", "济州", "korea", "seoul", "busan", "jeju"), "KRW"),
+    (("韩国", "首尔", "釜山", "济州", "北村", "korea", "seoul", "busan", "jeju", "bukchon"), "KRW"),
     (("泰国", "曼谷", "清迈", "普吉", "芭提雅", "thailand", "bangkok", "phuket", "chiang mai"), "THB"),
     (("越南", "河内", "胡志明", "芽庄", "岘港", "富国岛", "vietnam", "hanoi", "saigon", "da nang"), "VND"),
     (("印尼", "巴厘岛", "雅加达", "indonesia", "bali", "jakarta"), "IDR"),
@@ -67,13 +69,19 @@ def normalize_currency_code(code: str | None, fallback: str | None = None) -> st
     return fallback
 
 
+def _keyword_matches(kw: str, haystack: str) -> bool:
+    if kw.isascii():
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", haystack))
+    return kw in haystack
+
+
 def infer_local_currency(destination: str = "", title: str = "", explicit_local: str | None = None) -> str | None:
     explicit = normalize_currency_code(explicit_local)
     if explicit:
         return explicit
     haystack = f"{destination} {title}".lower()
     for keywords, curr in DESTINATION_CURRENCY_RULES:
-        if any(kw in haystack for kw in keywords):
+        if any(_keyword_matches(kw, haystack) for kw in keywords):
             return curr
     return None
 

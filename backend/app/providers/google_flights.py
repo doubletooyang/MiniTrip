@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import re
+import sys
 from datetime import date
 from typing import Any
 
@@ -18,7 +19,7 @@ from app.providers.base import (
     VerificationRequiredError,
 )
 from app.services.browser_session import render_urls_in_persistent_browser, resolve_proxy_url
-from app.services.fx_live import get_live_rate
+from app.services.fx_live import get_live_rate, get_live_rate_async
 
 logger = logging.getLogger(__name__)
 
@@ -96,14 +97,58 @@ def _parse_code_list(raw: Any) -> list[str]:
 def _parse_time_window(raw: Any) -> tuple[int, int] | None:
     if not raw:
         return None
-    m = re.match(r"^\s*(\d{1,2})(?::\d{2})?\s*[-~到至]\s*(\d{1,2})(?::\d{2})?\s*$", str(raw))
+    m = re.match(r"^\s*(\d{1,2})(?::(\d{2}))?\s*[-~到至]\s*(\d{1,2})(?::(\d{2}))?\s*$", str(raw))
     if not m:
         return None
     h1 = max(0, min(22, int(m.group(1))))
-    h2 = max(1, min(23, int(m.group(2))))
+    h2 = max(1, min(23, int(m.group(3))))
     if h2 <= h1:
         return None
     return h1, h2
+
+
+def _parse_time_window_minutes(raw: Any) -> tuple[int, int] | None:
+    """Parse exact minute-precision time window like `08:00-12:00` -> `(480, 720)`."""
+    if not raw:
+        return None
+    m = re.match(r"^\s*(\d{1,2})(?::(\d{2}))?\s*[-~到至]\s*(\d{1,2})(?::(\d{2}))?\s*$", str(raw))
+    if not m:
+        return None
+    h1, m1 = max(0, min(23, int(m.group(1)))), max(0, min(59, int(m.group(2) or 0)))
+    h2, m2 = max(0, min(24, int(m.group(3)))), max(0, min(59, int(m.group(4) or 0)))
+    start_min = h1 * 60 + m1
+    end_min = min(24 * 60, h2 * 60 + m2)
+    if end_min <= start_min:
+        return None
+    return start_min, end_min
+
+
+def _parse_duration_minutes(raw: Any) -> int:
+    """Parse flight duration from int/float minutes, `3h 20m`, `3小时20分`, `PT3H20M`, `3:20`."""
+    if raw is None or raw == "":
+        return 0
+    if isinstance(raw, (int, float)):
+        return max(0, int(round(float(raw))))
+    s = str(raw).strip()
+    if not s:
+        return 0
+    if s.isdigit():
+        return int(s)
+    # ISO-8601 duration: PT3H20M, PT4H, PT55M
+    m_iso = re.match(r"^PT(?:(\d+)H)?(?:(\d+)M)?$", s, re.IGNORECASE)
+    if m_iso and (m_iso.group(1) or m_iso.group(2)):
+        return int(m_iso.group(1) or 0) * 60 + int(m_iso.group(2) or 0)
+    # Human strings: "3h 20m", "3小时20分", "3h", "45m", "195分钟"
+    m_hm = re.search(r"(\d+)\s*(?:h|hr|hrs|hour|hours|小时|时)\s*(?:(\d+)\s*(?:m|min|mins|minute|minutes|分钟|分))?", s, re.IGNORECASE)
+    if m_hm:
+        return int(m_hm.group(1)) * 60 + int(m_hm.group(2) or 0)
+    m_min = re.search(r"^(\d+)\s*(?:m|min|mins|minute|minutes|分钟|分)$", s, re.IGNORECASE)
+    if m_min:
+        return int(m_min.group(1))
+    m_colon = re.match(r"^(\d{1,2}):(\d{2})$", s)
+    if m_colon:
+        return int(m_colon.group(1)) * 60 + int(m_colon.group(2))
+    return 0
 
 
 def _resolve_max_stops(extra: dict[str, Any]) -> int | None:
@@ -192,6 +237,426 @@ def _airline_label_matches_codes(label: str, codes: list[str]) -> bool:
     return False
 
 
+def _extract_minutes_from_datetime(raw: Any) -> int | None:
+    if not raw:
+        return None
+    s = str(raw).strip()
+    m = re.search(r"(?:T|\s)(\d{1,2}):(\d{2})", s)
+    if m:
+        return int(m.group(1)) * 60 + int(m.group(2))
+    m2 = re.match(r"^(\d{1,2}):(\d{2})", s)
+    if m2:
+        return int(m2.group(1)) * 60 + int(m2.group(2))
+    return None
+
+
+def _extract_hour_from_datetime(raw: Any) -> int | None:
+    mins = _extract_minutes_from_datetime(raw)
+    return (mins // 60) if mins is not None else None
+
+
+def _parse_structured_flight_xhr(
+    xhr_json: list[dict[str, Any]],
+    watch: PriceWatch,
+    origin: str,
+    dest: str,
+    *,
+    platform: str,
+    platform_code: str,
+    source_url: str,
+) -> ProviderResult | None:
+    """Parse structured flight itineraries from captured Ctrip/Trip.com XHR JSON (`batchSearch` /
+    `flightItineraryList` / `itineraryList`) with GENUINE enforcement across ALL segments (outbound +
+    return) of stops, airlines, minute-precision departure window, max flight duration, checked baggage,
+    basic-economy exclusion, and multi-passenger total-price alignment.
+    """
+    if not xhr_json:
+        return None
+
+    extra = watch.extra_params or {}
+    default_curr = (watch.currency or "CNY").upper()
+    adults = _parse_int(extra.get("adults"), 1, minimum=1)
+    children = _parse_int(extra.get("children"), 0, minimum=0)
+    infants = _parse_int(extra.get("infants"), 0, minimum=0)
+    is_multi_pax = adults > 1 or children > 0 or infants > 0
+    max_stops = _resolve_max_stops(extra)
+    include_airlines = _parse_code_list(extra.get("airlines"))
+    exclude_airlines = _parse_code_list(extra.get("airlines_exclude"))
+    dep_win_min = _parse_time_window_minutes(extra.get("departure_time_window"))
+    max_dur = _parse_int(extra.get("max_duration_minutes"), 0, minimum=0)
+    checked_bags = _parse_int(extra.get("checked_bags"), 0, minimum=0)
+    seat = str(extra.get("seat") or "economy").lower()
+    exclude_basic = _parse_bool(extra.get("exclude_basic_economy"), True) if seat == "economy" else False
+
+    raw_itineraries: list[dict[str, Any]] = []
+
+    def _collect_itins(obj: Any, depth: int = 0) -> None:
+        if depth > 7 or len(raw_itineraries) >= 150:
+            return
+        if isinstance(obj, list):
+            for item in obj[:120]:
+                if isinstance(item, dict) and (
+                    "flightSegments" in item
+                    or "segments" in item
+                    or "legs" in item
+                    or "priceList" in item
+                    or "priceInfo" in item
+                ):
+                    raw_itineraries.append(item)
+                else:
+                    _collect_itins(item, depth + 1)
+            return
+        if isinstance(obj, dict):
+            for k in ("flightItineraryList", "itineraryList", "flights", "flightList", "items", "data", "result"):
+                if k in obj:
+                    _collect_itins(obj[k], depth + 1)
+
+    for entry in xhr_json:
+        payload = entry.get("data", entry) if isinstance(entry, dict) else entry
+        _collect_itins(payload)
+
+    if not raw_itineraries:
+        return None
+
+    def _pos_num(v: Any) -> float | None:
+        if isinstance(v, bool):
+            return None
+        if isinstance(v, (int, float)) and float(v) > 0:
+            return float(v)
+        return None
+
+    all_offers: list[dict[str, Any]] = []
+    matched_offers: list[dict[str, Any]] = []
+
+    for itin in raw_itineraries:
+        segs = itin.get("flightSegments") or itin.get("segments") or itin.get("legs") or []
+        if not isinstance(segs, list) or not segs:
+            continue
+
+        # Inspect EVERY segment (outbound + return) and EVERY flight leg inside each segment
+        seg_stops_list: list[int] = []
+        seg_dur_list: list[int] = []
+        all_carrier_codes: list[str] = []
+        primary_carrier = ""
+        primary_airline_name = ""
+        primary_flight_no = ""
+        dep_min: int | None = None
+
+        for seg_idx, seg in enumerate(segs):
+            if not isinstance(seg, dict):
+                continue
+            flights_in_seg = seg.get("flightList") or seg.get("flights") or [seg]
+            if not isinstance(flights_in_seg, list) or not flights_in_seg:
+                flights_in_seg = [seg]
+            dict_legs = [lg for lg in flights_in_seg if isinstance(lg, dict)] or [seg]
+
+            stops_val = seg.get("transferCount")
+            if stops_val is None:
+                stops_val = seg.get("stops")
+            if stops_val is None:
+                stops_val = max(0, len(dict_legs) - 1)
+            try:
+                seg_stops_list.append(max(0, int(stops_val)))
+            except (TypeError, ValueError):
+                seg_stops_list.append(max(0, len(dict_legs) - 1))
+
+            seg_dur = _parse_duration_minutes(
+                seg.get("duration") or seg.get("durationMinutes") or seg.get("flightDuration")
+            )
+            if seg_dur <= 0:
+                leg_dur_sum = sum(
+                    _parse_duration_minutes(lg.get("duration") or lg.get("durationMinutes") or lg.get("flightDuration"))
+                    for lg in dict_legs
+                )
+                seg_dur = leg_dur_sum
+            if seg_dur > 0:
+                seg_dur_list.append(seg_dur)
+
+            for leg_idx, lg in enumerate(dict_legs):
+                c_code = str(
+                    lg.get("marketAirlineCode")
+                    or lg.get("airlineCode")
+                    or lg.get("carrierCode")
+                    or ""
+                ).strip().upper()
+                f_no = str(lg.get("flightNo") or lg.get("flightNumber") or "").strip().upper()
+                if not c_code and len(f_no) >= 2:
+                    c_code = f_no[:2]
+                if c_code and c_code not in all_carrier_codes:
+                    all_carrier_codes.append(c_code)
+                if seg_idx == 0 and leg_idx == 0:
+                    primary_carrier = c_code
+                    primary_flight_no = f_no
+                    primary_airline_name = str(
+                        lg.get("marketAirlineName") or lg.get("airlineName") or c_code
+                    ).strip()
+                    dep_min = _extract_minutes_from_datetime(
+                        lg.get("departureDateTime")
+                        or lg.get("departureTime")
+                        or seg.get("departureDateTime")
+                    )
+
+        stops_int = max(seg_stops_list) if seg_stops_list else 0
+        dur_min = max(seg_dur_list) if seg_dur_list else 0
+
+        # Extract candidate fare entries (priceList or single priceInfo)
+        price_entries = itin.get("priceList") or []
+        if not isinstance(price_entries, list) or not price_entries:
+            single_p = itin.get("priceInfo") or itin.get("price")
+            price_entries = [single_p] if isinstance(single_p, dict) else [itin]
+
+        for p_entry in price_entries:
+            if not isinstance(p_entry, dict):
+                continue
+
+            price_scope = str(p_entry.get("priceScope") or p_entry.get("priceType") or "").strip().lower()
+            is_explicit_group_flag = bool(
+                p_entry.get("isGroupTotal")
+                or p_entry.get("isAllPassengerTotal")
+                or p_entry.get("isTotalPriceForAll")
+                or price_scope in ("group", "all", "order", "total_all_passengers", "all_passengers")
+            )
+            group_total_val = None
+            for gk in ("groupTotalPrice", "allPassengerTotalPrice", "grandTotal", "orderTotalPrice", "totalOrderPrice"):
+                v = _pos_num(p_entry.get(gk))
+                if v is not None:
+                    group_total_val = v
+                    break
+
+            pax_unverified = False
+            final_price: float | None = None
+
+            if group_total_val is not None and group_total_val >= 50:
+                final_price = group_total_val
+            elif is_explicit_group_flag:
+                cand = _pos_num(p_entry.get("totalPrice") or p_entry.get("displayPrice") or p_entry.get("price"))
+                if cand is not None and cand >= 50:
+                    final_price = cand
+            else:
+                # Check explicit per-adult price fields first
+                adult_unit = _pos_num(p_entry.get("adultTotalPrice"))
+                if adult_unit is None:
+                    ap = _pos_num(p_entry.get("adultPrice"))
+                    if ap is not None:
+                        at = _pos_num(p_entry.get("adultTax")) or 0.0
+                        adult_unit = ap + at
+
+                if adult_unit is not None and adult_unit >= 50:
+                    if not is_multi_pax:
+                        final_price = adult_unit
+                    elif children == 0 and infants == 0:
+                        final_price = adult_unit * adults
+                    else:
+                        child_unit = _pos_num(p_entry.get("childTotalPrice"))
+                        if child_unit is None and _pos_num(p_entry.get("childPrice")) is not None:
+                            child_unit = (_pos_num(p_entry.get("childPrice")) or 0.0) + (_pos_num(p_entry.get("childTax")) or 0.0)
+                        infant_unit = _pos_num(p_entry.get("infantTotalPrice"))
+                        if infant_unit is None and _pos_num(p_entry.get("infantPrice")) is not None:
+                            infant_unit = (_pos_num(p_entry.get("infantPrice")) or 0.0) + (_pos_num(p_entry.get("infantTax")) or 0.0)
+                        has_all_child = (children == 0) or (child_unit is not None)
+                        has_all_infant = (infants == 0) or (infant_unit is not None)
+                        if has_all_child and has_all_infant:
+                            final_price = (
+                                adult_unit * adults
+                                + (child_unit or 0.0) * children
+                                + (infant_unit or 0.0) * infants
+                            )
+                        else:
+                            # Cannot verify child/infant tariff cleanly -> keep conservative estimate & flag unverified
+                            final_price = adult_unit * adults + (child_unit or adult_unit) * children + (infant_unit or 0.0) * infants
+                            pax_unverified = True
+                else:
+                    # Generic `totalPrice` / `displayPrice` / `price + tax`
+                    raw_p = _pos_num(p_entry.get("totalPrice")) or _pos_num(p_entry.get("displayPrice"))
+                    if raw_p is None:
+                        base_p = _pos_num(p_entry.get("price")) or _pos_num(p_entry.get("salePrice"))
+                        tax_p = _pos_num(p_entry.get("tax")) or 0.0
+                        if base_p is not None:
+                            raw_p = base_p + tax_p
+                    if raw_p is not None and raw_p >= 50:
+                        if not is_multi_pax:
+                            final_price = raw_p
+                        elif price_scope in ("per_person", "adult", "per_adult") and children == 0 and infants == 0:
+                            final_price = raw_p * adults
+                        else:
+                            # Ambiguous multi-pax scope: do NOT allow it to falsely undercut verified multi-pax totals!
+                            final_price = raw_p
+                            pax_unverified = True
+
+            if final_price is None or final_price < 50:
+                continue
+
+            curr = str(p_entry.get("currency") or p_entry.get("currencyCode") or default_curr).strip().upper()
+            fare_name = str(
+                p_entry.get("fareName")
+                or p_entry.get("cabinName")
+                or p_entry.get("brandName")
+                or p_entry.get("productName")
+                or ""
+            )
+            is_basic = bool(
+                p_entry.get("isBasicEconomy")
+                or re.search(r"(?:basic\s*economy|light|super\s*saver|基础经济|无行李特惠|lite)", fare_name, re.IGNORECASE)
+            )
+
+            # Checked baggage pieces / weight
+            bag_pieces: int | None = None
+            bag_raw = p_entry.get("checkedBaggage") if "checkedBaggage" in p_entry else p_entry.get("baggage")
+            if isinstance(bag_raw, (int, float)):
+                bag_pieces = int(bag_raw)
+            elif isinstance(bag_raw, dict):
+                pc = bag_raw.get("pieces")
+                if pc is None:
+                    pc = bag_raw.get("pieceCount")
+                if pc is None:
+                    pc = bag_raw.get("checked")
+                wt = bag_raw.get("weight") or bag_raw.get("weightKg") or 0
+                if isinstance(pc, (int, float)):
+                    bag_pieces = int(pc)
+                elif isinstance(wt, (int, float)):
+                    bag_pieces = 1 if wt > 0 else 0
+            elif isinstance(bag_raw, str):
+                if re.search(r"(?:无免费托运|不含托运|0\s*(?:件|pc|kg)|no\s+checked)", bag_raw, re.IGNORECASE):
+                    bag_pieces = 0
+                else:
+                    m_pc = re.search(r"(\d+)\s*(?:件|pc|pcs|bag|bags)\b", bag_raw, re.IGNORECASE)
+                    if m_pc:
+                        bag_pieces = int(m_pc.group(1))
+                    else:
+                        m_kg = re.search(r"(\d+)\s*kg\b", bag_raw, re.IGNORECASE)
+                        if m_kg:
+                            bag_pieces = 1 if int(m_kg.group(1)) > 0 else 0
+                        elif re.search(r"含托运", bag_raw):
+                            bag_pieces = 1
+
+            if is_basic is False and bag_pieces == 0 and exclude_basic:
+                # Zero-baggage ultra-light fares behave like basic economy
+                is_basic = True
+
+            offer = {
+                "price": round(float(final_price), 2),
+                "currency": curr,
+                "carrier_code": primary_carrier,
+                "all_carriers": all_carrier_codes,
+                "airline_name": primary_airline_name,
+                "flight_no": primary_flight_no,
+                "stops": stops_int,
+                "dep_min": dep_min,
+                "duration_min": dur_min,
+                "bag_pieces": bag_pieces,
+                "is_basic": is_basic,
+                "pax_unverified": pax_unverified,
+            }
+            all_offers.append(offer)
+
+            if max_stops is not None and stops_int > max_stops:
+                continue
+            if include_airlines and (not all_carrier_codes or not all(c in include_airlines for c in all_carrier_codes)):
+                continue
+            if exclude_airlines and any(c in exclude_airlines for c in all_carrier_codes):
+                continue
+            if dep_win_min and (dep_min is None or not (dep_win_min[0] <= dep_min <= dep_win_min[1])):
+                continue
+            if max_dur > 0 and (dur_min <= 0 or dur_min > max_dur):
+                continue
+            if exclude_basic and is_basic:
+                continue
+            if checked_bags > 0 and (bag_pieces is None or bag_pieces < checked_bags):
+                continue
+            matched_offers.append(offer)
+
+    if not all_offers:
+        return None
+    if not matched_offers:
+        raise NoMatchingInventoryError(
+            f"{platform} 在 {origin}→{dest} ({watch.check_in}) 共查到 {len(all_offers)} 个航班报价，但无符合全部筛选条件的航班。"
+        )
+
+    # Align currencies before taking min — fail CLOSED if a mixed-currency pool cannot convert every offer!
+    distinct_currs = {str(o["currency"] or default_curr).upper() for o in matched_offers}
+    comparable: list[tuple[dict[str, Any], float, str]] = []
+    for o in matched_offers:
+        oc = str(o["currency"] or default_curr).upper()
+        op = float(o["price"])
+        if oc == default_curr:
+            comparable.append((o, op, default_curr))
+        else:
+            rate, _, _ = get_live_rate(oc, default_curr, allow_fallback=False)
+            if rate is not None and rate > 0:
+                comparable.append((o, round(op * rate, 2), default_curr))
+            elif len(distinct_currs) == 1:
+                comparable.append((o, op, oc))
+            else:
+                raise RuntimeError(
+                    f"{platform} XHR 返回多币种报价（{', '.join(sorted(distinct_currs))}）且暂缺 {oc}→{default_curr} 实时汇率，已拒绝局部丢弃与混币比价。"
+                )
+
+    if not comparable:
+        raise RuntimeError(f"{platform} XHR 返回外币报价但暂缺实时汇率，已拒绝混币比价。")
+
+    # Prefer offers with verified multi-pax total over ambiguous pax scope, then lowest aligned price
+    best, best_price, best_curr = min(comparable, key=lambda x: (1 if x[0]["pax_unverified"] else 0, x[1]))
+    unverified_filters: list[str] = ["多人总价口径"] if best["pax_unverified"] else []
+
+    route_str = f"{origin}↔{dest}" if watch.check_out else f"{origin}→{dest}"
+    stop_label = "直飞" if best["stops"] == 0 else f"中转{best['stops']}次"
+    note_parts = [route_str, "含税总价", stop_label]
+    if best["airline_name"] or best["flight_no"]:
+        note_parts.append(f"{best['airline_name']} {best['flight_no']}".strip())
+    note_parts.extend(_build_flight_filter_tags(extra))
+    note_parts.append("XHR结构化核验")
+    if unverified_filters:
+        note_parts.append(f"⚠️未核验:{'/'.join(unverified_filters)}")
+
+    return ProviderResult(
+        price=round(best_price, 2),
+        currency=best_curr,
+        source_platform=platform,
+        platform_code=platform_code,
+        source_url=source_url,
+        typical_low=watch.typical_low,
+        typical_high=watch.typical_high,
+        note=" · ".join(note_parts),
+        raw_meta={"verified_via_xhr": True, "unverified_filters": unverified_filters},
+    )
+
+
+def _compute_trip_visible_text_filter_status(extra: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Split requested flight filters into `(verified_tags, unverified_filters)` for Trip.com's
+    visible-text fallback so MiniTrip NEVER falsely claims unverified filters or multi-pax totals were applied.
+    """
+    verified: list[str] = []
+    unverified: list[str] = []
+
+    adults = _parse_int(extra.get("adults"), 1, minimum=1)
+    children = _parse_int(extra.get("children"), 0, minimum=0)
+    infants = _parse_int(extra.get("infants"), 0, minimum=0)
+    if adults > 1 or children > 0 or infants > 0:
+        # Trip.com showfarefirst sidebar & date strip display per-adult fares, NOT multi-pax totals!
+        unverified.append("多人总价口径(页面常显单人价)")
+
+    seat = str(extra.get("seat") or "economy").lower()
+    seat_zh = {"premium_economy": "超经", "business": "商务舱", "first": "头等舱"}.get(seat)
+    if seat_zh:
+        verified.append(seat_zh)
+
+    max_stops = _resolve_max_stops(extra)
+    if max_stops is not None and max_stops > 0:
+        unverified.append("中转次数")
+
+    if _parse_int(extra.get("checked_bags"), 0, minimum=0) > 0:
+        unverified.append("托运行李")
+    if _parse_int(extra.get("carry_on_bags"), 0, minimum=0) > 0:
+        unverified.append("登机箱")
+    if seat == "economy" and _parse_bool(extra.get("exclude_basic_economy"), True):
+        unverified.append("排除基础经济舱")
+    if _parse_time_window_minutes(extra.get("departure_time_window")):
+        unverified.append("起飞时段")
+    if _parse_int(extra.get("max_duration_minutes"), 0, minimum=0) > 0:
+        unverified.append("最长飞行时长")
+    return verified, unverified
+
+
 def _parse_trip_flight_page(
     visible_text: str,
     watch: PriceWatch,
@@ -203,6 +668,8 @@ def _parse_trip_flight_page(
     Extracts:
     1) Individual airline sidebar lowest quotes (honoring `airlines` / `airlines_exclude`),
     2) Exact selected-date fare right beneath e.g. `Mar 18–Mar 22` / `Mar 18`.
+    Honesty guarantee: ONLY displays filter tags actually enforced; explicitly annotates any
+    `unverified_filters` (such as baggage / basic economy) instead of falsely claiming compliance.
     """
     extra = watch.extra_params or {}
     default_curr = (watch.currency or "CNY").upper()
@@ -238,6 +705,23 @@ def _parse_trip_flight_page(
     chosen_curr = default_curr
     chosen_airline = ""
 
+    def _align_trip_offers(cands: list[tuple[float, str, str]]) -> list[tuple[float, str, str]]:
+        distinct = {c[1] for c in cands}
+        if len(distinct) <= 1:
+            return cands
+        aligned: list[tuple[float, str, str]] = []
+        for val, curr, air_name in cands:
+            if curr == default_curr:
+                aligned.append((val, default_curr, air_name))
+            else:
+                rate, _, _ = get_live_rate(curr, default_curr, allow_fallback=False)
+                if rate is None or rate <= 0:
+                    raise RuntimeError(
+                        f"Trip.com 航司报价含多币种（{', '.join(sorted(distinct))}）且暂缺 {curr}→{default_curr} 实时汇率，已拒绝跨币种直接比大小。"
+                    )
+                aligned.append((round(val * rate, 2), default_curr, air_name))
+        return aligned
+
     if include_airlines or exclude_airlines:
         filtered = []
         for val, curr, air_name in airline_offers:
@@ -252,29 +736,32 @@ def _parse_trip_flight_page(
                     f"Trip.com 在 {origin}→{dest} ({watch.check_in}) 有航班，但无符合指定航司条件的报价。"
                 )
         else:
-            best_air = min(filtered, key=lambda x: x[0])
+            best_air = min(_align_trip_offers(filtered), key=lambda x: x[0])
             chosen_price, chosen_curr, chosen_airline = best_air
     else:
         if date_strip_offer is not None:
             chosen_price, chosen_curr = date_strip_offer
             if airline_offers:
-                best_air = min(airline_offers, key=lambda x: x[0])
-                if abs(best_air[0] - chosen_price) / max(chosen_price, 1) < 0.08:
+                best_air = min(_align_trip_offers(airline_offers), key=lambda x: x[0])
+                if best_air[1] == chosen_curr and abs(best_air[0] - chosen_price) / max(chosen_price, 1) < 0.08:
                     chosen_airline = best_air[2]
         elif airline_offers:
-            best_air = min(airline_offers, key=lambda x: x[0])
+            best_air = min(_align_trip_offers(airline_offers), key=lambda x: x[0])
             chosen_price, chosen_curr, chosen_airline = best_air
 
     if chosen_price is None:
         return None
 
+    verified_tags, unverified_filters = _compute_trip_visible_text_filter_status(extra)
     route_str = f"{origin}↔{dest}" if watch.check_out else f"{origin}→{dest}"
     note_parts = [route_str, "含税总价"]
     if max_stops == 0:
         note_parts.append("直飞")
     if chosen_airline:
         note_parts.append(chosen_airline)
-    note_parts.extend(_build_flight_filter_tags(extra))
+    note_parts.extend(verified_tags)
+    if unverified_filters:
+        note_parts.append(f"⚠️未核验:{'/'.join(unverified_filters)}")
 
     return ProviderResult(
         price=round(chosen_price, 2),
@@ -285,6 +772,7 @@ def _parse_trip_flight_page(
         typical_low=watch.typical_low,
         typical_high=watch.typical_high,
         note=" · ".join(note_parts),
+        raw_meta={"verified_via_xhr": False, "unverified_filters": unverified_filters},
     )
 
 
@@ -367,47 +855,59 @@ class GoogleFlightsProvider(BasePriceProvider):
             f"?depdate={watch.check_in}&cabin=y_s&adult={adults}&child={children}&infant={infants}"
         )
 
-    async def _fetch_via_trip_flights(self, watch: PriceWatch, origin: str, dest: str) -> ProviderResult:
-        trip_url = self._build_trip_flights_url(watch, origin, dest)
-        pages = await render_urls_in_persistent_browser([("trip_flight", trip_url)], wait_ms=4800)
-        pg = pages["trip_flight"]
-        if pg.verification_required:
-            raise VerificationRequiredError(pg.error or "Trip.com 触发验证提示")
+    def _parse_trip_rendered_page(self, pg, watch: PriceWatch, origin: str, dest: str, trip_url: str) -> ProviderResult:
+        if pg.verification_required or pg.status in (403, 429, 432):
+            raise VerificationRequiredError(pg.error or f"Trip.com 触发访问受限/验证提示（HTTP {pg.status}）")
         if pg.error:
             raise RuntimeError(pg.error)
+        xhr_res = _parse_structured_flight_xhr(
+            getattr(pg, "xhr_json", None) or [],
+            watch,
+            origin,
+            dest,
+            platform="Trip.com",
+            platform_code="trip",
+            source_url=trip_url,
+        )
+        if xhr_res is not None:
+            return xhr_res
         res = _parse_trip_flight_page(pg.visible_text, watch, origin, dest, trip_url)
         if res is None:
             raise RuntimeError(f"Trip.com 暂未解析出 {origin}→{dest} ({watch.check_in}) 的可用航班报价")
         return res
 
-    async def _fetch_via_ctrip_flights(self, watch: PriceWatch, origin: str, dest: str) -> ProviderResult:
-        ctrip_url = self._build_ctrip_flights_url(watch, origin, dest)
-        pages = await render_urls_in_persistent_browser([("ctrip_flight", ctrip_url)], wait_ms=4000)
-        pg = pages["ctrip_flight"]
+    def _parse_ctrip_rendered_page(self, pg, watch: PriceWatch, origin: str, dest: str, ctrip_url: str) -> ProviderResult:
         if pg.verification_required or pg.status in (403, 429, 432) or "whaleguard" in (pg.visible_text or "").lower():
             raise VerificationRequiredError(
-                "携程触发风控拦截（如需监控携程，可先让 Agent 打开浏览器登录携程账号后再试）。"
+                "携程触发风控拦截（可由宿主云浏览器核验回填，或在本地浏览器登录携程账号后再试）。"
             )
         if pg.error:
             raise RuntimeError(pg.error)
-        nums = [
-            float(m.replace(",", ""))
-            for m in re.findall(r"[¥￥]\s*([0-9]{1,2},?[0-9]{3})", pg.visible_text or "")
-            if float(m.replace(",", "")) >= 200
-        ]
-        if not nums:
-            raise RuntimeError("携程页面暂未解析出可用航班价格")
-        lowest = min(nums)
-        return ProviderResult(
-            price=round(lowest, 2),
-            currency="CNY",
-            source_platform="携程",
+        # Strict XHR structured JSON only — NEVER blind-regex `¥[0-9]+` across page text!
+        xhr_res = _parse_structured_flight_xhr(
+            getattr(pg, "xhr_json", None) or [],
+            watch,
+            origin,
+            dest,
+            platform="携程",
             platform_code="ctrip",
             source_url=ctrip_url,
-            typical_low=watch.typical_low,
-            typical_high=watch.typical_high,
-            note=f"{origin}↔{dest} · 含税参考价" if watch.check_out else f"{origin}→{dest} · 含税参考价",
         )
+        if xhr_res is None:
+            raise RuntimeError(
+                "携程未返回结构化航班 JSON 数据包（为保证价格与舱位筛选准确度拒绝正则盲猜，可登录会话或由宿主浏览器核验回填）。"
+            )
+        return xhr_res
+
+    async def _fetch_via_trip_flights(self, watch: PriceWatch, origin: str, dest: str) -> ProviderResult:
+        trip_url = self._build_trip_flights_url(watch, origin, dest)
+        pages = await render_urls_in_persistent_browser([("trip_flight", trip_url)], wait_ms=4800)
+        return self._parse_trip_rendered_page(pages["trip_flight"], watch, origin, dest, trip_url)
+
+    async def _fetch_via_ctrip_flights(self, watch: PriceWatch, origin: str, dest: str) -> ProviderResult:
+        ctrip_url = self._build_ctrip_flights_url(watch, origin, dest)
+        pages = await render_urls_in_persistent_browser([("ctrip_flight", ctrip_url)], wait_ms=4200)
+        return self._parse_ctrip_rendered_page(pages["ctrip_flight"], watch, origin, dest, ctrip_url)
 
     async def _fetch_via_serpapi(self, watch: PriceWatch, origin: str, dest: str) -> ProviderResult:
         extra = watch.extra_params or {}
@@ -729,21 +1229,29 @@ class GoogleFlightsProvider(BasePriceProvider):
 
         def _sync_search():
             searcher = SearchFlights()
-            if proxy_url:
-                try:
-                    sess = searcher.client._session()
+            try:
+                sess = searcher.client._session()
+                if proxy_url:
                     sess.proxies = {"http": proxy_url, "https": proxy_url}
-                except Exception:
-                    pass
-            return searcher.search(
+                # Avoid libcurl error (77) on Windows when `.venv/certifi/cacert.pem` is under a non-ASCII folder
+                if sys.platform == "win32":
+                    from curl_cffi import CurlOpt
+
+                    opts = dict(getattr(sess, "curl_options", None) or {})
+                    opts[CurlOpt.SSL_OPTIONS] = 16
+                    sess.curl_options = opts
+            except Exception:
+                pass
+            res_list = searcher.search(
                 filters,
                 top_n=5,
                 currency=(watch.currency or "CNY").upper(),
                 language="zh-CN",
             )
+            return res_list, bool(getattr(searcher, "sparse_passenger_mix", False))
 
         try:
-            results = await asyncio.to_thread(_sync_search)
+            results, sparse_mix = await asyncio.to_thread(_sync_search)
         except (SearchConnectionError, SearchTimeoutError) as exc:
             raise RuntimeError(
                 "当前网络暂无法直连 Google Flights（海外服务器或开启本机代理后将自动加入比价）"
@@ -754,22 +1262,85 @@ class GoogleFlightsProvider(BasePriceProvider):
             raise RuntimeError(f"Google Flights 返回异常：{exc}") from exc
 
         if not results:
+            if sparse_mix:
+                raise RuntimeError(
+                    "Google Flights 免浏览器通道对含儿童/婴儿的组合未内联报价，已避免误判售罄（将优先参考其他平台或宿主浏览器核验）。"
+                )
             raise NoMatchingInventoryError(
                 f"Google Flights 暂未找到符合筛选条件的 {origin}→{dest} ({watch.check_in}) 可售航班"
             )
 
-        best_item = results[0]
+        # Pick the genuine cheapest flight/combo across all returned candidates (round-trip `_expand_multi_leg` is not globally sorted)
+        def _combo_price(item: Any) -> float:
+            seg = item[0] if isinstance(item, tuple) else item
+            p = getattr(seg, "price", None)
+            return float(p) if isinstance(p, (int, float)) and p > 0 else float("inf")
+
+        valid_results = [r for r in results if _combo_price(r) < float("inf")]
+        if not valid_results:
+            raise NoMatchingInventoryError(
+                f"Google Flights 暂未返回有效价格的 {origin}→{dest} ({watch.check_in}) 航班"
+            )
+
+        def _combo_segments(item: Any) -> list[Any]:
+            return list(item) if isinstance(item, tuple) else [item]
+
+        def _is_mixed_cabin(item: Any) -> bool:
+            return any(bool(getattr(seg, "mixed_cabin", False)) for seg in _combo_segments(item))
+
+        def _is_self_transfer(item: Any) -> bool:
+            return any(bool(getattr(seg, "self_transfer", False)) for seg in _combo_segments(item))
+
+        seat_pref = str(extra.get("seat") or "economy").lower()
+        selected_pool = valid_results
+        mixed_cabin_warning = False
+        if seat_pref in ("premium_economy", "business", "first"):
+            pure_cabin_pool = [r for r in valid_results if not _is_mixed_cabin(r)]
+            if pure_cabin_pool:
+                selected_pool = pure_cabin_pool
+            else:
+                mixed_cabin_warning = True
+
+        best_item = min(selected_pool, key=_combo_price)
         outbound = best_item[0] if isinstance(best_item, tuple) else best_item
+        has_self_transfer = _is_self_transfer(best_item)
         price = float(outbound.price)
         curr = str(getattr(outbound, "currency", None) or watch.currency or "CNY").upper()
         airline = getattr(outbound, "primary_airline_name", "") or ""
-        stops_count = getattr(outbound, "stops", 0)
+        stops_count = max(int(getattr(seg, "stops", 0) or 0) for seg in _combo_segments(best_item))
         first_leg = outbound.legs[0] if getattr(outbound, "legs", None) else None
         flight_no = (
             f"{first_leg.airline.name}{first_leg.flight_number}"
             if first_leg and getattr(first_leg, "flight_number", None)
             else ""
         )
+
+        # Honestly surface any filters ignored by `fli`'s tfs search-page transport (e.g. bags / exclude_basic_economy)
+        fli_ignored: set[str] = set()
+        try:
+            from fli.search._tfs import unsupported_filters as _fli_unsupported
+
+            fli_ignored = set(_fli_unsupported(filters) or [])
+        except Exception:
+            fli_ignored = set()
+
+        unverified_filters: list[str] = []
+        if "exclude_basic_economy" in fli_ignored and getattr(filters, "exclude_basic_economy", False):
+            unverified_filters.append("排除基础经济舱")
+        if "bags" in fli_ignored and getattr(filters, "bags", None) is not None:
+            if getattr(filters.bags, "checked_bags", 0) > 0:
+                unverified_filters.append("托运行李")
+            if getattr(filters.bags, "carry_on", False):
+                unverified_filters.append("登机箱")
+        if mixed_cabin_warning:
+            unverified_filters.append("混舱")
+
+        verified_extra = dict(extra)
+        if "exclude_basic_economy" in fli_ignored:
+            verified_extra["exclude_basic_economy"] = False
+        if "bags" in fli_ignored:
+            verified_extra["checked_bags"] = 0
+            verified_extra["carry_on_bags"] = 0
 
         stop_label = "直飞" if stops_count == 0 else f"中转{stops_count}次"
         note_bits = [
@@ -779,7 +1350,13 @@ class GoogleFlightsProvider(BasePriceProvider):
         ]
         if airline:
             note_bits.append(f"{airline} {flight_no}".strip())
-        note_bits.extend(_build_flight_filter_tags(extra))
+        note_bits.extend(_build_flight_filter_tags(verified_extra))
+        if has_self_transfer:
+            note_bits.append("⚠️非联程(自行转机)")
+        if mixed_cabin_warning:
+            note_bits.append("⚠️含混舱")
+        if unverified_filters:
+            note_bits.append(f"⚠️未核验:{'/'.join(unverified_filters)}")
 
         return ProviderResult(
             price=round(price, 2),
@@ -790,6 +1367,11 @@ class GoogleFlightsProvider(BasePriceProvider):
             typical_low=watch.typical_low,
             typical_high=watch.typical_high,
             note=" · ".join(note_bits),
+            raw_meta={
+                "unverified_filters": unverified_filters,
+                "mixed_cabin": mixed_cabin_warning,
+                "self_transfer": has_self_transfer,
+            },
         )
 
     def _resolve_platforms(self, watch: PriceWatch) -> list[str]:
@@ -809,17 +1391,56 @@ class GoogleFlightsProvider(BasePriceProvider):
             raise ValueError("机票监控需要填写出发日期 (check_in: YYYY-MM-DD)")
 
         target_curr = (watch.currency or "CNY").upper()
+        # Warm live FX cache asynchronously before sync XHR/HTML parsers run
+        try:
+            await get_live_rate_async("USD", target_curr, allow_fallback=False)
+        except Exception:
+            pass
         platforms = self._resolve_platforms(watch)
+
+        # If BOTH browser-backed platforms (`trip` & `ctrip`) are requested AND neither method is mocked
+        # on the instance, batch them into ONE Chromium session to eliminate double cold starts!
+        batched_browser_pages: dict[str, Any] = {}
+        browser_plats = [p for p in platforms if p in ("trip", "ctrip")]
+        if (
+            len(browser_plats) > 1
+            and "_fetch_via_trip_flights" not in self.__dict__
+            and "_fetch_via_ctrip_flights" not in self.__dict__
+        ):
+            batch_targets: list[tuple[str, str]] = []
+            for bp in browser_plats:
+                if bp == "trip":
+                    batch_targets.append(("trip", self._build_trip_flights_url(watch, origin, dest)))
+                elif bp == "ctrip":
+                    batch_targets.append(("ctrip", self._build_ctrip_flights_url(watch, origin, dest)))
+            try:
+                batched_browser_pages = await render_urls_in_persistent_browser(batch_targets, wait_ms=4800)
+            except Exception:
+                batched_browser_pages = {}
 
         async def _run_one(plat: str) -> tuple[str, ProviderResult | None, dict[str, Any]]:
             if plat == "trip":
                 fallback_url = self._build_trip_flights_url(watch, origin, dest)
                 p_name, p_code = "Trip.com", "trip"
-                coro = self._fetch_via_trip_flights(watch, origin, dest)
+                if "trip" in batched_browser_pages:
+                    async def _from_batch_trip():
+                        return self._parse_trip_rendered_page(
+                            batched_browser_pages["trip"], watch, origin, dest, fallback_url
+                        )
+                    coro = _from_batch_trip()
+                else:
+                    coro = self._fetch_via_trip_flights(watch, origin, dest)
             elif plat == "ctrip":
                 fallback_url = self._build_ctrip_flights_url(watch, origin, dest)
                 p_name, p_code = "携程", "ctrip"
-                coro = self._fetch_via_ctrip_flights(watch, origin, dest)
+                if "ctrip" in batched_browser_pages:
+                    async def _from_batch_ctrip():
+                        return self._parse_ctrip_rendered_page(
+                            batched_browser_pages["ctrip"], watch, origin, dest, fallback_url
+                        )
+                    coro = _from_batch_ctrip()
+                else:
+                    coro = self._fetch_via_ctrip_flights(watch, origin, dest)
             elif plat == "amadeus":
                 fallback_url = self._build_google_flights_url(origin, dest, watch.check_in or "", watch.check_out)
                 p_name, p_code = "Amadeus GDS", "google_flights"
@@ -839,9 +1460,9 @@ class GoogleFlightsProvider(BasePriceProvider):
                 orig_curr = (res.currency or target_curr).upper()
                 norm_price = orig_price
                 if orig_curr != target_curr and orig_price > 0:
-                    rate, _, _ = get_live_rate(orig_curr, target_curr)
+                    rate, _, _ = await get_live_rate_async(orig_curr, target_curr, allow_fallback=False)
                     if rate is None or rate <= 0:
-                        raise RuntimeError(f"暂缺 {orig_curr}→{target_curr} 汇率，已跳过假换算防误报")
+                        raise RuntimeError(f"暂缺 {orig_curr}→{target_curr} 实时汇率，已跳过假换算防误报")
                     norm_price = round(orig_price * rate, 2)
                 quote = {
                     "platform": res.source_platform or p_name,
@@ -916,12 +1537,18 @@ class GoogleFlightsProvider(BasePriceProvider):
             setattr(err, "platform_quotes", non_ok)
             raise err
 
-        ok_items.sort(key=lambda pair: float(pair[1]["price"]))
-        win_res, win_quote = ok_items[0]
+        # Strictly prioritize platforms that verified the MOST requested filters (fewest `unverified_filters`),
+        # breaking ties by lowest tax-included price — so an unverified fallback NEVER falsely undercuts a
+        # strictly verified quote!
+        ranked_items = sorted(
+            ok_items,
+            key=lambda pair: (len((pair[0].raw_meta or {}).get("unverified_filters") or []), float(pair[1]["price"])),
+        )
+        win_res, win_quote = ranked_items[0]
         win_quote["is_lowest"] = True
 
-        all_quotes = [q for _, q in ok_items] + non_ok
-        compare_suffix = f" · 已比价 {len(ok_items)} 家平台" if len(ok_items) > 1 else ""
+        all_quotes = [q for _, q in ranked_items] + non_ok
+        compare_suffix = f" · 已比价 {len(ranked_items)} 家平台" if len(ranked_items) > 1 else ""
 
         return ProviderResult(
             price=win_quote["price"],
@@ -932,5 +1559,8 @@ class GoogleFlightsProvider(BasePriceProvider):
             typical_low=win_res.typical_low,
             typical_high=win_res.typical_high,
             note=f"{win_res.note}{compare_suffix}",
-            raw_meta={"platform_quotes": all_quotes},
+            raw_meta={
+                "platform_quotes": all_quotes,
+                "unverified_filters": (win_res.raw_meta or {}).get("unverified_filters", []),
+            },
         )

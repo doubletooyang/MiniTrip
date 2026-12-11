@@ -19,9 +19,16 @@ frontend/tsconfig.tsbuildinfo
 .env.*
 !.env.example
 data/
-*.db
+*.db*
 *.sqlite*
 *.log
+fx_cache.json
+
+# Release archives
+*.zip
+
+# Pytest temporary fixtures
+backend/tests/.test_*
 
 # OS / IDE
 .DS_Store

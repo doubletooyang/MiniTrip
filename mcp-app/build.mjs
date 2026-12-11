@@ -19,13 +19,14 @@ const result = await esbuild.build({
 
 const jsBundle = result.outputFiles[0].text;
 const cssRaw = fs.readFileSync(path.join(__dirname, "src", "styles.css"), "utf-8");
+const cssMin = (await esbuild.transform(cssRaw, { loader: "css", minify: true })).code;
 const template = fs.readFileSync(path.join(__dirname, "src", "template.html"), "utf-8");
 
 // Prevent accidental </script> termination inside bundled strings
 const safeJs = jsBundle.replace(/<\/script>/gi, "<\\/script>");
 const html = template
-  .replace("/*__MINITRIP_CSS__*/", cssRaw)
-  .replace("/*__MINITRIP_JS__*/", safeJs);
+  .replace("/*__MINITRIP_CSS__*/", () => cssMin.trim())
+  .replace("/*__MINITRIP_JS__*/", () => safeJs);
 
 fs.mkdirSync(outDir, { recursive: true });
 fs.writeFileSync(outPath, html, "utf-8");

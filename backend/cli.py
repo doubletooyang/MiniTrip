@@ -10,10 +10,6 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from app.services.scheduler import poll_due_watches_once
-from app.services.updater import check_for_updates
-import mcp_server
-
 
 def _load_json_arg(raw: str | None) -> dict[str, Any]:
     if not raw:
@@ -83,6 +79,29 @@ def main(argv: list[str] | None = None) -> int:
     p_tis.add_argument("--file", required=True, help="Path to share bundle JSON")
     p_tis.add_argument("--title", default="")
 
+    p_tol = s_trip.add_parser("offline-link", help="Generate zero-server `#s=v1...` offline PWA link for phone")
+    p_tol.add_argument("trip_id", type=int)
+    p_tol.add_argument("--base-url", default="")
+    p_tol.add_argument("--no-watches", action="store_true")
+    p_tol.add_argument("--no-expenses", action="store_true")
+    p_tol.add_argument("--html", action="store_true", help="Also emit a <15 KB self-redirecting .html pocket card file")
+    p_tol.add_argument("--snapshot-file", action="store_true", help="Also emit a standalone .minitrip.json offline bundle file")
+    p_tol.add_argument("--omit-url", action="store_true", help="Omit raw Base64 offline_url from stdout when emitting file attachments")
+
+    p_tesnap = s_trip.add_parser("export-snapshot", help="Export standalone .minitrip.json offline PWA snapshot bundle")
+    p_tesnap.add_argument("trip_id", type=int)
+    p_tesnap.add_argument("--out", default="", help="Optional output .minitrip.json file path")
+    p_tesnap.add_argument("--no-watches", action="store_true")
+    p_tesnap.add_argument("--no-expenses", action="store_true")
+
+    p_tas = s_trip.add_parser("apply-sync", help="Apply offline mobile PWA sync payload (`minitrip_sync_v1`)")
+    p_tas.add_argument("trip_id", type=int)
+    p_tas.add_argument("--json", required=True, dest="payload_json", help="Sync JSON string or @file.json")
+
+    p_tics = s_trip.add_parser("export-ics", help="Export RFC 5545 .ics calendar file for native offline phone calendar")
+    p_tics.add_argument("trip_id", type=int)
+    p_tics.add_argument("--out", default="", help="Optional output .ics file path")
+
     # --- day ---
     p_day = sub.add_parser("day", help="Daily itinerary & map bindings")
     s_day = p_day.add_subparsers(dest="action", required=True)
@@ -103,6 +122,10 @@ def main(argv: list[str] | None = None) -> int:
     p_dd = s_day.add_parser("delete")
     p_dd.add_argument("trip_id", type=int)
     p_dd.add_argument("day_number", type=int)
+
+    p_dr = s_day.add_parser("reorder", help="Reorder days by comma-separated day IDs")
+    p_dr.add_argument("trip_id", type=int)
+    p_dr.add_argument("--ids", required=True, help="Comma-separated ordered day IDs, e.g. 3,1,2")
 
     p_dm = s_day.add_parser("set-map")
     p_dm.add_argument("trip_id", type=int)
@@ -143,6 +166,13 @@ def main(argv: list[str] | None = None) -> int:
     p_wbl.add_argument("--platform", default="")
     p_wbl.add_argument("--source", default="agent")
 
+    p_wrq = s_w.add_parser("record-quote", help="Record a host-browser-verified member price quote")
+    p_wrq.add_argument("watch_id", type=int)
+    p_wrq.add_argument("--json", required=True, dest="payload_json", help="JSON object or @file.json")
+
+    p_wvb = s_w.add_parser("verify-brief", help="Get exact dated URLs & filter checklist for host-browser verification")
+    p_wvb.add_argument("watch_id", type=int)
+
     # --- ledger ---
     p_l = sub.add_parser("ledger", help="Multi-currency expenses & receipt OCR inbox")
     s_l = p_l.add_subparsers(dest="action", required=True)
@@ -161,6 +191,15 @@ def main(argv: list[str] | None = None) -> int:
     p_lr = s_l.add_parser("receipts")
     p_lr.add_argument("trip_id", type=int)
 
+    p_lgr = s_l.add_parser("get-receipt", help="Inspect a pending receipt's metadata and local image path")
+    p_lgr.add_argument("trip_id", type=int)
+    p_lgr.add_argument("receipt_id", type=int)
+
+    p_lu = s_l.add_parser("update-expense", help="Update an existing expense by ID")
+    p_lu.add_argument("trip_id", type=int)
+    p_lu.add_argument("expense_id", type=int)
+    p_lu.add_argument("--json", required=True, dest="payload_json")
+
     p_lcr = s_l.add_parser("convert-receipt")
     p_lcr.add_argument("trip_id", type=int)
     p_lcr.add_argument("receipt_id", type=int)
@@ -175,7 +214,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_sc = s_s.add_parser("import-cookies")
     p_sc.add_argument("--file", required=True)
-    p_sc.add_argument("--domain", default="")
+    p_sc.add_argument("--domain", default="", dest="cookie_domain")
 
     p_sn = s_s.add_parser("add-channel")
     p_sn.add_argument("--name", required=True)
@@ -200,10 +239,84 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
+    # Zero-overhead fast paths (never import `mcp` SDK or `apscheduler`!)
+    if args.domain == "version":
+        from app.services.updater import check_for_updates
+
+        _print_out(check_for_updates(force=args.force))
+        return 0
+
+    if args.domain == "pair-phone" or (args.domain == "session" and args.action == "pair-phone"):
+        from app.services.auth_pairing import build_phone_pair_payload
+
+        _print_out(build_phone_pair_payload())
+        return 0
+
+    if args.domain == "bricks" and args.action == "get":
+        from app.services.bricks import load_bricks_config
+
+        _print_out(load_bricks_config())
+        return 0
+
+    if args.domain == "watch" and args.action == "booking-link":
+        from app.services.affiliate import build_booking_url, detect_affiliate_platform
+
+        raw_u = (args.url or "").strip()
+        booking = build_booking_url(raw_u, args.platform or None, source=args.source)
+        detected = detect_affiliate_platform(raw_u, args.platform or None)
+        _print_out(
+            {
+                "original_url": raw_u,
+                "booking_url": booking,
+                "platform": detected or (args.platform or "direct"),
+                "affiliate_wrapped": bool(booking and booking != raw_u),
+            }
+        )
+        return 0
+
+    if args.domain == "trip" and args.action == "list":
+        from sqlalchemy import select
+        from sqlalchemy.orm import selectinload
+        from app.database import SessionLocal, init_db
+        from app.models import Trip
+
+        init_db()
+        with SessionLocal() as db:
+            trips = list(
+                db.scalars(select(Trip).options(selectinload(Trip.days)).order_by(Trip.updated_at.desc(), Trip.id.desc()))
+            )
+            _print_out(
+                [
+                    {
+                        "id": t.id,
+                        "title": t.title,
+                        "destination": t.destination,
+                        "start_date": t.start_date,
+                        "end_date": t.end_date,
+                        "base_currency": t.base_currency,
+                        "local_currency": t.local_currency,
+                        "total_budget": t.total_budget,
+                        "map_provider": t.map_provider,
+                        "map_url": t.map_url,
+                        "members": t.members or ["我"],
+                        "days_total": len(t.days),
+                        "days_completed": sum(1 for d in t.days if d.is_completed),
+                    }
+                    for t in trips
+                ]
+            )
+        return 0
+
+    if args.domain == "watch" and args.action == "poll-due":
+        from app.services.scheduler import poll_due_watches_once
+
+        _print_out(asyncio.run(poll_due_watches_once(trip_id=args.trip_id, force=args.force)))
+        return 0
+
+    import mcp_server
+
     if args.domain == "trip":
-        if args.action == "list":
-            _print_out(mcp_server.list_trips())
-        elif args.action == "create":
+        if args.action == "create":
             members = [m.strip() for m in args.members.split(",") if m.strip()] if args.members else None
             _print_out(
                 mcp_server.create_trip(
@@ -243,6 +356,63 @@ def main(argv: list[str] | None = None) -> int:
         elif args.action == "import-share":
             raw = Path(args.file).read_text(encoding="utf-8")
             _print_out(mcp_server.import_trip_share_bundle(raw, title_override=args.title))
+        elif args.action == "offline-link":
+            _print_out(
+                mcp_server.generate_trip_offline_link(
+                    args.trip_id,
+                    base_url=args.base_url,
+                    include_watches=not args.no_watches,
+                    include_expenses=not args.no_expenses,
+                    emit_html_card=bool(args.html),
+                    emit_snapshot_file=bool(args.snapshot_file),
+                    omit_inline_url=bool(args.omit_url),
+                )
+            )
+        elif args.action == "export-snapshot":
+            from sqlalchemy import select
+            from sqlalchemy.orm import selectinload
+            from app.database import SessionLocal, init_db
+            from app.models import PriceWatch, Trip
+            from app.services.snapshot_link import build_trip_offline_snapshot_dict, write_offline_snapshot_json
+
+            init_db()
+            with SessionLocal() as db:
+                trip = db.scalar(
+                    select(Trip)
+                    .options(
+                        selectinload(Trip.days),
+                        selectinload(Trip.expenses),
+                        selectinload(Trip.price_watches).selectinload(PriceWatch.snapshots),
+                    )
+                    .where(Trip.id == args.trip_id)
+                )
+                if not trip:
+                    _print_out({"error": f"Trip {args.trip_id} not found"})
+                    return 1
+                snap_dict = build_trip_offline_snapshot_dict(
+                    trip,
+                    include_watches=not args.no_watches,
+                    include_expenses=not args.no_expenses,
+                )
+                out_p, n_bytes = write_offline_snapshot_json(trip.id, snap_dict, out_path=args.out or None)
+                _print_out({"status": "ok", "trip_id": trip.id, "snapshot_file_path": str(out_p), "snapshot_file_bytes": n_bytes})
+        elif args.action == "apply-sync":
+            raw_sync = (
+                Path(args.payload_json[1:]).read_text(encoding="utf-8")
+                if args.payload_json.strip().startswith("@")
+                else args.payload_json
+            )
+            _print_out(mcp_server.apply_trip_offline_sync(args.trip_id, raw_sync))
+        elif args.action == "export-ics":
+            ics = mcp_server.export_trip_ics(args.trip_id)
+            if not ics.startswith("BEGIN:VCALENDAR"):
+                _print_out(ics)
+                return 1
+            if args.out:
+                Path(args.out).write_bytes(ics.encode("utf-8"))
+                _print_out({"status": "ok", "trip_id": args.trip_id, "ics_path": args.out})
+            else:
+                _print_out(ics)
 
     elif args.domain == "day":
         if args.action == "upsert":
@@ -261,6 +431,9 @@ def main(argv: list[str] | None = None) -> int:
             _print_out(mcp_server.mark_day_completed(args.trip_id, args.day_number, completed=not args.undo))
         elif args.action == "delete":
             _print_out(mcp_server.delete_day(args.trip_id, args.day_number))
+        elif args.action == "reorder":
+            ordered_ids = [int(x.strip()) for x in args.ids.split(",") if x.strip()]
+            _print_out(mcp_server.reorder_days(args.trip_id, ordered_ids))
         elif args.action == "set-map":
             _print_out(mcp_server.set_map_link(args.trip_id, args.map_url, map_provider=args.provider, day_number=args.day))
 
@@ -277,10 +450,16 @@ def main(argv: list[str] | None = None) -> int:
             _print_out(mcp_server.get_price_radar_summary(args.trip_id))
         elif args.action == "pending":
             _print_out(mcp_server.get_pending_price_updates(mark_read=not args.keep_unread))
-        elif args.action == "poll-due":
-            _print_out(asyncio.run(poll_due_watches_once(trip_id=args.trip_id, force=args.force)))
-        elif args.action == "booking-link":
-            _print_out(mcp_server.generate_booking_link(args.url, platform=args.platform, source=args.source))
+        elif args.action == "record-quote":
+            _print_out(
+                asyncio.run(
+                    mcp_server.record_watch_verified_quote(
+                        watch_id=args.watch_id, **_load_json_arg(args.payload_json)
+                    )
+                )
+            )
+        elif args.action == "verify-brief":
+            _print_out(mcp_server.get_watch_verification_brief(args.watch_id))
 
     elif args.domain == "ledger":
         if args.action == "add":
@@ -301,6 +480,26 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.action == "receipts":
             _print_out(mcp_server.list_pending_receipts(args.trip_id))
+        elif args.action == "get-receipt":
+            meta, _img = mcp_server.get_receipt_image_payload(args.trip_id, args.receipt_id)
+            if "error" not in meta:
+                from app.config import settings as _s
+                from app.database import SessionLocal
+                from app.services.ledger_service import get_trip_and_receipt
+
+                with SessionLocal() as db:
+                    _t, rec = get_trip_and_receipt(db, args.trip_id, args.receipt_id)
+                    if rec:
+                        meta["local_file_path"] = str((_s.resolved_receipts_dir / rec.file_name).resolve())
+            _print_out(meta)
+        elif args.action == "update-expense":
+            _print_out(
+                mcp_server.update_expense(
+                    trip_id=args.trip_id,
+                    expense_id=args.expense_id,
+                    **_load_json_arg(args.payload_json),
+                )
+            )
         elif args.action == "convert-receipt":
             _print_out(
                 mcp_server.convert_receipt_to_expense(
@@ -315,27 +514,13 @@ def main(argv: list[str] | None = None) -> int:
             _print_out(asyncio.run(mcp_server.open_platform_login_browser(args.platform, wait_seconds=args.wait)))
         elif args.action == "import-cookies":
             raw = Path(args.file).read_text(encoding="utf-8")
-            _print_out(asyncio.run(mcp_server.import_platform_cookies(raw, default_domain=args.domain)))
+            _print_out(asyncio.run(mcp_server.import_platform_cookies(raw, default_domain=args.cookie_domain)))
         elif args.action == "add-channel":
             _print_out(mcp_server.add_notification_channel(args.name, args.channel_type, args.credential))
-        elif args.action == "pair-phone":
-            from app.services.auth_pairing import build_phone_pair_payload
-
-            _print_out(build_phone_pair_payload())
-
-    elif args.domain == "pair-phone":
-        from app.services.auth_pairing import build_phone_pair_payload
-
-        _print_out(build_phone_pair_payload())
 
     elif args.domain == "bricks":
-        if args.action == "get":
-            _print_out(mcp_server.get_bricks_config())
-        elif args.action == "update":
+        if args.action == "update":
             _print_out(mcp_server.update_bricks_config(json.dumps(_load_json_arg(args.payload_json), ensure_ascii=False)))
-
-    elif args.domain == "version":
-        _print_out(check_for_updates(force=args.force))
 
     return 0
 

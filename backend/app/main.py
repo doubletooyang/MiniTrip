@@ -88,30 +88,97 @@ def _build_allowed_hosts() -> list[str]:
     return list(dict.fromkeys(hosts))
 
 
-def _normalize_host_only(raw_host: str) -> str:
-    """Extract lowercase hostname (preserving brackets for IPv6) without port."""
+def _parse_host_authority(raw_host: str | None) -> tuple[str, int | None] | None:
+    """Strictly parse a Host or Origin netloc authority into `(host_lower, port)`.
+    Rejects `@` userinfo, slashes, backslashes, whitespace, control characters, or non-numeric ports.
+    """
+    if not raw_host:
+        return None
     h = raw_host.strip().lower()
+    if not h or any(ch in h for ch in ("@", "/", "\\", " ", "\t", "\r", "\n", "\x00")):
+        return None
     if h.startswith("["):
         end = h.find("]")
-        if end != -1:
-            return h[: end + 1]
-        return h
+        if end == -1:
+            return None
+        host_part = h[: end + 1]
+        rest = h[end + 1 :]
+        if not rest:
+            return host_part, None
+        if not rest.startswith(":"):
+            return None
+        port_str = rest[1:]
+        if not port_str.isdigit():
+            return None
+        port_num = int(port_str)
+        if not (1 <= port_num <= 65535):
+            return None
+        return host_part, port_num
     if ":" in h:
-        return h.rsplit(":", 1)[0]
-    return h
+        host_part, port_str = h.rsplit(":", 1)
+        if not host_part or ":" in host_part or not port_str.isdigit():
+            return None
+        port_num = int(port_str)
+        if not (1 <= port_num <= 65535):
+            return None
+        return host_part, port_num
+    return h, None
 
 
 def _is_allowed_host_header(raw_host: str | None) -> bool:
     """Global Host header validation protecting ALL routes (/api/*, /mcp, /) against DNS rebinding."""
-    if not raw_host or not raw_host.strip():
+    parsed = _parse_host_authority(raw_host)
+    if parsed is None:
         return False
-    host_full = raw_host.strip().lower()
-    host_only = _normalize_host_only(host_full)
+    host_only, port = parsed
+    host_full = f"{host_only}:{port}" if port is not None else host_only
     for pattern in _build_allowed_hosts():
         pat = pattern.lower()
         if pat == host_full:
             return True
         if pat.endswith(":*") and host_only == pat[:-2]:
+            return True
+    return False
+
+
+def _is_allowed_csrf_origin(origin_or_referer: str, request_host: str | None) -> bool:
+    """Strict CSRF origin check: requires exact match against the current request Host authority
+    OR an explicitly configured CORS origin (preventing cross-port localhost/LAN CSRF attacks).
+    """
+    raw = (origin_or_referer or "").strip()
+    if not raw or raw.lower() == "null" or "\\" in raw:
+        return False
+    parsed = urlsplit(raw)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https") or parsed.username is not None or parsed.password is not None:
+        return False
+    origin_auth = _parse_host_authority(parsed.netloc)
+    if origin_auth is None:
+        return False
+    origin_host, origin_port = origin_auth
+    origin_norm = f"{origin_host}:{origin_port}" if origin_port is not None else origin_host
+
+    # 1. Exact same-authority match against the request's validated Host header
+    req_auth = _parse_host_authority(request_host)
+    if req_auth is not None:
+        req_host, req_port = req_auth
+        req_norm = f"{req_host}:{req_port}" if req_port is not None else req_host
+        if origin_norm == req_norm:
+            return True
+        # Handle implicit default ports (http:80 / https:443)
+        default_port = 443 if scheme == "https" else 80
+        if origin_host == req_host and (origin_port or default_port) == (req_port or default_port):
+            return True
+
+    # 2. Explicitly configured trusted CORS origins (exact scheme + host + port)
+    origin_base = f"{scheme}://{origin_norm}"
+    for allowed in _cors_origins:
+        a_parsed = urlsplit(allowed.strip())
+        a_auth = _parse_host_authority(a_parsed.netloc)
+        if not a_auth:
+            continue
+        a_norm = f"{a_auth[0]}:{a_auth[1]}" if a_auth[1] is not None else a_auth[0]
+        if f"{(a_parsed.scheme or '').lower()}://{a_norm}" == origin_base:
             return True
     return False
 
@@ -296,17 +363,31 @@ async def optional_access_gate(request: Request, call_next):
     if request.method == "OPTIONS":
         return await call_next(request)
 
-    # 0b. Cross-site CSRF guard on state-changing requests (blocks evil tabs doing no-cors/form POST to localhost)
+    # 0b. Cross-site & cross-port CSRF guard on state-changing requests (blocks evil tabs,
+    # sandboxed iframes sending `Origin: null`, cross-port localhost/LAN forms, and `Referer` attacks)
     if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        req_host = request.headers.get("host")
         origin = (request.headers.get("origin") or "").strip()
-        if origin and origin.lower() != "null":
-            origin_parsed = urlsplit(origin)
-            origin_host = origin_parsed.netloc or origin_parsed.hostname or ""
-            if not _is_allowed_host_header(origin_host):
+        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        referer = (request.headers.get("referer") or "").strip()
+
+        if origin:
+            if not _is_allowed_csrf_origin(origin, req_host):
                 return JSONResponse(
                     status_code=403,
                     content={"detail": "Cross-origin state-changing request rejected"},
                 )
+        elif referer:
+            if not _is_allowed_csrf_origin(referer, req_host):
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Cross-origin Referer on state-changing request rejected"},
+                )
+        if sec_fetch_site == "cross-site":
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Cross-site state-changing request rejected"},
+            )
 
     # 1. Remote `/mcp` authentication (local loopback auto-trusted unless ACCESS_TOKEN/MCP_AUTH_TOKEN or proxied)
     if path == "/mcp" or path.startswith("/mcp/"):

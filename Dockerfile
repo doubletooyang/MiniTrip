@@ -19,13 +19,25 @@ WORKDIR /app
 COPY --from=ghcr.io/astral-sh/uv:0.6.14 /uv /usr/local/bin/uv
 
 # Install third-party dependencies first for optimal Docker layer caching (without needing app/ yet)
+# Default `INSTALL_BROWSER=false` builds an ultra-light image (zero Playwright/Chromium/Apprise bloat;
+# uses curl_cffi + fli + native httpx push + optional REMOTE_CDP_URL).
+# Pass `--build-arg INSTALL_BROWSER=true` only when you explicitly want local headless Chromium inside the container.
+ARG INSTALL_BROWSER=false
 COPY backend/pyproject.toml backend/uv.lock ./backend/
-RUN cd backend && uv sync --frozen --no-dev --no-install-project && uv run playwright install --with-deps chromium
+RUN cd backend && if [ "$INSTALL_BROWSER" = "true" ]; then \
+        uv sync --frozen --no-dev --extra browser --no-install-project && uv run playwright install --with-deps chromium; \
+    else \
+        uv sync --frozen --no-dev --no-install-project; \
+    fi
 
 # Copy application source & install local project entrypoints (`minitrip` CLI)
 COPY backend/app ./backend/app
 COPY backend/cli.py backend/mcp_server.py ./backend/
-RUN cd backend && uv sync --frozen --no-dev --no-editable
+RUN cd backend && if [ "$INSTALL_BROWSER" = "true" ]; then \
+        uv sync --frozen --no-dev --extra browser --no-editable; \
+    else \
+        uv sync --frozen --no-dev --no-editable; \
+    fi
 COPY --from=web-builder /backend/app/mcp_app_dist ./backend/app/mcp_app_dist
 COPY SKILL.md bricks.json version.json ./
 COPY --from=web-builder /web/out ./frontend/out
@@ -40,6 +52,7 @@ USER minitrip
 ENV DATABASE_PATH=/data/minitrip.db
 ENV RECEIPTS_DIR=/data/receipts
 ENV BROWSER_PROFILE_DIR=/data/browser_profile
+ENV OTA_COOKIES_PATH=/data/ota_cookies.json
 ENV BRICKS_CONFIG_PATH=/data/bricks.json
 ENV MCP_TOOL_PROFILE=compact
 ENV BACKEND_HOST=0.0.0.0

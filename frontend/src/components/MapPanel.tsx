@@ -7,6 +7,8 @@ import { api, isSafeHttpUrl, MapProvider, TripDay, TripDetail } from "@/lib/api"
 interface Props {
   trip: TripDetail;
   activeDayNumber: number | null;
+  isSnapshotMode?: boolean;
+  isOffline?: boolean;
   onRefresh: () => Promise<void>;
 }
 
@@ -75,7 +77,13 @@ function buildEmbedUrl(provider: MapProvider, url: string | null): string | null
   return null;
 }
 
-export default function MapPanel({ trip, activeDayNumber, onRefresh }: Props) {
+export default function MapPanel({
+  trip,
+  activeDayNumber,
+  isSnapshotMode = false,
+  isOffline = false,
+  onRefresh,
+}: Props) {
   const [scopeDay, setScopeDay] = useState<number | null>(activeDayNumber);
 
   useEffect(() => {
@@ -97,6 +105,8 @@ export default function MapPanel({ trip, activeDayNumber, onRefresh }: Props) {
     selectedDayObj ? selectedDayObj.map_url || "" : trip.map_url || ""
   );
   const [savedFlag, setSavedFlag] = useState(false);
+  const [mapError, setMapError] = useState<string | null>(null);
+  const readOnlyMap = isSnapshotMode || isOffline;
 
   useEffect(() => {
     if (selectedDayObj) {
@@ -115,34 +125,46 @@ export default function MapPanel({ trip, activeDayNumber, onRefresh }: Props) {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnlyMap) return;
+    setMapError(null);
     const cleaned = urlInput.trim() || null;
     const autoProv = cleaned ? detectProviderFromUrl(cleaned) || providerInput : providerInput;
     setProviderInput(autoProv);
 
-    if (selectedDayObj) {
-      await api.updateDay(trip.id, selectedDayObj.id, {
-        map_provider: autoProv,
-        map_url: cleaned,
-      });
-    } else {
-      await api.updateTrip(trip.id, {
-        map_provider: autoProv,
-        map_url: cleaned,
-      });
+    try {
+      if (selectedDayObj) {
+        await api.updateDay(trip.id, selectedDayObj.id, {
+          map_provider: autoProv,
+          map_url: cleaned,
+        });
+      } else {
+        await api.updateTrip(trip.id, {
+          map_provider: autoProv,
+          map_url: cleaned,
+        });
+      }
+      await onRefresh();
+      setSavedFlag(true);
+      setTimeout(() => setSavedFlag(false), 1800);
+    } catch (err) {
+      setMapError(err instanceof Error ? err.message : "保存地图链接失败，请稍后重试");
     }
-    await onRefresh();
-    setSavedFlag(true);
-    setTimeout(() => setSavedFlag(false), 1800);
   };
 
   const handleClear = async () => {
-    setUrlInput("");
-    if (selectedDayObj) {
-      await api.updateDay(trip.id, selectedDayObj.id, { map_url: null });
-    } else {
-      await api.updateTrip(trip.id, { map_url: null });
+    if (readOnlyMap) return;
+    setMapError(null);
+    try {
+      setUrlInput("");
+      if (selectedDayObj) {
+        await api.updateDay(trip.id, selectedDayObj.id, { map_url: null });
+      } else {
+        await api.updateTrip(trip.id, { map_url: null });
+      }
+      await onRefresh();
+    } catch (err) {
+      setMapError(err instanceof Error ? err.message : "清除地图链接失败，请稍后重试");
     }
-    await onRefresh();
   };
 
   const currentProviderMeta = PROVIDERS.find((p) => p.id === effectiveProvider) || PROVIDERS[0];
@@ -194,41 +216,53 @@ export default function MapPanel({ trip, activeDayNumber, onRefresh }: Props) {
           </div>
         </div>
 
-        <form onSubmit={handleSave} className="flex flex-wrap items-center gap-2">
-          <div className="relative flex-1 min-w-[220px]">
-            <Link2 className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-[#A89B8D]" />
-            <input
-              value={urlInput}
-              onChange={(e) => {
-                const v = e.target.value;
-                setUrlInput(v);
-                const det = detectProviderFromUrl(v);
-                if (det) setProviderInput(det);
-              }}
-              placeholder={
-                PROVIDERS.find((p) => p.id === providerInput)?.placeholder || "粘贴地图分享链接"
-              }
-              className="w-full rounded-xl border border-[#E8DFD1] bg-[#FBF8F3] py-2 pl-9 pr-3 text-xs focus:border-[#C96A3B] focus:bg-white focus:outline-none"
-            />
+        {mapError && (
+          <div className="rounded-xl border border-[#E7C2B0] bg-[#FDF0E9] px-3 py-2 text-xs text-[#9A4720]">
+            ⚠️ {mapError}
           </div>
-          <button
-            type="submit"
-            className="inline-flex items-center gap-1 rounded-xl bg-[#C96A3B] px-4 py-2 text-xs font-semibold text-white hover:bg-[#B2562A] cursor-pointer"
-          >
-            {savedFlag ? <Check className="h-3.5 w-3.5" /> : null}
-            {savedFlag ? "已保存" : scopeDay === null ? "保存总地图" : `绑定到 Day ${scopeDay}`}
-          </button>
-          {urlInput && (
+        )}
+
+        {readOnlyMap ? (
+          <p className="text-[11px] text-[#786D62]">
+            📱 当前为离线只读视图，可直接点击下方按钮打开导航；如需更改地图链接请在聊天中让 Agent 更新后重发离线链接。
+          </p>
+        ) : (
+          <form onSubmit={handleSave} className="flex flex-wrap items-center gap-2">
+            <div className="relative flex-1 min-w-[220px]">
+              <Link2 className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-[#A89B8D]" />
+              <input
+                value={urlInput}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setUrlInput(v);
+                  const det = detectProviderFromUrl(v);
+                  if (det) setProviderInput(det);
+                }}
+                placeholder={
+                  PROVIDERS.find((p) => p.id === providerInput)?.placeholder || "粘贴地图分享链接"
+                }
+                className="w-full rounded-xl border border-[#E8DFD1] bg-[#FBF8F3] py-2 pl-9 pr-3 text-xs focus:border-[#C96A3B] focus:bg-white focus:outline-none"
+              />
+            </div>
             <button
-              type="button"
-              onClick={handleClear}
-              className="rounded-xl border border-[#E8DFD1] p-2 text-[#B0A496] hover:text-[#C96A3B] cursor-pointer"
-              title="清除当前绑定链接"
+              type="submit"
+              className="inline-flex items-center gap-1 rounded-xl bg-[#C96A3B] px-4 py-2 text-xs font-semibold text-white hover:bg-[#B2562A] cursor-pointer"
             >
-              <Trash2 className="h-4 w-4" />
+              {savedFlag ? <Check className="h-3.5 w-3.5" /> : null}
+              {savedFlag ? "已保存" : scopeDay === null ? "保存总地图" : `绑定到 Day ${scopeDay}`}
             </button>
-          )}
-        </form>
+            {urlInput && (
+              <button
+                type="button"
+                onClick={handleClear}
+                className="rounded-xl border border-[#E8DFD1] p-2 text-[#B0A496] hover:text-[#C96A3B] cursor-pointer"
+                title="清除当前绑定链接"
+              >
+                <Trash2 className="h-4 w-4" />
+              </button>
+            )}
+          </form>
+        )}
 
         {isInheritingTripMap && (
           <p className="text-[11px] text-[#786D62]">

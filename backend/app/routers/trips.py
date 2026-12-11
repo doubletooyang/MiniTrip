@@ -3,6 +3,8 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 import re
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import Response
+from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
@@ -403,3 +405,68 @@ def import_markdown(trip_id: int, payload: MarkdownImportRequest, db: Session = 
     db.commit()
     db.expire_all()
     return get_trip(trip_id, db)
+
+
+class OfflineSyncRequest(BaseModel):
+    sync_payload: str | dict
+
+
+@router.get("/{trip_id}/offline-link")
+def get_offline_pwa_link(
+    trip_id: int,
+    base_url: str | None = None,
+    include_watches: bool = True,
+    include_expenses: bool = True,
+):
+    """Generate a zero-server `#s=v1.<compressed>` full-screen offline PWA link for mobile Personal Agents."""
+    from app.services.snapshot_link import build_offline_pwa_link
+
+    try:
+        res = build_offline_pwa_link(
+            trip_id=trip_id,
+            base_url=base_url,
+            include_watches=include_watches,
+            include_expenses=include_expenses,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if "error" in res:
+        raise HTTPException(status_code=404, detail=res["error"])
+    return res
+
+
+@router.post("/{trip_id}/offline-sync")
+def apply_trip_offline_sync(trip_id: int, payload: OfflineSyncRequest):
+    """Apply offline mobile PWA edits (`minitrip_sync_v1`) back into SQLite idempotently."""
+    from app.services.snapshot_link import apply_offline_sync_payload
+
+    try:
+        res = apply_offline_sync_payload(trip_id=trip_id, raw_sync=payload.sync_payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if "error" in res:
+        raise HTTPException(status_code=404, detail=res["error"])
+    return res
+
+
+@router.get("/{trip_id}/calendar.ics")
+def export_trip_calendar_ics(trip_id: int, db: Session = Depends(get_db)):
+    """Download an RFC 5545 `.ics` calendar file for native 100%-offline iOS/Android Calendar."""
+    from app.services.calendar_ics import export_trip_to_ics
+
+    trip = db.scalar(
+        select(Trip)
+        .options(selectinload(Trip.days), selectinload(Trip.price_watches))
+        .where(Trip.id == trip_id)
+    )
+    if not trip:
+        raise HTTPException(status_code=404, detail="Trip not found")
+    try:
+        ics_text = export_trip_to_ics(trip)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return Response(
+        content=ics_text,
+        media_type="text/calendar; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="minitrip-{trip.id}.ics"'},
+    )

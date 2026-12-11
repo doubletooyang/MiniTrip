@@ -65,9 +65,17 @@ def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> 
 
 
 def is_authenticated_ota_url(url: str) -> bool:
-    """Return True only for known travel OTA domains (or user-configured allowlist)."""
+    """Return True only for known travel OTA domains (or user-configured allowlist).
+    Rejects backslash authority confusion (`https://evil.com\\.booking.com`) and userinfo tricks.
+    """
+    raw = (url or "").strip()
+    if not raw or "\\" in raw or any(ch in raw for ch in ("\r", "\n", "\x00")):
+        return False
     try:
-        host = (urlsplit((url or "").strip()).hostname or "").lower().rstrip(".")
+        parsed = urlsplit(raw)
+        if parsed.username is not None or parsed.password is not None:
+            return False
+        host = (parsed.hostname or "").lower().rstrip(".")
     except Exception:
         return False
     if not host:
@@ -85,10 +93,10 @@ def is_authenticated_ota_url(url: str) -> bool:
 
 
 def validate_url_scheme_only(url: str) -> str:
-    """Fast synchronous check that a URL uses http/https with a valid hostname."""
+    """Fast synchronous check that a URL uses http/https with a valid hostname and no backslashes."""
     raw = (url or "").strip()
-    if not raw or any(ch in raw for ch in ("\r", "\n", "\x00")):
-        raise UnsafeUrlError("无效的监控链接：URL 为空或包含非法控制字符。")
+    if not raw or "\\" in raw or any(ch in raw for ch in ("\r", "\n", "\x00")):
+        raise UnsafeUrlError("无效的监控链接：URL 为空或包含非法控制字符/反斜杠。")
     parsed = urlsplit(raw)
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("http", "https"):
@@ -96,6 +104,84 @@ def validate_url_scheme_only(url: str) -> str:
     if not parsed.hostname:
         raise UnsafeUrlError("无效的监控链接：缺少有效域名或主机名。")
     return raw
+
+
+def _strip_common_web_prefix(host: str) -> str:
+    h = (host or "").strip().lower().rstrip(".")
+    for prefix in ("www.", "m.", "mobile."):
+        if h.startswith(prefix) and h.count(".") >= 2:
+            return h[len(prefix) :]
+    return h
+
+
+def validate_verified_quote_source_url(
+    url: str,
+    *,
+    allowed_urls: list[str | None] | None = None,
+    allow_known_ota: bool = True,
+) -> str:
+    """Strictly validate a host-verified quote `source_url` to prevent phishing link injection:
+    - Must be valid http/https without backslashes, control characters, or `@` userinfo tricks.
+    - Must not target loopback/private/internal hosts or literal IP addresses.
+    - Hostname must strictly match an authorized host already associated with the watch
+      (exact host, `www.`/`m.` twin, or subdomain of the watch's exact host — NEVER collapsing
+      public suffixes like `.github.io` or `.com.br`), OR (for standard travel categories)
+      a trusted OTA domain (`google.com` restricted strictly to `/travel/` paths).
+    """
+    raw = validate_url_scheme_only(url)
+    parsed = urlsplit(raw)
+    if parsed.username is not None or parsed.password is not None:
+        raise UnsafeUrlError("核验报价链接禁止包含用户名/密码凭据（防止伪装域名钓鱼）。")
+
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    path = (parsed.path or "").lower()
+    if not settings.allow_private_watch_urls:
+        if host in _BLOCKED_HOSTNAMES or any(host.endswith(suf) for suf in _BLOCKED_SUFFIXES):
+            raise UnsafeUrlError(f"核验报价链接指向受限本机/内网域名 `{host}`，已拒绝。")
+        try:
+            literal_ip = ipaddress.ip_address(host)
+        except ValueError:
+            literal_ip = None
+        if literal_ip is not None:
+            raise UnsafeUrlError(f"核验报价链接禁止直接使用 IP 地址 `{host}`，请使用正规平台域名链接。")
+
+    allowed_hosts: set[str] = set()
+    allowed_twins: set[str] = set()
+    for candidate in allowed_urls or []:
+        if not candidate or not isinstance(candidate, str) or "\\" in candidate:
+            continue
+        try:
+            c_parsed = urlsplit(candidate.strip())
+            if c_parsed.username is not None or c_parsed.password is not None:
+                continue
+            c_host = (c_parsed.hostname or "").strip().lower().rstrip(".")
+        except Exception:
+            c_host = ""
+        if c_host:
+            allowed_hosts.add(c_host)
+            allowed_twins.add(_strip_common_web_prefix(c_host))
+
+    host_twin = _strip_common_web_prefix(host)
+    if (
+        host in allowed_hosts
+        or host_twin in allowed_twins
+        or any(host.endswith(f".{ah}") for ah in allowed_hosts)
+    ):
+        # Even if `google.com` appeared in `allowed_urls`, still forbid Google redirector / Sites phishing
+        if host == "google.com" or host.endswith(".google.com"):
+            if host not in ("google.com", "www.google.com") or not path.startswith("/travel/"):
+                raise UnsafeUrlError("Google 核验链接仅允许 `google.com/travel/...` 路径，已拒绝重定向或非旅行页面。")
+        return raw
+
+    if allow_known_ota and is_authenticated_ota_url(raw):
+        if host == "google.com" or host.endswith(".google.com"):
+            if host not in ("google.com", "www.google.com") or not path.startswith("/travel/"):
+                raise UnsafeUrlError("Google 核验链接仅允许 `google.com/travel/...` 路径，已拒绝重定向或非旅行页面。")
+        return raw
+
+    raise UnsafeUrlError(
+        f"核验报价链接域名 `{host}` 不在该监控目标站点或可信 OTA 平台白名单内，已拒绝写入以防钓鱼链接注入。"
+    )
 
 
 def validate_outbound_url(
