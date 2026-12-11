@@ -6,7 +6,7 @@ import StarterKit from "@tiptap/starter-kit";
 import TaskList from "@tiptap/extension-task-list";
 import TaskItem from "@tiptap/extension-task-item";
 import Placeholder from "@tiptap/extension-placeholder";
-import { Bold, Code, Strikethrough, Heading2, CheckSquare, List } from "lucide-react";
+import { Bold, Code, Strikethrough, Heading2, CheckSquare, List, Plus } from "lucide-react";
 import { markdownToTiptapHtml, tiptapJsonToMarkdown } from "@/lib/markdownBridge";
 import { tr, useAppLang } from "@/lib/i18n";
 
@@ -126,8 +126,8 @@ export default function TiptapDayEditor({ dayId, markdown, onChangeMarkdown }: P
       AutoSinkTaskItem.configure({ nested: true }),
       Placeholder.configure({
         placeholder: t(
-          "Blank page: ask your Personal Agent to write your itinerary, or click here to edit…",
-          "这是一张白纸：让你的 Personal Agent 写入行程，或者直接点击这里输入与微调…"
+          "Write your day plan here, or ask in chat to fill it in…",
+          "在这里输入当天安排，或在对话中直接补充…"
         ),
       }),
     ],
@@ -249,6 +249,54 @@ export default function TiptapDayEditor({ dayId, markdown, onChangeMarkdown }: P
       <div className="notion-canvas">
         <EditorContent editor={editor} />
       </div>
+
+      {editor && (
+        <button
+          type="button"
+          onClick={() => {
+            const doc = editor.state.doc;
+            const lastChild = doc.lastChild;
+            if (doc.childCount === 1 && lastChild?.type.name === "paragraph" && doc.textContent.trim() === "") {
+              editor.chain().focus().toggleTaskList().run();
+              return;
+            }
+            if (lastChild && lastChild.type.name === "taskList") {
+              const insertPos = doc.content.size - 1;
+              editor
+                .chain()
+                .insertContentAt(insertPos, {
+                  type: "taskItem",
+                  attrs: { checked: false },
+                  content: [{ type: "paragraph" }],
+                })
+                .setTextSelection(insertPos + 2)
+                .focus()
+                .run();
+              return;
+            }
+            const insertPos = doc.content.size;
+            editor
+              .chain()
+              .insertContentAt(insertPos, {
+                type: "taskList",
+                content: [
+                  {
+                    type: "taskItem",
+                    attrs: { checked: false },
+                    content: [{ type: "paragraph" }],
+                  },
+                ],
+              })
+              .setTextSelection(insertPos + 3)
+              .focus()
+              .run();
+          }}
+          className="mt-3 inline-flex items-center gap-1.5 rounded-xl border border-dashed border-[#DFD4C5] px-3 py-1.5 text-xs font-semibold text-[#786D62] hover:border-[#C96A3B] hover:text-[#C96A3B] hover:bg-[#FDFBF7] transition cursor-pointer"
+        >
+          <Plus className="h-3.5 w-3.5" />
+          {t("Add item", "添加一项")}
+        </button>
+      )}
     </div>
   );
 }

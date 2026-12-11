@@ -327,6 +327,56 @@ export async function removeOfflineReceiptBlob(clientId: string): Promise<void> 
   }
 }
 
+export async function deleteSnapshotFromIdb(storageId: string, tripId?: number): Promise<StoredSnapshotRecord[]> {
+  const db = await openDb();
+  if (!db) return [];
+  try {
+    const tx = db.transaction([STORE_SNAPSHOTS, STORE_EXPENSES, STORE_RECEIPTS], "readwrite");
+    const snapStore = tx.objectStore(STORE_SNAPSHOTS);
+    snapStore.delete(storageId);
+
+    const allSnaps = (await reqToPromise(snapStore.getAll())) as Array<
+      StoredSnapshotRecord & { _latestTargetId?: string }
+    >;
+    const remaining = allSnaps
+      .filter((r) => r && r.id !== "latest" && r.id !== storageId && r.bundle?.trip)
+      .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+
+    const latestRec = allSnaps.find((r) => r && r.id === "latest");
+    if (latestRec && (latestRec._latestTargetId === storageId || (tripId !== undefined && latestRec.tripId === tripId))) {
+      if (remaining.length > 0) {
+        snapStore.put({ ...remaining[0], id: "latest", _latestTargetId: remaining[0].id });
+      } else {
+        snapStore.delete("latest");
+      }
+    }
+
+    const expStore = tx.objectStore(STORE_EXPENSES);
+    const allExps = (await reqToPromise(expStore.getAll())) as PendingOfflineExpense[];
+    for (const e of allExps) {
+      if (e.origin_scope === "snapshot" && e.snapshot_key === storageId) {
+        expStore.delete(e.client_id);
+      }
+    }
+
+    const recStore = tx.objectStore(STORE_RECEIPTS);
+    const allRecs = (await reqToPromise(recStore.getAll())) as PendingOfflineReceipt[];
+    for (const r of allRecs) {
+      if (r.origin_scope === "snapshot" && r.snapshot_key === storageId) {
+        recStore.delete(r.client_id);
+      }
+    }
+
+    await new Promise<void>((resolve) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+    return remaining;
+  } catch {
+    return [];
+  }
+}
+
 export async function clearServerSnapshotsFromIdb(): Promise<void> {
   const db = await openDb();
   if (!db) return;

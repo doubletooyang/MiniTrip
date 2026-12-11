@@ -7,7 +7,18 @@
     "build": "node build.mjs"
   },
   "devDependencies": {
+    "@types/markdown-it": "^14.2.0",
     "esbuild": "^0.25.0",
     "typescript": "^5.8.0"
+  },
+  "dependencies": {
+    "@tiptap/core": "^3.35.2",
+    "@tiptap/extension-placeholder": "^3.35.2",
+    "@tiptap/extension-task-item": "^3.35.2",
+    "@tiptap/extension-task-list": "^3.35.2",
+    "@tiptap/pm": "^3.35.2",
+    "@tiptap/starter-kit": "^3.35.2",
+    "markdown-it": "^14.3.3",
+    "markdown-it-task-lists": "^2.1.1"
   }
 }

@@ -245,3 +245,38 @@
   background: #d9cebe;
   border-radius: 999px;
 }
+
+/* Mobile / iPhone Safari ergonomics: smooth touch, safe overscroll, zero auto-zoom on tap */
+html,
+body {
+  overscroll-behavior-y: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+@media (max-width: 767px) {
+  .notion-canvas .ProseMirror {
+    font-size: 16px;
+    line-height: 1.72;
+    min-height: 260px;
+  }
+
+  .notion-canvas .ProseMirror ul[data-type="taskList"] > li {
+    padding: 0.72rem 0.85rem;
+    gap: 0.7rem;
+  }
+
+  .notion-canvas .ProseMirror .task-check-btn {
+    width: 22px;
+    height: 22px;
+    border-radius: 7px;
+  }
+
+  .notion-canvas .ProseMirror .task-check-icon {
+    width: 14px;
+    height: 14px;
+  }
+
+  input:not([type="checkbox"]):not([type="radio"]):not([type="file"]) {
+    font-size: 16px !important;
+  }
+}

@@ -243,7 +243,7 @@ async def record_verified_quote(
                     title=title,
                     message=msg,
                     watch_id=watch.id,
-                    event_data={
+                    extra_webhook_data={
                         "watch_id": watch.id,
                         "trip_id": watch.trip_id,
                         "name": watch.name,

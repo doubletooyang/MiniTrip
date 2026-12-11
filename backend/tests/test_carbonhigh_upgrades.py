@@ -617,9 +617,9 @@ def test_step2_and_step3_pocket_html_native_push_ics_utf8_and_slimming(upgrade_c
         assert "/bot123456:AAH_test_token_123/" in tg_bot_call.args[0]
         assert "/botbot" not in tg_bot_call.args[0]
 
-    # 4. Verify slimmed MCP App (< 60 KB) & frontend removed echarts
+    # 4. Verify self-contained 4-tab MCP App with Tiptap WYSIWYG (< 1 MiB) & frontend removed echarts
     app_html = mcp_server._load_mcp_app_html()
-    assert 15_000 < len(app_html.encode("utf-8")) < 60_000
+    assert 15_000 < len(app_html.encode("utf-8")) < 1_000_000
     fe_pkg = json.loads((Path(__file__).resolve().parents[2] / "frontend" / "package.json").read_text(encoding="utf-8"))
     assert "echarts" not in (fe_pkg.get("dependencies") or {})
 

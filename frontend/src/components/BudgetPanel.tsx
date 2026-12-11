@@ -66,6 +66,7 @@ interface Props {
     opts: { day_number?: number | null; uploaded_by?: string; note?: string; alreadyCompressed?: boolean }
   ) => Promise<void>;
   onLocalDeleteOfflineReceipt?: (clientId: string) => Promise<void>;
+  onLocalUpdateBudget?: (nextBudget: number) => Promise<void>;
   onRefresh: () => Promise<void>;
 }
 
@@ -266,6 +267,7 @@ export default function BudgetPanel({
   onLocalDeleteOfflineExpense,
   onLocalQueueReceipt,
   onLocalDeleteOfflineReceipt,
+  onLocalUpdateBudget,
   onRefresh,
 }: Props) {
   const lang = useAppLang();
@@ -482,6 +484,11 @@ export default function BudgetPanel({
       return;
     }
     await runSafeWrite(async () => {
+      if ((isSnapshotMode || isOffline) && onLocalUpdateBudget) {
+        await onLocalUpdateBudget(val);
+        setEditingBudget(false);
+        return;
+      }
       await api.updateTrip(tripId, { total_budget: val });
       setEditingBudget(false);
       await onRefresh();
@@ -716,11 +723,11 @@ export default function BudgetPanel({
 
       {/* KPI Cards */}
       {summary && (
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          <div className="rounded-2xl border border-[#E8DFD1] bg-white p-4 shadow-[0_1px_2px_rgba(44,38,33,0.04)]">
+        <div className="grid grid-cols-2 gap-2.5 sm:gap-3 lg:grid-cols-4">
+          <div className="rounded-2xl border border-[#E8DFD1] bg-white p-3.5 sm:p-4 shadow-[0_1px_2px_rgba(44,38,33,0.04)]">
             <div className="flex items-center justify-between text-xs font-medium text-[#786D62]">
               <span>{t("Trip Budget", "行程总预算")}</span>
-              {!editingBudget && !isSnapshotMode && (
+              {!editingBudget && (!isSnapshotMode || Boolean(onLocalUpdateBudget)) && (
                 <button
                   onClick={() => setEditingBudget(true)}
                   className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold text-[#2C2621] hover:bg-[#F3ECE1] cursor-pointer"
@@ -730,7 +737,7 @@ export default function BudgetPanel({
                 </button>
               )}
             </div>
-            {editingBudget && !isSnapshotMode ? (
+            {editingBudget && (!isSnapshotMode || Boolean(onLocalUpdateBudget)) ? (
               <div className="mt-1.5 flex items-center gap-1.5">
                 <input
                   autoFocus
@@ -752,14 +759,11 @@ export default function BudgetPanel({
                   <Check className="h-4 w-4" />
                 </button>
               </div>
-            ) : isSnapshotMode ? (
-              <div className="mt-1.5 text-left tabular-nums text-xl sm:text-2xl font-extrabold text-[#2C2621]">
-                {summary.total_budget.toLocaleString(undefined, { maximumFractionDigits: 0 })}
-                <span className="ml-1 text-xs font-semibold text-[#A89B8D]">{baseCurr}</span>
-              </div>
             ) : (
               <button
-                onClick={() => setEditingBudget(true)}
+                onClick={() => {
+                  if (!isSnapshotMode || Boolean(onLocalUpdateBudget)) setEditingBudget(true);
+                }}
                 className="mt-1.5 text-left tabular-nums text-xl sm:text-2xl font-extrabold text-[#2C2621] hover:text-[#C96A3B] transition cursor-pointer"
                 title={t("Click to edit budget", "点击修改总预算")}
               >
@@ -769,21 +773,21 @@ export default function BudgetPanel({
             )}
           </div>
 
-          <div className="rounded-2xl border border-[#E8DFD1] bg-white p-4 shadow-[0_1px_2px_rgba(44,38,33,0.04)]">
+          <div className="rounded-2xl border border-[#E8DFD1] bg-white p-3.5 sm:p-4 shadow-[0_1px_2px_rgba(44,38,33,0.04)]">
             <div className="text-xs font-medium text-[#786D62]">{t("Total Logged", "当前总花费")}</div>
             <div className="mt-1.5 tabular-nums text-base sm:text-lg font-extrabold leading-snug text-[#C96A3B]">
               {formatCurrencyMap(summary.totals_by_currency, baseCurr)}
             </div>
           </div>
 
-          <div className="rounded-2xl border border-[#E8DFD1] bg-white p-4 shadow-[0_1px_2px_rgba(44,38,33,0.04)]">
+          <div className="rounded-2xl border border-[#E8DFD1] bg-white p-3.5 sm:p-4 shadow-[0_1px_2px_rgba(44,38,33,0.04)]">
             <div className="text-xs font-medium text-[#786D62]">{t("Paid / Booked", "已实际支出")}</div>
             <div className="mt-1.5 tabular-nums text-base sm:text-lg font-extrabold leading-snug text-[#2F6F5E]">
               {formatCurrencyMap(summary.booked_by_currency, baseCurr)}
             </div>
           </div>
 
-          <div className="rounded-2xl border border-[#E8DFD1] bg-white p-4 shadow-[0_1px_2px_rgba(44,38,33,0.04)]">
+          <div className="rounded-2xl border border-[#E8DFD1] bg-white p-3.5 sm:p-4 shadow-[0_1px_2px_rgba(44,38,33,0.04)]">
             <div className="text-xs font-medium text-[#786D62]">
               {summary.remaining >= 0 ? t("Remaining", "预算结余") : t("Over Budget", "超出预算")}
             </div>
@@ -824,12 +828,12 @@ export default function BudgetPanel({
               <p className="mt-0.5 text-xs text-[#786D62]">
                 {isSnapshotMode
                   ? t(
-                      "Snap receipts even in airplane mode—stored locally in IndexedDB until you share them to your Personal Agent for OCR.",
-                      "断网也能先拍小票暂存在本机 IndexedDB，回到有网环境后再发给 Personal Agent 识图入账。"
+                      "Snap receipts even without internet—saved locally until you share them back to log.",
+                      "断网也能先拍小票保存在本地，联网后再导出识别入账。"
                     )
                   : t(
-                      'Staged photos stay here until you tell your Agent "OCR my receipt inbox and log the expenses."',
-                      "照片暂存于此，随时对你的 Agent 说“把我小票拍照箱里的照片识别并记入消费明细”即可自动入账。"
+                      "Staged receipt photos stay here until you recognize and log them into expenses.",
+                      "照片暂存于此，随时可一键识别并记入消费明细。"
                     )}
               </p>
             </div>
@@ -848,7 +852,7 @@ export default function BudgetPanel({
                   className="inline-flex items-center gap-1 rounded-xl bg-[#2F6F5E] px-3 py-2 text-xs font-semibold text-white hover:bg-[#25594B] cursor-pointer"
                 >
                   <Share2 className="h-3.5 w-3.5" />
-                  {t(`Share to Agent (${pendingOfflineReceipts.length})`, `分享小票给 Agent (${pendingOfflineReceipts.length})`)}
+                  {t(`Share Receipts (${pendingOfflineReceipts.length})`, `分享小票 (${pendingOfflineReceipts.length})`)}
                 </button>
               )}
               {pendingReceipts.length > 0 && (

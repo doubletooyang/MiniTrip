@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "minitrip": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "${PLUGIN_ROOT}/backend",
+        "run",
+        "python",
+        "mcp_server.py"
+      ]
+    }
+  }
+}

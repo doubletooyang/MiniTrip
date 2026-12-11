@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="mtBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#D47442"/>
+      <stop offset="100%" stop-color="#B85629"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="104" height="104" rx="26" fill="url(#mtBg)"/>
+  <circle cx="91" cy="37" r="10" fill="#FBF2E3" opacity="0.9"/>
+  <path d="M35 88V42h10.5l18.5 25.5L82.5 42H93v46H82.5V59.5L64 84.5 45.5 59.5V88H35z" fill="#FFFDF9"/>
+</svg>

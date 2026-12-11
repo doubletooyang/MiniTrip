@@ -111,6 +111,33 @@ def _store_cache_locked(fresh: dict[str, Any]) -> dict[str, Any]:
         return dict(_FX_CACHE)
 
 
+_BG_FX_REFRESH_LOCK = threading.Lock()
+_BG_FX_LAST_ATTEMPT: float = 0.0
+
+
+def trigger_background_fx_refresh() -> None:
+    """Kick off a non-blocking daemon refresh of today's live FX rates into `fx_cache.json`
+    whenever a UI snapshot falls back to static offline rates (throttled to once per 10 min,
+    skipped under pytest so unit tests never touch the network).
+    """
+    global _BG_FX_LAST_ATTEMPT
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    now = time.time()
+    with _BG_FX_REFRESH_LOCK:
+        if now - _BG_FX_LAST_ATTEMPT < 600:
+            return
+        _BG_FX_LAST_ATTEMPT = now
+
+    def _worker() -> None:
+        try:
+            _refresh_usd_rates_sync(network_allowed=True, require_live=True)
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, name="minitrip-fx-refresh", daemon=True).start()
+
+
 def _refresh_usd_rates_sync(*, network_allowed: bool = True, require_live: bool = False) -> dict[str, Any]:
     now_ts = time.time()
     with _FX_LOCK:

@@ -45,8 +45,9 @@ import mcp_server  # noqa: E402
 def client():
     if TEST_DB.exists():
         TEST_DB.unlink()
-    if TEST_BRICKS.exists():
-        TEST_BRICKS.unlink()
+    from app.services.bricks import DEFAULT_BRICKS_CONFIG
+
+    TEST_BRICKS.write_text(json.dumps(DEFAULT_BRICKS_CONFIG, ensure_ascii=False, indent=2), encoding="utf-8")
     with TestClient(app) as c:
         yield c
     engine.dispose()
@@ -767,7 +768,7 @@ def test_compact_mcp_dynamic_bricks_and_mcp_app_bundle(client: TestClient, sampl
     mv_c, ao_c = split_vis(tools_c)
     mv_f, _ = split_vis(tools_f)
     assert len(mv_c) == 7
-    assert len(ao_c) == 6
+    assert len(ao_c) == 16
     assert len(mv_f) == 30
 
     chars_c = len(json.dumps([t.model_dump() for t in mv_c], ensure_ascii=False))
@@ -797,7 +798,7 @@ def test_compact_mcp_dynamic_bricks_and_mcp_app_bundle(client: TestClient, sampl
     assert (app_res.meta or {}).get("ui", {}).get("prefersBorder") is False
 
     html = mcp_server._load_mcp_app_html()
-    assert 15_000 < len(html) < 90_000  # slim zero-dep native MCP App (~43 KB, down from 638 KB)
+    assert 15_000 < len(html) < 1_000_000  # self-contained 4-tab MCP App with Tiptap WYSIWYG (~650 KB, << 10 MiB limit)
     assert "<script src=" not in html.lower()
     assert '<link rel="stylesheet" href=' not in html.lower()
     assert "MiniTrip" in html
@@ -2611,3 +2612,196 @@ def test_zero_server_offline_snapshot_ics_cloud_ocr_and_lean_mcp_app(client: Tes
     out_ics = tmp_path / "trip.ics"
     assert cli.main(["trip", "export-ics", str(sample_trip_id), "--out", str(out_ics)]) == 0
     assert out_ics.exists() and "BEGIN:VCALENDAR" in out_ics.read_text(encoding="utf-8")
+
+
+def test_plugin_live_sync_budget_parity_day_management_and_map_csp(client: TestClient):
+    """Verify full Antigravity local plugin parity:
+    1) Live state_rev polling via `app_check_state_version` detects Agent DB writes immediately;
+    2) Budget KPI parity (`total_budget`, `total_spent_base`, `remaining_base`) + inline budget/expense CRUD;
+    3) Day reorder, inline edit, delete day, in-plugin map link update, and delete trip;
+    4) Prebuilt `app.html` has zero AI/SQLite footer text and resource CSP permits embedded maps.
+    """
+    from app.services.workspace_view import build_workspace_snapshot
+
+    created = json.loads(
+        mcp_server.create_trip(
+            title="Plugin Parity Trip",
+            destination="Moscow · Murmansk",
+            start_date="2027-01-10",
+            end_date="2027-01-12",
+            base_currency="CNY",
+            local_currency="RUB",
+            total_budget=20000,
+            members=["我", "旅伴"],
+            map_url="https://www.google.com/maps/dir/Red+Square,+Moscow/Murmansk/Teriberka",
+        )
+    )
+    tid = created["id"]
+    mcp_server.upsert_day_itinerary(tid, 1, "Day 1｜Moscow", "- [ ] **10:00 Red Square**\n", "2027-01-10")
+    mcp_server.upsert_day_itinerary(tid, 2, "Day 2｜Murmansk", "- [ ] **19:00 Aurora Hunt**\n", "2027-01-11")
+    mcp_server.upsert_day_itinerary(tid, 3, "Day 3｜Teriberka", "- [ ] **11:00 Arctic Ocean**\n", "2027-01-12")
+
+    srv, _ = mcp_server.build_mcp_server(profile="compact")
+
+    # 1. Snapshot carries total_budget=20000, remaining_base=20000, and state_rev
+    snap0 = build_workspace_snapshot(trip_id=tid, view="ledger")
+    assert snap0["state_rev"]
+    assert snap0["active_trip"]["total_budget"] == 20000.0
+    assert snap0["active_trip"]["remaining_base"] == 20000.0
+    rev0 = snap0["state_rev"]
+
+    # 2. `app_check_state_version` reports unchanged when rev matches, and changed=True immediately after Agent edits!
+    chk_same = asyncio.run(srv.call_tool("app_check_state_version", {"known_rev": rev0, "trip_id": tid}))
+    sc_same = chk_same.model_dump(by_alias=True)["structuredContent"]
+    assert sc_same["changed"] is False and sc_same["state_rev"] == rev0
+
+    mcp_server.upsert_day_itinerary(tid, 2, "Day 2｜Murmansk Updated", "- [ ] **20:00 Aurora Updated**\n", "2027-01-11")
+    chk_diff = asyncio.run(srv.call_tool("app_check_state_version", {"known_rev": rev0, "trip_id": tid}))
+    sc_diff = chk_diff.model_dump(by_alias=True)["structuredContent"]
+    assert sc_diff["changed"] is True
+    assert sc_diff["state_rev"] != rev0
+    assert any(d["title"] == "Day 2｜Murmansk Updated" for d in sc_diff["snapshot"]["active_trip"]["days"])
+
+    # 3. Inline budget edit + add/toggle/delete expense via app-only tools
+    bud_res = asyncio.run(srv.call_tool("app_update_budget", {"trip_id": tid, "total_budget": 25000}))
+    bud_sc = bud_res.model_dump(by_alias=True)["structuredContent"]
+    assert bud_sc["active_trip"]["total_budget"] == 25000.0
+    assert bud_sc["active_trip"]["remaining_base"] == 25000.0
+
+    exp_res = asyncio.run(
+        srv.call_tool(
+            "app_add_expense",
+            {
+                "trip_id": tid,
+                "title": "Moscow Hotel",
+                "amount": 3000,
+                "currency": "CNY",
+                "category": "hotel",
+                "day_number": 1,
+                "paid_by": "我",
+                "split_between": ["我", "旅伴"],
+                "is_booked": True,
+            },
+        )
+    )
+    exp_sc = exp_res.model_dump(by_alias=True)["structuredContent"]
+    assert exp_sc["active_trip"]["total_spent_base"] == 3000.0
+    assert exp_sc["active_trip"]["remaining_base"] == 22000.0
+    eid = exp_sc["active_trip"]["expenses"][0]["id"]
+
+    tog_res = asyncio.run(srv.call_tool("app_toggle_expense_booked", {"trip_id": tid, "expense_id": eid}))
+    tog_sc = tog_res.model_dump(by_alias=True)["structuredContent"]
+    assert tog_sc["active_trip"]["expenses"][0]["is_booked"] is False
+
+    del_exp_res = asyncio.run(srv.call_tool("app_delete_expense", {"trip_id": tid, "expense_id": eid}))
+    del_exp_sc = del_exp_res.model_dump(by_alias=True)["structuredContent"]
+    assert del_exp_sc["active_trip"]["expenses"] == []
+    assert del_exp_sc["active_trip"]["remaining_base"] == 25000.0
+
+    # 4. Day reorder + inline day edit + delete day + set map
+    days_before = del_exp_sc["active_trip"]["days"]
+    assert len(days_before) == 3
+    d1, d2, d3 = days_before[0]["id"], days_before[1]["id"], days_before[2]["id"]
+
+    reord_res = asyncio.run(srv.call_tool("app_reorder_days", {"trip_id": tid, "ordered_day_ids": [d3, d1, d2]}))
+    reord_sc = reord_res.model_dump(by_alias=True)["structuredContent"]
+    assert reord_sc["active_trip"]["days"][0]["id"] == d3
+    assert reord_sc["active_trip"]["days"][0]["day_number"] == 1
+
+    edit_res = asyncio.run(
+        srv.call_tool("app_update_day", {"trip_id": tid, "day_id": d3, "title": "Day 1｜Arctic Start", "content_md": "- [ ] **09:00 Snowmobile**\n"})
+    )
+    edit_sc = edit_res.model_dump(by_alias=True)["structuredContent"]
+    assert edit_sc["active_trip"]["days"][0]["title"] == "Day 1｜Arctic Start"
+
+    del_day_res = asyncio.run(srv.call_tool("app_delete_day", {"trip_id": tid, "day_id": d2}))
+    del_day_sc = del_day_res.model_dump(by_alias=True)["structuredContent"]
+    assert len(del_day_sc["active_trip"]["days"]) == 2
+    assert [d["day_number"] for d in del_day_sc["active_trip"]["days"]] == [1, 2]
+
+    map_res = asyncio.run(
+        srv.call_tool("app_set_map", {"trip_id": tid, "map_url": "https://uri.amap.com/search?keyword=Moscow", "map_provider": "amap"})
+    )
+    map_sc = map_res.model_dump(by_alias=True)["structuredContent"]
+    assert map_sc["active_trip"]["map_provider"] == "amap"
+
+    # 5. Delete trip removes it cleanly
+    del_trip_res = asyncio.run(srv.call_tool("app_delete_trip", {"trip_id": tid}))
+    del_trip_sc = del_trip_res.model_dump(by_alias=True)["structuredContent"]
+    assert all(tr["id"] != tid for tr in del_trip_sc["trips"])
+
+    # 6. Prebuilt app.html has zero AI-flavored SQLite/PWA footer text & has embedded map + live sync + Tiptap WYSIWYG
+    html = mcp_server._load_mcp_app_html()
+    assert "交互状态实时写入 SQLite" not in html
+    assert "支持全屏展开与零服务器离线 PWA" not in html
+    assert "编辑正文" not in html
+    assert "标记已完成" not in html
+    assert "app_check_state_version" in html
+    assert "output=embed" in html
+    assert "uri.amap.com" in html
+    assert "mt-tiptap-mount" in html
+    assert "task-check-btn" in html
+    assert "mt-bubble-toolbar" in html
+
+    # 7. Resource metadata exposes CSP frameDomains for embedded maps
+    resources = asyncio.run(srv.list_resources())
+    app_res = next(r for r in resources if str(r.uri) == mcp_server.APP_URI)
+    csp_frames = (app_res.meta or {}).get("ui", {}).get("csp", {}).get("frameDomains", [])
+    assert "https://maps.google.com" in csp_frames
+    assert "https://uri.amap.com" in csp_frames
+
+
+def test_l3_availability_verified_quote_dispatches_notification(client: TestClient, sample_trip_id: int):
+    """Regression test: L3 availability write-back (`record_verified_quote(is_available=True, notify=True)`)
+    must call `dispatch_alert_async(..., extra_webhook_data=...)` without TypeError and match `notify_on_drop` channels.
+    """
+    from unittest.mock import patch
+    from app.database import SessionLocal
+    from app.models import NotificationChannel, PriceWatch
+    from app.services.scheduler import record_verified_quote
+
+    with SessionLocal() as db:
+        ch = NotificationChannel(
+            name="Test Bark",
+            channel_type="bark",
+            apprise_url="bark://testkey@api.day.app",
+            is_enabled=True,
+            notify_on_drop=True,
+            notify_on_bug_deal=True,
+            notify_on_verification=True,
+        )
+        w = PriceWatch(
+            trip_id=sample_trip_id,
+            category="dining",
+            watch_mode="availability",
+            provider="web_availability",
+            name="Timed Museum Drop",
+            target_url="https://example.com/tickets",
+            watch_keyword="Sold Out",
+            trigger_when="disappears",
+            is_active=True,
+            is_available=False,
+        )
+        db.add_all([ch, w])
+        db.commit()
+        db.refresh(w)
+
+        with patch("app.services.notifier._send_via_apprise", return_value=True) as mock_send:
+            res = asyncio.run(
+                record_verified_quote(
+                    db,
+                    w,
+                    is_available=True,
+                    state_text="Slots opened for 10:00",
+                    source_url="https://example.com/tickets",
+                    notify=True,
+                )
+            )
+
+        assert res["status"] == "ok"
+        assert res["is_available"] is True
+        assert res["alert_triggered"] is True
+        assert res["severity"] == "availability"
+        assert mock_send.call_count == 1
+        sent_urls = mock_send.call_args.args[0]
+        assert "bark://testkey@api.day.app" in sent_urls

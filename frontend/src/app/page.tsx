@@ -22,7 +22,6 @@ import {
   RefreshCw,
   Smartphone,
   Share2,
-  CalendarPlus,
   Upload,
   Copy,
   Check,
@@ -56,6 +55,7 @@ import {
 } from "@/lib/offlineQueue";
 import {
   clearServerSnapshotsFromIdb,
+  deleteSnapshotFromIdb,
   generateClientId,
   listOfflineExpenses,
   listOfflineReceiptBlobs,
@@ -75,12 +75,10 @@ import {
 } from "@/lib/idbStore";
 import {
   buildAgentSyncPayload,
-  buildClientIcs,
   computeLocalBudgetSummary,
   decodeSnapshotToken,
   hydrateOfflineSnapshot,
   RawOfflineSnapshot,
-  triggerTextDownload,
 } from "@/lib/snapshotCodec";
 import { compressReceiptImage, shareReceiptFilesToAgent } from "@/lib/imageCompress";
 import { LangContext, resolveAppLang, tr } from "@/lib/i18n";
@@ -246,19 +244,24 @@ export default function MiniTripWorkspace() {
   const [quickToast, setQuickToast] = useState<string | null>(null);
   const [draggingDayId, setDraggingDayId] = useState<number | null>(null);
   const [dragOverDayId, setDragOverDayId] = useState<number | null>(null);
+  const mobileStripRef = React.useRef<HTMLDivElement | null>(null);
+  const stripPanRef = React.useRef<{ active: boolean; moved: boolean; startX: number; startScroll: number }>({
+    active: false,
+    moved: false,
+    startX: 0,
+    startScroll: 0,
+  });
+  const suppressStripClickUntilRef = React.useRef<number>(0);
+  const touchReorderRef = React.useRef<{ active: boolean; sourceId: number | null; targetId: number | null }>({
+    active: false,
+    sourceId: null,
+    targetId: null,
+  });
 
   const [showSettings, setShowSettings] = useState(false);
-  const [showNewTrip, setShowNewTrip] = useState(false);
   const [showDeleteTrip, setShowDeleteTrip] = useState(false);
   const [deletingTrip, setDeletingTrip] = useState(false);
-  const [newTripForm, setNewTripForm] = useState({
-    title: "",
-    destination: "",
-    start_date: "",
-    end_date: "",
-    base_currency: "USD",
-    total_budget: 2000,
-  });
+  const [offlineBannerDismissed, setOfflineBannerDismissed] = useState(false);
 
   const lang = useMemo(() => resolveAppLang(bricks), [bricks]);
   const t = useCallback((en: string, zh: string) => tr(lang, en, zh), [lang]);
@@ -268,16 +271,6 @@ export default function MiniTripWorkspace() {
       document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
     }
   }, [lang]);
-
-  const openNewTripModal = useCallback(() => {
-    const defaultCurr = bricks?.app?.default_currency || (lang === "zh" ? "CNY" : "USD");
-    setNewTripForm((prev) => ({
-      ...prev,
-      base_currency: prev.title ? prev.base_currency : defaultCurr,
-      total_budget: prev.title ? prev.total_budget : lang === "zh" ? 10000 : 2000,
-    }));
-    setShowNewTrip(true);
-  }, [bricks, lang]);
 
   const receiptObjectUrlsRef = React.useRef<string[]>([]);
 
@@ -1098,35 +1091,40 @@ export default function MiniTripWorkspace() {
     }
   };
 
-  const handleCreateTrip = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newTripForm.title.trim()) return;
-    const created = await api.createTrip({
-      ...newTripForm,
-      start_date: newTripForm.start_date || null,
-      end_date: newTripForm.end_date || null,
-    });
-    setShowNewTrip(false);
-    setNewTripForm({
-      title: "",
-      destination: "",
-      start_date: "",
-      end_date: "",
-      base_currency: bricks?.app?.default_currency || (lang === "zh" ? "CNY" : "USD"),
-      total_budget: lang === "zh" ? 10000 : 2000,
-    });
-    const list = await api.listTrips();
-    setTrips(list);
-    setActiveTripId(created.id);
-    await loadTripBundle(created.id, null);
-  };
-
   const handleConfirmDeleteTrip = async () => {
     if (!trip) return;
     setDeletingTrip(true);
     try {
       const deletedId = trip.id;
       const deletedTitle = trip.title;
+      if (isSnapshotMode) {
+        const keyToDelete = activeSnapshotKey || makeSnapshotStorageKey("hash", deletedId);
+        clearPendingDayEdits({ originScope: "snapshot", snapshotKey: keyToDelete });
+        const remaining = await deleteSnapshotFromIdb(keyToDelete, deletedId);
+        setShowDeleteTrip(false);
+        setStoredSnapshots(remaining);
+        if (remaining.length > 0) {
+          await enterSnapshotRecord(remaining[0], null);
+        } else {
+          setTrips([]);
+          setActiveTripId(null);
+          setActiveSnapshotKey(null);
+          setActiveSnapshotRecord(null);
+          setTrip(null);
+          setSelectedDayId(null);
+          setExpenses([]);
+          setReceipts([]);
+          setBudgetSummary(null);
+          setWatches([]);
+          setPendingOfflineExpenses([]);
+          replacePendingOfflineReceipts([]);
+          setNoBackendLanding(true);
+        }
+        setQuickToast(t(`Deleted trip "${deletedTitle}"`, `已删除行程「${deletedTitle}」`));
+        setTimeout(() => setQuickToast(null), 2200);
+        return;
+      }
+
       await api.deleteTrip(deletedId);
       setShowDeleteTrip(false);
       const list = await api.listTrips();
@@ -1205,8 +1203,44 @@ export default function MiniTripWorkspace() {
     await handleRefresh();
   };
 
+  const persistSnapshotTripDays = async (nextDays: TripDetail["days"]) => {
+    if (!trip) return;
+    const nextTrip: TripDetail = { ...trip, days: nextDays };
+    setTrip(nextTrip);
+    if (isSnapshotMode && activeSnapshotRecord) {
+      const updatedRec: StoredSnapshotRecord = {
+        ...activeSnapshotRecord,
+        updatedAt: new Date().toISOString(),
+        bundle: {
+          ...activeSnapshotRecord.bundle,
+          trip: nextTrip,
+        },
+      };
+      setActiveSnapshotRecord(updatedRec);
+      await saveSnapshotToIdb(updatedRec, { updateLatest: true });
+    }
+  };
+
+  const renumberLocalDays = (ordered: TripDetail["days"]): TripDetail["days"] => {
+    const prefixRe = /^(Day|DAY)\s*\d+(\s*[｜|·:\-—]?\s*)/;
+    const startMs = trip?.start_date ? Date.parse(trip.start_date) : NaN;
+    return ordered.map((d, idx) => {
+      const num = idx + 1;
+      let nextTitle = d.title;
+      if (prefixRe.test(nextTitle)) {
+        nextTitle = nextTitle.replace(prefixRe, (_, _p, sep) => `Day ${num}${sep}`);
+      }
+      let nextDate = d.date_str;
+      if (Number.isFinite(startMs)) {
+        const dt = new Date(startMs + idx * 86400_000);
+        nextDate = dt.toISOString().slice(0, 10);
+      }
+      return { ...d, day_number: num, title: nextTitle, date_str: nextDate };
+    });
+  };
+
   const handleDeleteDay = async (targetDay: { id: number; day_number: number; title: string }) => {
-    if (!trip || isSnapshotMode || trip.days.length <= 1) return;
+    if (!trip || trip.days.length <= 1) return;
     const confirmed = window.confirm(
       t(
         `Delete "${targetDay.title}"? Remaining days will be renumbered automatically.`,
@@ -1214,6 +1248,16 @@ export default function MiniTripWorkspace() {
       )
     );
     if (!confirmed) return;
+    if (isSnapshotMode || isOffline) {
+      const remaining = renumberLocalDays(trip.days.filter((d) => d.id !== targetDay.id));
+      await persistSnapshotTripDays(remaining);
+      if (selectedDayId === targetDay.id) {
+        setSelectedDayId(remaining[0]?.id ?? null);
+      }
+      setQuickToast(t("Day deleted and renumbered", "已删除该日程并重新排序"));
+      setTimeout(() => setQuickToast(null), 2000);
+      return;
+    }
     const updatedTrip = await api.deleteDay(trip.id, targetDay.id);
     const nextFocusId =
       selectedDayId === targetDay.id ? updatedTrip.days[0]?.id ?? null : selectedDayId;
@@ -1225,7 +1269,7 @@ export default function MiniTripWorkspace() {
   const handleDropReorder = async (sourceId: number, targetId: number) => {
     setDraggingDayId(null);
     setDragOverDayId(null);
-    if (!trip || isSnapshotMode || sourceId === targetId) return;
+    if (!trip || sourceId === targetId) return;
 
     const currentActiveIds = activeDays.map((d) => d.id);
     const fromIdx = currentActiveIds.indexOf(sourceId);
@@ -1237,6 +1281,17 @@ export default function MiniTripWorkspace() {
     reorderedActive.splice(toIdx, 0, moved);
 
     const fullOrderedIds = [...reorderedActive, ...completedDays.map((d) => d.id)];
+    if (isSnapshotMode || isOffline) {
+      const byId = new Map(trip.days.map((d) => [d.id, d]));
+      const orderedObjs = fullOrderedIds.map((id) => byId.get(id)).filter((d): d is TripDetail["days"][number] => Boolean(d));
+      const renumbered = renumberLocalDays(orderedObjs);
+      await persistSnapshotTripDays(renumbered);
+      setSelectedDayId(moved);
+      setQuickToast(t(`Moved to Day ${reorderedActive.indexOf(moved) + 1}`, `已移至 Day ${reorderedActive.indexOf(moved) + 1}`));
+      setTimeout(() => setQuickToast(null), 1800);
+      return;
+    }
+
     const updatedTrip = await api.reorderDays(trip.id, fullOrderedIds);
     setTrip(updatedTrip);
     setSelectedDayId(moved);
@@ -1276,8 +1331,8 @@ export default function MiniTripWorkspace() {
                 "💾 已保存在独立副本本地（不会回写你的真实行程）"
               )
             : t(
-                '💾 Logged offline (tap "Sync to Agent" above to send back)',
-                "💾 已离线入账（点上方「同步给 Agent」可一键回传）"
+                '💾 Logged offline (tap "Sync Updates" to send back)',
+                "💾 已离线入账（点「同步更新」可一键回传）"
               )
           : t(
               "💾 Offline: expense queued locally and will auto-sync when online",
@@ -1329,8 +1384,8 @@ export default function MiniTripWorkspace() {
       setQuickToast(
         isSnapshotMode
           ? t(
-              '📸 Receipt compressed and saved locally (tap "Sync to Agent" to share)',
-              "📸 小票已自动压缩并暂存在手机本地（点「同步给 Agent」可一键分享发图）"
+              '📸 Receipt compressed and saved locally (tap "Sync Updates" to share)',
+              "📸 小票已自动压缩并暂存在手机本地（点「同步更新」可一键分享发图）"
             )
           : t(
               "📸 Offline: receipt compressed and queued locally — will auto-upload when online",
@@ -1352,6 +1407,33 @@ export default function MiniTripWorkspace() {
       await hydrateOfflineQueuesForTrip(trip, expenses, budgetSummary, isSnapshotMode, qScope);
     },
     [trip, expenses, budgetSummary, isSnapshotMode, activeSnapshotKey, hydrateOfflineQueuesForTrip]
+  );
+
+  const handleLocalUpdateBudget = useCallback(
+    async (nextBudget: number) => {
+      if (!trip) return;
+      const nextTrip: TripDetail = { ...trip, total_budget: nextBudget };
+      setTrip(nextTrip);
+      const qScope = isSnapshotMode
+        ? { originScope: "snapshot" as const, snapshotKey: activeSnapshotKey || `snap_${trip.id}` }
+        : { originScope: "server" as const, snapshotKey: null };
+      if (isSnapshotMode && activeSnapshotRecord) {
+        const updatedRec: StoredSnapshotRecord = {
+          ...activeSnapshotRecord,
+          updatedAt: new Date().toISOString(),
+          bundle: {
+            ...activeSnapshotRecord.bundle,
+            trip: nextTrip,
+          },
+        };
+        setActiveSnapshotRecord(updatedRec);
+        await saveSnapshotToIdb(updatedRec, { updateLatest: true });
+      }
+      await hydrateOfflineQueuesForTrip(nextTrip, expenses, budgetSummary, true, qScope);
+      setQuickToast(t("Total budget updated locally", "已在本地更新总预算"));
+      setTimeout(() => setQuickToast(null), 2200);
+    },
+    [trip, expenses, budgetSummary, isSnapshotMode, activeSnapshotKey, activeSnapshotRecord, hydrateOfflineQueuesForTrip, t]
   );
 
   const handleOpenAgentSyncModal = () => {
@@ -1384,8 +1466,8 @@ export default function MiniTripWorkspace() {
       setSyncCopied(true);
       setQuickToast(
         t(
-          "✅ Sync message copied — paste it directly to your Personal Agent",
-          "✅ 已复制同步口令，直接粘贴发给你的 Personal Agent 即可"
+          "Sync message copied — paste it back in chat to merge updates",
+          "已复制同步内容，直接粘贴发回对话即可合并更新"
         )
       );
       setTimeout(() => setQuickToast(null), 3200);
@@ -1424,25 +1506,6 @@ export default function MiniTripWorkspace() {
     setShowSyncModal(false);
     setQuickToast(t("✅ Cleared local pending sync queue", "✅ 已清空本机待同步队列"));
     setTimeout(() => setQuickToast(null), 2400);
-  };
-
-  const handleExportIcs = () => {
-    if (!trip) return;
-    try {
-      const ics = buildClientIcs(trip, watches, lang);
-      const safeName = (trip.title || "minitrip").replace(/[\\/:*?"<>|]/g, "_");
-      triggerTextDownload(`${safeName}.ics`, ics, "text/calendar;charset=utf-8");
-      setQuickToast(
-        t(
-          "📅 Generated .ics calendar file — tap to import into your phone calendar",
-          "📅 已生成 .ics 日历文件，点开即可一键导入手机系统日历"
-        )
-      );
-      setTimeout(() => setQuickToast(null), 3000);
-    } catch (err) {
-      setQuickToast(`⚠️ ${(err as Error).message}`);
-      setTimeout(() => setQuickToast(null), 3600);
-    }
   };
 
   const handleImportSnapshotFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1582,19 +1645,19 @@ export default function MiniTripWorkspace() {
     <LangContext.Provider value={lang}>
     <div
       data-highlight-style={highlightStyle}
-      className="min-h-screen bg-[#FBF8F3] text-[#2C2621] pb-20 md:pb-8"
+      className="min-h-screen bg-[#FBF8F3] text-[#2C2621] pb-[calc(5.2rem+env(safe-area-inset-bottom))] md:pb-8"
     >
       {quickToast && (
-        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 rounded-xl bg-[#3A312A] px-4 py-2 text-xs font-semibold text-[#FBF8F3] shadow-xl">
+        <div className="fixed bottom-[calc(5.2rem+env(safe-area-inset-bottom))] md:top-16 md:bottom-auto left-1/2 -translate-x-1/2 z-50 max-w-[calc(100vw-2rem)] rounded-xl bg-[#3A312A]/95 px-4 py-2 text-center text-xs font-semibold text-[#FBF8F3] shadow-xl backdrop-blur-sm">
           {quickToast}
         </div>
       )}
 
       {/* Warm Sunlit Minimalist Header — Brand Wordmark Only (NO dark icon box!) */}
-      <header className="sticky top-0 z-30 border-b border-[#E8DFD1] bg-[#FBF8F3]/92 backdrop-blur-md">
-        <div className="mx-auto flex max-w-[1360px] items-center justify-between gap-2 px-4 py-2.5 sm:px-6">
+      <header className="sticky top-0 z-30 border-b border-[#E8DFD1] bg-[#FBF8F3]/92 backdrop-blur-md pt-[env(safe-area-inset-top)]">
+        <div className="mx-auto flex max-w-[1360px] items-center justify-between gap-1.5 sm:gap-2 px-3.5 py-2.5 sm:px-6">
           {/* Left: Clean Brand Wordmark + Trip Switcher */}
-          <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex items-center gap-2 min-w-0 flex-1 md:flex-initial">
             {customIconUrl && (
               // eslint-disable-next-line @next/next/no-img-element
               <img
@@ -1608,8 +1671,8 @@ export default function MiniTripWorkspace() {
             </span>
 
             {isSnapshotMode && trip ? (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[#CBE4DB] bg-[#ECF6F2] px-2.5 py-0.5 text-[10px] font-bold text-[#2F6F5E]">
-                {t("📱 Offline Pocket", "📱 离线口袋版")}
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[#CBE4DB] bg-[#ECF6F2] px-2 py-0.5 text-[10px] font-bold text-[#2F6F5E]">
+                {t("Offline", "离线版")}
               </span>
             ) : (
               isOffline && (
@@ -1639,7 +1702,7 @@ export default function MiniTripWorkspace() {
               <select
                 value={activeSnapshotKey ?? ""}
                 onChange={(e) => handleSwitchTrip(e.target.value)}
-                className="min-w-0 max-w-[168px] sm:max-w-[260px] truncate rounded-xl border border-[#E8DFD1] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#2C2621] focus:border-[#C96A3B] focus:outline-none"
+                className="min-w-0 flex-1 sm:flex-initial sm:max-w-[260px] truncate rounded-xl border border-[#E8DFD1] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#2C2621] focus:border-[#C96A3B] focus:outline-none"
               >
                 {storedSnapshots.map((s) => (
                   <option key={s.id} value={s.id}>
@@ -1669,17 +1732,7 @@ export default function MiniTripWorkspace() {
               </select>
             )}
 
-            {!isSnapshotMode && (
-              <button
-                onClick={openNewTripModal}
-                className="inline-flex shrink-0 items-center justify-center rounded-xl border border-[#E8DFD1] bg-white p-1.5 text-[#6B5F54] hover:bg-[#F3ECE1] cursor-pointer"
-                title={t("New Trip", "新建行程")}
-              >
-                <Plus className="h-4 w-4" />
-              </button>
-            )}
-
-            {trip && !isSnapshotMode && (
+            {trip && (
               <button
                 onClick={() => setShowDeleteTrip(true)}
                 className="inline-flex shrink-0 items-center justify-center rounded-xl border border-[#E8DFD1] bg-white p-1.5 text-[#9A8A78] hover:border-[#E7C2B0] hover:bg-[#FDF0E9] hover:text-[#C96A3B] transition cursor-pointer"
@@ -1719,28 +1772,32 @@ export default function MiniTripWorkspace() {
           <div className="flex items-center gap-1.5 shrink-0">
             {isSnapshotMode && trip ? (
               <>
-                <button
-                  type="button"
-                  onClick={handleExportIcs}
-                  title={t("Export .ics file to add to phone calendar", "导出 .ics 文件一键导入手机系统日历")}
+                <label
                   className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-[#E8DFD1] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#5C4D40] hover:bg-[#F3ECE1] transition cursor-pointer"
+                  title={t("Import offline trip file", "导入离线包")}
                 >
-                  <CalendarPlus className="h-3.5 w-3.5 text-[#2F6F5E]" />
-                  <span className="hidden sm:inline">{t("Calendar", "导入日历")}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleOpenAgentSyncModal}
-                  className="relative inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-[#C96A3B] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#B2562A] transition cursor-pointer"
-                >
-                  <Share2 className="h-3.5 w-3.5" />
-                  <span>{t("Sync to Agent", "同步给 Agent")}</span>
-                  {totalUnsyncedChanges > 0 && (
-                    <span className="ml-0.5 rounded-full bg-white/25 px-1.5 py-0.5 text-[10px] font-bold">
+                  <Upload className="h-3.5 w-3.5 text-[#2F6F5E]" />
+                  <span className="hidden sm:inline">{t("Import File", "导入离线包")}</span>
+                  <input
+                    type="file"
+                    accept=".json,.minitrip.json,application/json"
+                    onChange={handleImportSnapshotFile}
+                    className="hidden"
+                  />
+                </label>
+                {totalUnsyncedChanges > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleOpenAgentSyncModal}
+                    className="relative inline-flex items-center gap-1 whitespace-nowrap rounded-xl bg-[#C96A3B] px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#B2562A] transition cursor-pointer"
+                  >
+                    <Share2 className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">{t("Sync Updates", "同步更新")}</span>
+                    <span className="rounded-full bg-white/25 px-1.5 py-0.5 text-[10px] font-bold">
                       {totalUnsyncedChanges}
                     </span>
-                  )}
-                </button>
+                  </button>
+                )}
               </>
             ) : (
               <>
@@ -1803,95 +1860,233 @@ export default function MiniTripWorkspace() {
           </div>
         </div>
 
-        {/* Mobile Horizontal Day Pill Strip */}
+        {/* Mobile / Narrow Horizontal Day Strip (Warm Card Style + Drag Pan + Grip Reorder + Delete Day, Zero Scroll Jump) */}
         {trip && activeTab === "itinerary" && (
-          <div className="lg:hidden flex items-center gap-1.5 overflow-x-auto no-scrollbar border-t border-[#EFE7DB] px-4 py-2">
-            {activeDays.map((d) => {
+          <div
+            ref={mobileStripRef}
+            onMouseDown={(e) => {
+              if (e.button !== 0) return;
+              const target = e.target as HTMLElement;
+              if (target.closest("[data-grip-handle]") || target.closest("button")) return;
+              const el = mobileStripRef.current;
+              if (!el) return;
+              stripPanRef.current = { active: true, moved: false, startX: e.clientX, startScroll: el.scrollLeft };
+            }}
+            onMouseMove={(e) => {
+              if (!stripPanRef.current.active || !mobileStripRef.current) return;
+              const dx = e.clientX - stripPanRef.current.startX;
+              if (!stripPanRef.current.moved && Math.abs(dx) > 5) {
+                stripPanRef.current.moved = true;
+              }
+              if (stripPanRef.current.moved) {
+                mobileStripRef.current.scrollLeft = stripPanRef.current.startScroll - dx;
+              }
+            }}
+            onMouseUp={() => {
+              if (stripPanRef.current.moved) {
+                suppressStripClickUntilRef.current = Date.now() + 180;
+              }
+              stripPanRef.current.active = false;
+              stripPanRef.current.moved = false;
+            }}
+            onMouseLeave={() => {
+              stripPanRef.current.active = false;
+              stripPanRef.current.moved = false;
+            }}
+            onWheel={(e) => {
+              const el = mobileStripRef.current;
+              if (!el) return;
+              if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && el.scrollWidth > el.clientWidth) {
+                el.scrollLeft += e.deltaY;
+              }
+            }}
+            className="lg:hidden flex items-center gap-2 overflow-x-auto no-scrollbar border-t border-[#EFE7DB] px-3.5 py-2.5 select-none cursor-grab active:cursor-grabbing [-webkit-overflow-scrolling:touch]"
+          >
+            {[...activeDays, ...completedDays].map((d) => {
               const active = selectedDay?.id === d.id;
+              const isDragTarget = dragOverDayId === d.id && draggingDayId !== d.id;
+              const cleanSub = d.title.replace(/^Day\s*\d+\s*[｜|·:\-—]?\s*/i, "").trim();
               return (
-                <button
+                <div
                   key={d.id}
-                  onClick={() => setSelectedDayId(d.id)}
-                  className={`shrink-0 rounded-full px-3 py-1 text-xs font-semibold transition cursor-pointer ${
-                    active ? "bg-[#C96A3B] text-white" : "bg-[#F3ECE1] text-[#6B5F54]"
+                  data-strip-day-id={d.id}
+                  onDragStart={(e) => {
+                    if (d.is_completed) {
+                      e.preventDefault();
+                      return;
+                    }
+                    setDraggingDayId(d.id);
+                    e.dataTransfer.effectAllowed = "move";
+                    e.dataTransfer.setData("text/plain", String(d.id));
+                  }}
+                  onDragOver={(e) => {
+                    if (d.is_completed) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = "move";
+                    if (dragOverDayId !== d.id) setDragOverDayId(d.id);
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverDayId === d.id) setDragOverDayId(null);
+                  }}
+                  onDrop={(e) => {
+                    if (d.is_completed) return;
+                    e.preventDefault();
+                    const src = draggingDayId ?? Number(e.dataTransfer.getData("text/plain"));
+                    (e.currentTarget as HTMLElement).draggable = false;
+                    if (src) void handleDropReorder(src, d.id);
+                  }}
+                  onDragEnd={(e) => {
+                    (e.currentTarget as HTMLElement).draggable = false;
+                    setDraggingDayId(null);
+                    setDragOverDayId(null);
+                  }}
+                  onClick={() => {
+                    if (Date.now() < suppressStripClickUntilRef.current) return;
+                    setSelectedDayId(d.id);
+                  }}
+                  className={`shrink-0 min-w-[134px] max-w-[172px] rounded-xl border px-2.5 py-2 text-left transition cursor-pointer ${
+                    d.is_completed
+                      ? active
+                        ? "border-[#2F6F5E] bg-[#2F6F5E] text-white"
+                        : "border-[#E8DFD1] bg-[#F2ECE2] text-[#8C7E70]"
+                      : active
+                      ? "border-[#C96A3B] bg-[#C96A3B] text-white shadow-xs"
+                      : "border-[#E8DFD1] bg-white text-[#2C2621]"
+                  } ${draggingDayId === d.id ? "opacity-45 scale-[0.98]" : ""} ${
+                    isDragTarget ? "ring-2 ring-[#2F6F5E] ring-offset-1" : ""
                   }`}
                 >
-                  Day {d.day_number}
-                </button>
+                  <div className="flex items-center justify-between gap-1">
+                    <span className={`inline-flex items-center gap-1 text-[11.5px] font-bold ${d.is_completed ? "line-through" : ""}`}>
+                      {!d.is_completed && (
+                        <span
+                          data-grip-handle="true"
+                          onMouseDown={(e) => {
+                            const card = (e.currentTarget as HTMLElement).closest<HTMLElement>("[data-strip-day-id]");
+                            if (card) card.draggable = true;
+                          }}
+                          onPointerDown={(e) => {
+                            if (e.pointerType !== "touch") return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            try {
+                              (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+                            } catch {
+                              // ignore
+                            }
+                            touchReorderRef.current = { active: true, sourceId: d.id, targetId: d.id };
+                            setDraggingDayId(d.id);
+                          }}
+                          onPointerMove={(e) => {
+                            if (!touchReorderRef.current.active) return;
+                            e.preventDefault();
+                            const hit = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null;
+                            const card = hit?.closest<HTMLElement>("[data-strip-day-id]");
+                            const tid = card ? Number(card.dataset.stripDayId) : null;
+                            if (tid && tid !== touchReorderRef.current.sourceId) {
+                              touchReorderRef.current.targetId = tid;
+                              setDragOverDayId(tid);
+                            }
+                          }}
+                          onPointerUp={() => {
+                            if (!touchReorderRef.current.active) return;
+                            const { sourceId, targetId } = touchReorderRef.current;
+                            touchReorderRef.current = { active: false, sourceId: null, targetId: null };
+                            setDraggingDayId(null);
+                            setDragOverDayId(null);
+                            if (sourceId && targetId && sourceId !== targetId) {
+                              void handleDropReorder(sourceId, targetId);
+                            }
+                          }}
+                          onPointerCancel={() => {
+                            touchReorderRef.current = { active: false, sourceId: null, targetId: null };
+                            setDraggingDayId(null);
+                            setDragOverDayId(null);
+                          }}
+                          className="inline-flex cursor-grab touch-none p-0.5 -ml-0.5 opacity-75 hover:opacity-100"
+                          title={t("Drag to reorder", "按住拖拽调序")}
+                        >
+                          <GripVertical className="h-3.5 w-3.5" />
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleToggleDayComplete(d.id);
+                        }}
+                        title={d.is_completed ? t("Reopen day", "恢复进行中") : t("Mark day completed", "点击完成这一天")}
+                        className={`inline-flex items-center justify-center rounded-full p-0.5 transition cursor-pointer ${
+                          active
+                            ? "text-white/85 hover:text-white hover:bg-white/20"
+                            : d.is_completed
+                            ? "text-[#2F6F5E] hover:bg-[#2F6F5E]/15"
+                            : "text-[#C96A3B]/70 hover:text-[#2F6F5E] hover:bg-[#EBF5F0]"
+                        }`}
+                      >
+                        {d.is_completed ? (
+                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                        ) : (
+                          <Circle className="h-3.5 w-3.5 shrink-0" />
+                        )}
+                      </button>
+                      Day {d.day_number}
+                    </span>
+                    {trip.days.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleDeleteDay(d);
+                        }}
+                        className={`rounded p-0.5 transition cursor-pointer ${
+                          active
+                            ? "text-white/80 hover:text-white hover:bg-white/15"
+                            : "text-[#B0A496] hover:text-[#C96A3B]"
+                        }`}
+                        title={t("Delete this day", "删除这一天")}
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                  <div className={`mt-0.5 truncate text-[11px] ${active ? "text-white/90" : "text-[#6B5F54]"}`}>
+                    {cleanSub || d.title}
+                  </div>
+                </div>
               );
             })}
-            {completedDays.map((d) => {
-              const active = selectedDay?.id === d.id;
-              return (
-                <button
-                  key={d.id}
-                  onClick={() => setSelectedDayId(d.id)}
-                  className={`shrink-0 inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium transition cursor-pointer ${
-                    active
-                      ? "bg-[#2F6F5E] text-white"
-                      : "bg-[#F2ECE2] text-[#A89B8D] line-through"
-                  }`}
-                >
-                  <CheckCircle2 className="h-3 w-3" />
-                  Day {d.day_number}
-                </button>
-              );
-            })}
-            {!isSnapshotMode && (
-              <button
-                onClick={handleAddDay}
-                className="shrink-0 inline-flex items-center gap-0.5 rounded-full border border-dashed border-[#D8C7B2] px-2.5 py-1 text-xs font-medium text-[#786D62]"
-              >
-                <Plus className="h-3 w-3" />
-              </button>
-            )}
           </div>
         )}
       </header>
 
       {/* Main Content */}
-      <main className="mx-auto max-w-[1360px] px-4 py-5 sm:px-6">
-        {isSnapshotMode && trip && !authLocked && (
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#CBE4DB] bg-[#ECF6F2]/85 px-4 py-2.5 text-xs text-[#235648] shadow-[0_1px_2px_rgba(44,38,33,0.03)]">
-            <span className="font-medium">
+      <main className="mx-auto max-w-[1360px] px-3.5 py-3.5 sm:px-6 sm:py-5">
+        {isSnapshotMode && trip && !authLocked && !offlineBannerDismissed && activeTab === "itinerary" && (
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#CBE4DB] bg-[#ECF6F2]/85 px-3.5 py-2.5 text-[11.5px] leading-relaxed text-[#235648] shadow-[0_1px_2px_rgba(44,38,33,0.03)]">
+            <span className="font-medium flex-1 min-w-[200px]">
               {t(
-                "📱 Zero-Server Offline Pocket Mode: your itinerary and ledger are stored locally in IndexedDB — browse, check off, log expenses, and snap receipts even in airplane mode.",
-                "📱 零服务器离线口袋模式：行程与账本已存入手机本地 IndexedDB，飞行模式也能随时浏览、打钩、记账与拍小票。"
+                "Offline Pocket Mode: your itinerary and ledger are saved in this browser—browse, check off, log expenses, and snap receipts even without internet.",
+                "离线口袋模式：行程与账本已保存在本机浏览器，断网也能随时看攻略、打钩、记账与拍小票。"
               )}
-              {offlineSyncedAt
-                ? t(
-                    ` (Snapshot: ${new Date(offlineSyncedAt).toLocaleString()})`,
-                    `（快照时间 ${new Date(offlineSyncedAt).toLocaleString()}）`
-                  )
-                : ""}
             </span>
-            <div className="flex flex-wrap items-center gap-2">
-              <label className="inline-flex items-center gap-1 rounded-xl border border-[#BBDACD] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#235648] hover:bg-[#F3FAF7] cursor-pointer">
-                <Upload className="h-3 w-3" />
-                {t("Import File", "导入离线包")}
-                <input
-                  type="file"
-                  accept=".json,.minitrip.json,application/json"
-                  onChange={handleImportSnapshotFile}
-                  className="hidden"
-                />
-              </label>
-              <button
-                type="button"
-                onClick={handleExportIcs}
-                className="inline-flex items-center gap-1 rounded-xl border border-[#BBDACD] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#235648] hover:bg-[#F3FAF7] cursor-pointer"
-              >
-                <CalendarPlus className="h-3 w-3" />
-                {t("Export .ics", "导出日历 .ics")}
-              </button>
+            <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
                 onClick={handleOpenAgentSyncModal}
-                className="inline-flex items-center gap-1 rounded-xl bg-[#2F6F5E] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[#24594B] cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-xl bg-[#2F6F5E] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#24594B] cursor-pointer"
               >
                 <Share2 className="h-3 w-3" />
-                {t("Sync to Agent", "同步回 Agent")}
+                {t("Sync Updates", "同步更新")}
                 {totalUnsyncedChanges > 0 ? ` (${totalUnsyncedChanges})` : ""}
+              </button>
+              <button
+                type="button"
+                onClick={() => setOfflineBannerDismissed(true)}
+                className="rounded-lg p-1 text-[#235648]/60 hover:bg-[#D7ECE4] hover:text-[#235648] cursor-pointer"
+                aria-label={t("Dismiss notice", "收起提示")}
+              >
+                <X className="h-3.5 w-3.5" />
               </button>
             </div>
           </div>
@@ -1957,8 +2152,8 @@ export default function MiniTripWorkspace() {
               <div className="text-[11px] opacity-90">
                 {versionInfo.summary ? `${versionInfo.summary} · ` : ""}
                 {t(
-                  'Ask your Personal Agent to "Update MiniTrip" for a 10-second lossless upgrade (all trip & ledger data preserved).',
-                  "请对你的 Personal Agent 说「帮我更新 MiniTrip」进行 10 秒无损升级（行程与账本数据完全保留）。"
+                  'Say "Update MiniTrip" in chat to update while keeping all trip & ledger data.',
+                  "在对话中说「更新 MiniTrip」即可升级（行程与账本数据完整保留）。"
                 )}
               </div>
             </div>
@@ -2081,31 +2276,18 @@ export default function MiniTripWorkspace() {
           <div className="mx-auto mt-10 max-w-lg rounded-2xl border border-[#E8DFD1] bg-white p-6 sm:p-8 shadow-[0_1px_4px_rgba(44,38,33,0.05)] space-y-5">
             <div className="space-y-1.5 text-center">
               <span className="inline-flex items-center gap-1 rounded-full bg-[#ECF6F2] px-3 py-1 text-[11px] font-bold text-[#2F6F5E]">
-                {t("📱 MiniTrip Zero-Server Offline Pocket", "📱 MiniTrip 零服务器离线口袋版")}
+                {t("MiniTrip Offline Pocket", "MiniTrip 离线口袋版")}
               </span>
               <h2 className="text-lg font-extrabold text-[#2C2621]">
                 {t(
-                  "Carry Your Personal Agent's Trip Plan in Your Pocket",
-                  "把 Personal Agent 做的攻略装进手机口袋"
+                  "Carry Your Trip Plan Anywhere",
+                  "把旅行行程装进口袋，随时离线查看"
                 )}
               </h2>
               <p className="text-xs leading-relaxed text-[#786D62]">
-                {lang === "zh" ? (
-                  <>
-                    无需租服务器、无需电脑开机。让你的 Personal Agent（Meta Muse / OpenAI Dots / Claude Duet / WorkBuddy）调用{" "}
-                    <code className="rounded bg-[#F3ECE1] px-1 py-0.5 text-[11px] text-[#2C2621]">
-                      trip(action=&quot;offline_link&quot;)
-                    </code>{" "}
-                    生成链接直接点开，或在此粘贴离线链接 / 导入离线包，数据仅存留在你的手机本地 IndexedDB。
-                  </>
-                ) : (
-                  <>
-                    No server or always-on computer required. Have your Personal Agent (Claude / ChatGPT / Dots / Duet / OpenClaw) call{" "}
-                    <code className="rounded bg-[#F3ECE1] px-1 py-0.5 text-[11px] text-[#2C2621]">
-                      trip(action=&quot;offline_link&quot;)
-                    </code>{" "}
-                    to open your trip here, or paste an offline link / import a `.minitrip.json` file below. All data stays locally in your device&apos;s IndexedDB.
-                  </>
+                {t(
+                  "Paste an offline trip link or import a .minitrip.json file below to open your itinerary locally.",
+                  "在下方粘贴离线行程链接，或导入 .minitrip.json 行程文件，即可直接在本地浏览、打钩与记账。"
                 )}
               </p>
             </div>
@@ -2164,17 +2346,10 @@ export default function MiniTripWorkspace() {
             <div className="text-base font-bold text-[#2C2621]">{t("No trips yet", "还没有行程")}</div>
             <p className="mt-1.5 text-xs text-[#786D62]">
               {t(
-                "Create one below, or chat with your Personal Agent to plan your trip and write it into MiniTrip.",
-                "你可以点击下方新建，或直接让你的 Personal Agent 规划完攻略后写入 MiniTrip。"
+                "Plan your trip in chat and it will appear here automatically.",
+                "在对话里聊好目的地、天数和预算后，确认好的行程会自动同步到这里。"
               )}
             </p>
-            <button
-              onClick={openNewTripModal}
-              className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-[#C96A3B] px-4 py-2 text-xs font-semibold text-white hover:bg-[#B2562A] cursor-pointer"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              {t("New Trip", "新建行程")}
-            </button>
           </div>
         )}
 
@@ -2207,7 +2382,7 @@ export default function MiniTripWorkspace() {
                         return (
                           <div
                             key={d.id}
-                            draggable={!isSnapshotMode}
+                            draggable={true}
                             onDragStart={(e) => {
                               setDraggingDayId(d.id);
                               e.dataTransfer.effectAllowed = "move";
@@ -2288,7 +2463,7 @@ export default function MiniTripWorkspace() {
                                     {d.date_str.slice(5)}
                                   </span>
                                 )}
-                                {!isSnapshotMode && trip.days.length > 1 && (
+                                {trip.days.length > 1 && (
                                   <button
                                     type="button"
                                     onClick={(e) => {
@@ -2387,11 +2562,12 @@ export default function MiniTripWorkspace() {
                     <ItineraryView
                       tripId={trip.id}
                       day={selectedDay}
-                      canDelete={!isSnapshotMode && trip.days.length > 1}
+                      canDelete={trip.days.length > 1}
                       isOffline={isOffline || isSnapshotMode}
                       isSnapshotMode={isSnapshotMode}
                       snapshotKey={activeSnapshotKey}
                       onRefresh={handleRefresh}
+                      onOpenDayMap={() => setActiveTab("map")}
                       onDeleteDay={handleDeleteDay}
                       onToggleComplete={handleToggleDayComplete}
                       onLocalDayChange={handleLocalDayChange}
@@ -2462,6 +2638,7 @@ export default function MiniTripWorkspace() {
                 onLocalDeleteOfflineExpense={handleLocalDeleteOfflineExpense}
                 onLocalQueueReceipt={handleLocalQueueReceipt}
                 onLocalDeleteOfflineReceipt={handleLocalDeleteOfflineReceipt}
+                onLocalUpdateBudget={handleLocalUpdateBudget}
                 onRefresh={handleRefresh}
               />
             )}
@@ -2472,7 +2649,7 @@ export default function MiniTripWorkspace() {
       {/* Mobile Floating Quick Receipt Camera Button (Warm Terracotta) */}
       {trip && receiptInboxEnabled && activeTab !== "budget" && (
         <label
-          className="md:hidden fixed bottom-20 right-4 z-30 flex h-12 w-12 items-center justify-center rounded-full bg-[#C96A3B] text-white shadow-lg active:scale-95 transition cursor-pointer"
+          className="md:hidden fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] right-4 z-30 flex h-12 w-12 items-center justify-center rounded-full bg-[#C96A3B] text-white shadow-lg active:scale-95 transition cursor-pointer"
           title={t("Snap receipt", "随手拍小票")}
         >
           <Camera className="h-5 w-5" />
@@ -2486,11 +2663,11 @@ export default function MiniTripWorkspace() {
         </label>
       )}
 
-      {/* Mobile Fixed Bottom Dynamic Brick App Bar */}
+      {/* Mobile Fixed Bottom Dynamic Brick App Bar (iPhone safe-area aware) */}
       {trip && (
         <nav
           style={{ gridTemplateColumns: `repeat(${visibleNavItems.length}, minmax(0, 1fr))` }}
-          className="md:hidden fixed bottom-0 inset-x-0 z-30 grid border-t border-[#E8DFD1] bg-[#FBF8F3]/95 backdrop-blur-md px-2 py-1.5"
+          className="md:hidden fixed bottom-0 inset-x-0 z-30 grid border-t border-[#E8DFD1] bg-[#FBF8F3]/95 backdrop-blur-md px-2 pt-1.5 pb-[calc(0.45rem+env(safe-area-inset-bottom))]"
         >
           {visibleNavItems.map(({ id, label, icon: Icon }) => {
             const active = activeTab === id;
@@ -2557,86 +2734,12 @@ export default function MiniTripWorkspace() {
         </div>
       )}
 
-      {showNewTrip && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#2C2621]/35 p-4 backdrop-blur-[2px]">
-          <form
-            onSubmit={handleCreateTrip}
-            className="w-full max-w-md space-y-3 rounded-2xl border border-[#E8DFD1] bg-white p-5 shadow-2xl"
-          >
-            <h3 className="text-base font-bold text-[#2C2621]">{t("New Trip", "新建行程")}</h3>
-            <input
-              required
-              placeholder={t("Trip title (e.g. 5-Day Summer Getaway)", "行程标题（如 5 日自由行）")}
-              value={newTripForm.title}
-              onChange={(e) => setNewTripForm({ ...newTripForm, title: e.target.value })}
-              className="w-full rounded-xl border border-[#DFD4C5] bg-[#FBF8F3] px-3 py-2 text-sm"
-            />
-            <input
-              placeholder={t("Destination (City / Country)", "目的地（城市 / 国家）")}
-              value={newTripForm.destination}
-              onChange={(e) => setNewTripForm({ ...newTripForm, destination: e.target.value })}
-              className="w-full rounded-xl border border-[#DFD4C5] bg-[#FBF8F3] px-3 py-2 text-sm"
-            />
-            <div className="grid grid-cols-2 gap-2">
-              <input
-                type="date"
-                value={newTripForm.start_date}
-                onChange={(e) => setNewTripForm({ ...newTripForm, start_date: e.target.value })}
-                className="rounded-xl border border-[#DFD4C5] bg-[#FBF8F3] px-3 py-2 text-xs"
-              />
-              <input
-                type="date"
-                value={newTripForm.end_date}
-                onChange={(e) => setNewTripForm({ ...newTripForm, end_date: e.target.value })}
-                className="rounded-xl border border-[#DFD4C5] bg-[#FBF8F3] px-3 py-2 text-xs"
-              />
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <input
-                type="number"
-                placeholder={t("Total budget", "总预算")}
-                value={newTripForm.total_budget}
-                onChange={(e) =>
-                  setNewTripForm({ ...newTripForm, total_budget: Number(e.target.value) })
-                }
-                className="rounded-xl border border-[#DFD4C5] bg-[#FBF8F3] px-3 py-2 text-xs"
-              />
-              <select
-                value={newTripForm.base_currency}
-                onChange={(e) => setNewTripForm({ ...newTripForm, base_currency: e.target.value })}
-                className="rounded-xl border border-[#DFD4C5] bg-[#FBF8F3] px-3 py-2 text-xs"
-              >
-                {["USD", "EUR", "GBP", "JPY", "CNY", "HKD", "SGD"].map((c) => (
-                  <option key={c} value={c}>
-                    {t(`Currency: ${c}`, `币种：${c}`)}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setShowNewTrip(false)}
-                className="rounded-xl border border-[#E8DFD1] px-4 py-2 text-xs font-medium text-[#6B5F54] cursor-pointer"
-              >
-                {t("Cancel", "取消")}
-              </button>
-              <button
-                type="submit"
-                className="rounded-xl bg-[#C96A3B] px-4 py-2 text-xs font-semibold text-white cursor-pointer"
-              >
-                {t("Create", "创建")}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
       {showSyncModal && trip && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#2C2621]/40 p-4 backdrop-blur-[2px]">
           <div className="w-full max-w-lg space-y-3 rounded-2xl border border-[#E8DFD1] bg-white p-5 shadow-2xl">
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-base font-bold text-[#2C2621]">
-                {t("📤 Sync Offline Updates to Personal Agent", "📤 同步离线更新给 Personal Agent")}
+                {t("Sync Offline Updates", "同步离线更新")}
               </h3>
               <button
                 type="button"
@@ -2651,13 +2754,11 @@ export default function MiniTripWorkspace() {
               {syncChangeCount > 0 ? (
                 lang === "zh" ? (
                   <>
-                    检测到 <strong>{syncChangeCount}</strong> 项离线修改/新记账（含唯一幂等 ID，重复粘贴不会重复入账）。点下方复制后直接发给你的{" "}
-                    <strong>Personal Agent</strong> 即可自动合并回数据库。
+                    检测到 <strong>{syncChangeCount}</strong> 项离线修改/新记账（重复粘贴不会重复入账）。复制后直接发回对话即可自动合并。
                   </>
                 ) : (
                   <>
-                    Found <strong>{syncChangeCount}</strong> offline edit(s)/expense(s) with unique idempotency IDs (pasting twice will never double-count). Copy and send to your{" "}
-                    <strong>Personal Agent</strong> to merge back into your database.
+                    Found <strong>{syncChangeCount}</strong> offline edit(s)/expense(s) (safe to paste twice without duplicates). Copy and send back in chat to merge.
                   </>
                 )
               ) : (
@@ -2672,11 +2773,11 @@ export default function MiniTripWorkspace() {
               <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
                 {lang === "zh" ? (
                   <>
-                    📸 另有 <strong>{pendingOfflineReceipts.length}</strong> 张离线拍的小票保存在本机拍照箱中，回到聊天窗直接把照片发给 Agent 识图入账即可。
+                    另有 <strong>{pendingOfflineReceipts.length}</strong> 张离线拍的小票保存在本机，回到对话发送图片即可识别入账。
                   </>
                 ) : (
                   <>
-                    📸 You also have <strong>{pendingOfflineReceipts.length}</strong> offline receipt photo(s) saved locally — send them to your Agent in chat to parse and log.
+                    You also have <strong>{pendingOfflineReceipts.length}</strong> offline receipt photo(s) saved locally — send them in chat to parse and log.
                   </>
                 )}
               </div>
@@ -2695,11 +2796,11 @@ export default function MiniTripWorkspace() {
                 <span>
                   {lang === "zh" ? (
                     <>
-                      📸 本机还有 <strong>{pendingOfflineReceipts.length}</strong> 张离线暂存小票照片，可一键分享发给 Personal Agent 识图入账：
+                      本机还有 <strong>{pendingOfflineReceipts.length}</strong> 张离线暂存小票照片，可一键分享：
                     </>
                   ) : (
                     <>
-                      📸 <strong>{pendingOfflineReceipts.length}</strong> queued receipt photo(s) ready to share directly with your Personal Agent:
+                      <strong>{pendingOfflineReceipts.length}</strong> queued receipt photo(s) ready to share:
                     </>
                   )}
                 </span>
@@ -2727,7 +2828,7 @@ export default function MiniTripWorkspace() {
                   className="inline-flex items-center gap-1 rounded-lg bg-[#2F6F5E] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#25594B] cursor-pointer"
                 >
                   <Share2 className="h-3.5 w-3.5" />
-                  {t("Share Receipts", "一键分享小票给 Agent")}
+                  {t("Share Receipts", "一键分享小票")}
                 </button>
               </div>
             )}
@@ -2739,7 +2840,7 @@ export default function MiniTripWorkspace() {
                   onClick={() => void handleClearSyncedLocalQueue()}
                   className="rounded-xl border border-[#E8DFD1] px-3 py-2 text-xs font-medium text-[#786D62] hover:bg-[#FBF8F3] cursor-pointer"
                 >
-                  {t("Sent · Clear Pending Queue", "已发给 Agent · 清空待同步标记")}
+                  {t("Sent · Clear Pending Queue", "已发送 · 清空待同步标记")}
                 </button>
               ) : (
                 <span />
@@ -2759,7 +2860,7 @@ export default function MiniTripWorkspace() {
                   className="inline-flex items-center gap-1.5 rounded-xl bg-[#C96A3B] px-4 py-2 text-xs font-semibold text-white hover:bg-[#B2562A] cursor-pointer"
                 >
                   <Share2 className="h-3.5 w-3.5" />
-                  {t("Share to Agent", "分享发给 Agent")}
+                  {t("Share Updates", "一键分享更新")}
                 </button>
               </div>
             </div>

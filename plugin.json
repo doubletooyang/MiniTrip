@@ -1,0 +1,13 @@
+{
+  "name": "minitrip",
+  "displayName": "MiniTrip",
+  "version": "0.7.0",
+  "description": "Conversational travel planner with daily itineraries, embedded trip maps, multi-platform hotel & flight price monitoring, multi-currency AA ledger, and offline pocket sync.",
+  "logo": "assets/logo.svg",
+  "repository": "https://github.com/doubletooyang/MiniTrip",
+  "suggestedPrompts": [
+    "帮我规划一次 5 天自由行，先聊聊路线和预算",
+    "打开 MiniTrip 查看我当前的行程和预算",
+    "帮我记一笔旅行消费并自动按成员 AA"
+  ]
+}

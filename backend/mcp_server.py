@@ -76,8 +76,14 @@ from app.services.markdown_io import (
 )
 from app.services.workspace_view import (
     build_workspace_snapshot,
+    compute_workspace_revision,
+    delete_day_by_id,
+    delete_expense_by_id,
+    set_map_by_day_id,
     toggle_day_complete_by_id,
+    toggle_expense_booked_by_id,
     toggle_markdown_task,
+    update_day_inline,
 )
 
 # Set to True by FastAPI `/mcp` middleware when serving remote HTTP MCP calls
@@ -1851,6 +1857,114 @@ def _register_app_only_tools(server: _BaseMCPServer) -> None:
             res = {"error": str(exc)}
         return _ui_result(json.dumps(res, ensure_ascii=False), res)
 
+    @server.tool(name="app_check_state_version", meta=APP_ONLY_META)
+    def _app_check_state_version(
+        known_rev: str = "",
+        trip_id: int | None = None,
+        view: str = "itinerary",
+    ) -> CallToolResult:
+        """Ultra-lightweight revision check so open plugin views auto-refresh live whenever the Agent edits SQLite or bricks.json."""
+        cur_rev = compute_workspace_revision()
+        if known_rev and known_rev == cur_rev:
+            return _ui_result("unchanged", {"changed": False, "state_rev": cur_rev})
+        snap = build_workspace_snapshot(trip_id=trip_id, view=view, surface_hint="workspace")
+        return _ui_result("changed", {"changed": True, "state_rev": snap.get("state_rev", cur_rev), "snapshot": snap})
+
+    @server.tool(name="app_delete_trip", meta=APP_ONLY_META)
+    def _app_delete_trip(trip_id: int) -> CallToolResult:
+        raw = delete_trip(trip_id)
+        snap = build_workspace_snapshot(trip_id=None, view="itinerary", surface_hint="workspace")
+        snap["last_action"] = json.loads(raw)
+        return _ui_result(raw, snap)
+
+    @server.tool(name="app_reorder_days", meta=APP_ONLY_META)
+    def _app_reorder_days(trip_id: int, ordered_day_ids: list[int]) -> CallToolResult:
+        raw = reorder_days(trip_id, ordered_day_ids)
+        snap = build_workspace_snapshot(trip_id=trip_id, view="itinerary", surface_hint="workspace")
+        snap["last_action"] = {"reordered": True}
+        return _ui_result(raw, snap)
+
+    @server.tool(name="app_delete_day", meta=APP_ONLY_META)
+    def _app_delete_day(trip_id: int, day_id: int) -> CallToolResult:
+        res = delete_day_by_id(trip_id, day_id)
+        snap = build_workspace_snapshot(trip_id=trip_id, view="itinerary", surface_hint="workspace")
+        snap["last_action"] = res
+        return _ui_result(json.dumps(res, ensure_ascii=False), snap)
+
+    @server.tool(name="app_update_day", meta=APP_ONLY_META)
+    def _app_update_day(
+        trip_id: int,
+        day_id: int,
+        title: str | None = None,
+        content_md: str | None = None,
+    ) -> CallToolResult:
+        res = update_day_inline(trip_id, day_id, title=title, content_md=content_md)
+        snap = build_workspace_snapshot(trip_id=trip_id, view="itinerary", surface_hint="workspace")
+        snap["last_action"] = res
+        return _ui_result(json.dumps(res, ensure_ascii=False), snap)
+
+    @server.tool(name="app_set_map", meta=APP_ONLY_META)
+    def _app_set_map(
+        trip_id: int,
+        map_url: str | None = None,
+        map_provider: str = "google",
+        day_id: int | None = None,
+    ) -> CallToolResult:
+        res = set_map_by_day_id(trip_id, map_url=map_url, map_provider=map_provider, day_id=day_id)
+        snap = build_workspace_snapshot(trip_id=trip_id, view="map", surface_hint="workspace")
+        snap["last_action"] = res
+        return _ui_result(json.dumps(res, ensure_ascii=False), snap)
+
+    @server.tool(name="app_update_budget", meta=APP_ONLY_META)
+    def _app_update_budget(trip_id: int, total_budget: float) -> CallToolResult:
+        raw = update_trip_budget_and_members(trip_id=trip_id, total_budget=total_budget)
+        snap = build_workspace_snapshot(trip_id=trip_id, view="ledger", surface_hint="workspace")
+        snap["last_action"] = json.loads(raw)
+        return _ui_result(raw, snap)
+
+    @server.tool(name="app_add_expense", meta=APP_ONLY_META)
+    def _app_add_expense(
+        trip_id: int,
+        title: str,
+        amount: float,
+        currency: str = "",
+        category: str = "other",
+        day_number: int | None = None,
+        paid_by: str = "",
+        split_between: list[str] | None = None,
+        is_booked: bool = True,
+        notes: str = "",
+    ) -> CallToolResult:
+        raw = add_expense(
+            trip_id=trip_id,
+            title=title,
+            amount=amount,
+            currency=currency,
+            category=category,
+            day_number=day_number,
+            paid_by=paid_by,
+            split_between=split_between,
+            is_booked=is_booked,
+            notes=notes,
+        )
+        snap = build_workspace_snapshot(trip_id=trip_id, view="ledger", surface_hint="workspace")
+        snap["last_action"] = json.loads(raw)
+        return _ui_result(raw, snap)
+
+    @server.tool(name="app_toggle_expense_booked", meta=APP_ONLY_META)
+    def _app_toggle_expense_booked(trip_id: int, expense_id: int) -> CallToolResult:
+        res = toggle_expense_booked_by_id(trip_id, expense_id)
+        snap = build_workspace_snapshot(trip_id=trip_id, view="ledger", surface_hint="workspace")
+        snap["last_action"] = res
+        return _ui_result(json.dumps(res, ensure_ascii=False), snap)
+
+    @server.tool(name="app_delete_expense", meta=APP_ONLY_META)
+    def _app_delete_expense(trip_id: int, expense_id: int) -> CallToolResult:
+        res = delete_expense_by_id(trip_id, expense_id)
+        snap = build_workspace_snapshot(trip_id=trip_id, view="ledger", surface_hint="workspace")
+        snap["last_action"] = res
+        return _ui_result(json.dumps(res, ensure_ascii=False), snap)
+
 
 def _register_compact_tools(server: _BaseMCPServer, bricks_cfg: dict[str, Any]) -> list[str]:
     """Register at most 7 compact, high-semantic model-visible tools dynamically filtered by
@@ -2511,9 +2625,24 @@ def build_mcp_server(
 
     @server.resource(
         APP_URI,
-        name="MiniTrip Personal Agent Mini-Program",
+        name="MiniTrip",
         mime_type="text/html;profile=mcp-app",
-        meta={"ui": {"prefersBorder": False}},
+        meta={
+            "ui": {
+                "prefersBorder": False,
+                "csp": {
+                    "frameDomains": [
+                        "https://www.google.com",
+                        "https://maps.google.com",
+                        "https://www.openstreetmap.org",
+                        "https://uri.amap.com",
+                        "https://ditu.amap.com",
+                        "https://m.amap.com",
+                        "https://map.baidu.com",
+                    ]
+                },
+            }
+        },
     )
     def _res_app_html() -> str:
         return _load_mcp_app_html()

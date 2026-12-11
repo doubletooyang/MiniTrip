@@ -492,7 +492,7 @@ def dispatch_alert(
     for ch in channels:
         if severity == "bug_deal" and ch.notify_on_bug_deal:
             matched.append(ch)
-        elif severity == "drop" and ch.notify_on_drop:
+        elif severity in ("drop", "availability") and ch.notify_on_drop:
             matched.append(ch)
         elif severity == "verification" and ch.notify_on_verification:
             matched.append(ch)
@@ -549,7 +549,7 @@ async def dispatch_alert_async(
             for ch in channels:
                 if severity == "bug_deal" and ch.notify_on_bug_deal:
                     matched.append(ch)
-                elif severity == "drop" and ch.notify_on_drop:
+                elif severity in ("drop", "availability") and ch.notify_on_drop:
                     matched.append(ch)
                 elif severity == "verification" and ch.notify_on_verification:
                     matched.append(ch)

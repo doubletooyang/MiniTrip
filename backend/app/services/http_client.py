@@ -191,7 +191,7 @@ async def safe_impersonated_get(
     if proxy_url:
         session_kwargs["proxies"] = {"http": proxy_url, "https": proxy_url}
     # On Windows, libcurl/BoringSSL fails with `curl: (77)` when `certifi.where()` lives under a
-    # non-ASCII directory (e.g. `D:\旅游工具\...`). `CURLSSLOPT_NATIVE_CA` (16) uses the native
+    # non-ASCII directory path. `CURLSSLOPT_NATIVE_CA` (16) uses the native
     # Windows root certificate store directly with zero path-encoding failures!
     if sys.platform == "win32":
         session_kwargs["curl_options"] = {CurlOpt.SSL_OPTIONS: 16}

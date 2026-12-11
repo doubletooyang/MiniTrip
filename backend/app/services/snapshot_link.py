@@ -318,9 +318,9 @@ def write_offline_pocket_html(
     html_lang = "zh-CN" if zh else "en"
     page_title = f"{safe_title} · MiniTrip 离线口袋卡" if zh else f"{safe_title} · MiniTrip Offline Pocket Card"
     desc_text = (
-        f"包含 {days_count} 天行程 · {watches_count} 条监控 · {expenses_count} 笔账单。数据仅保存在链接锚点中，永不上传服务器。"
+        f"包含 {days_count} 天行程 · {watches_count} 条监控 · {expenses_count} 笔账单。"
         if zh
-        else f"Includes {days_count} days · {watches_count} watches · {expenses_count} expenses. Stored strictly in the URL fragment and never uploaded to any server."
+        else f"Includes {days_count} days · {watches_count} watches · {expenses_count} expenses."
     )
     btn_text = "打开 MiniTrip 离线口袋版" if zh else "Open MiniTrip Offline Pocket"
     html_doc = (

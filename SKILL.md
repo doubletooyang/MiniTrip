@@ -1,13 +1,13 @@
 ---
 name: minitrip
 description: >-
-  Install, guide, and operate MiniTrip — an English-first, zero-server-ready,
-  low-memory Personal Agent travel exoskeleton for mobile & cloud Personal
-  Agents (OpenAI Dots, Claude Duet, Meta Muse, WorkBuddy, OpenClaw, Cursor)
-  combining fullscreen MCP Apps, a zero-backend offline pocket PWA (`#s=v1...`
-  + IndexedDB), accuracy-first multi-OTA price/slot monitoring with L3
-  host-browser verification, multi-currency AA bookkeeping, and cloud MCP
-  receipt OCR.
+  Install, deploy as a local Agent component/mini-app, and operate MiniTrip — an
+  English-first, zero-server-ready, low-memory travel companion for Personal
+  Agents (Antigravity, OpenAI Dots, Claude Duet, Meta Muse, WorkBuddy, OpenClaw,
+  Cursor, Claude Code) combining an embedded MCP Apps mini-app (`ui://minitrip/app.html`
+  with Tiptap WYSIWYG itinerary editing, inline maps, multi-OTA price/slot
+  monitoring, and 4-KPI multi-currency AA ledger) with a unified zero-backend
+  offline mobile pocket PWA (`#s=v1...`).
 ---
 
 # MiniTrip — Personal Agent Operating Constitution & End-to-End Workflow
@@ -22,7 +22,7 @@ You are the user's **Personal Agent** (compatible with **OpenAI Dots, Claude Due
 
 1. **Zero-Server First & Low-Memory Budget**
    - In mobile/cloud Personal Agent VMs (Dots / Duet / Muse) or remote-control environments: **run only `uv sync` by default (< 100–140 MB RAM). NEVER install 800 MB Chromium by default, NEVER leave a resident `uvicorn` server running unnecessarily, and NEVER send dead `http://127.0.0.1:8000` links to mobile users.**
-   - Run scheduled price/slot sweeps via the host Agent's native Cron calling `minitrip watch poll-due` or MCP `watch(action="poll_due")`. Deliver mobile fullscreen & airplane-mode viewing via **MCP Apps + `trip(action="offline_link")` (`.html` pocket card / `#s=v1...` static PWA link / `.minitrip.json`) + `.ics` calendar files**.
+   - Run scheduled price/slot sweeps via the host Agent's native Cron calling `minitrip watch poll-due` or MCP `watch(action="poll_due")`. Deliver interactive desktop & mobile viewing via **the embedded MCP Apps mini-app component (`ui://minitrip/app.html`)** and **the unified offline pocket PWA (`trip(action="offline_link")` → `.html` pocket card / `#s=v1...` link / `.minitrip.json`)** for airplane-mode access (plus optional `.ics` calendar export if the user asks).
 
 2. **Monitoring Accuracy Above Everything (Never Guess or Fake Prices)**
    - **Hotels (strict all-in total):** Default to **tax-included full-stay total** (`price_mode="total_tax_included"`). Strictly enforce guests, room keywords (e.g., `"Twin|Double"` or bilingual keywords when searching Asian OTAs), breakfast, and free cancellation. Remind the user verbally about local city/resort taxes paid at check-in.
@@ -58,17 +58,18 @@ You are the user's **Personal Agent** (compatible with **OpenAI Dots, Claude Due
 
 ---
 
-## 2. Automatic Environment Routing (Pick Mode in 3 Seconds)
+## 2. Automatic Environment Routing & Local Component Deployment (Pick Mode in 3 Seconds)
 
-Detect your host environment first—**never blindly start `uvicorn` or install Chromium**:
+MiniTrip uses **one unified backend (`backend/mcp_server.py` + local SQLite) and one unified Warm Sunlit UI** across both the embedded **MCP App mini-app (`backend/app/mcp_app_dist/app.html`)** and the **static offline mobile PWA**. Detect your host environment first and deploy MiniTrip as a local component/mini-app matching your host—**never blindly start `uvicorn` or install Chromium**:
 
-| Host Environment | Recommended Mode | Setup & Integration | Mobile Delivery & Monitoring |
+| Host Environment | Recommended Mode | Component Deployment & Setup | User Delivery & Live Sync |
 | :--- | :--- | :--- | :--- |
-| **OpenAI Dots / Claude Duet / Meta Muse** (Mobile Cloud Agent VM) | **Mode A · Zero-Server Agent-VM *(Default)*** | `cd <REPO>/backend && uv sync` (no Node, no Chromium, no `uvicorn`); register Compact MCP (`stdio`) or invoke `minitrip` CLI | **Fullscreen MCP App** + `trip(action="offline_link")` pocket card/link + `export_ics` calendar; host Cron runs `minitrip watch poll-due`; L3 host browser verifies member rates & CAPTCHAs |
-| **WorkBuddy / OpenClaw** (Phone Controlling Local Desktop Agent) | **Mode B · Local Zero-Server First *(On-Demand Local Web)*** | Same `uv sync` lightweight setup; **prefer `offline_link` for mobile access over 4G/5G without LAN pairing friction**; start background `uvicorn` only if the user explicitly asks to open it in a desktop browser or sync live on the same Wi-Fi | Desktop: `http://127.0.0.1:8000`; Same-Wi-Fi phone live sync: `--host 0.0.0.0` + `session_notify(action="pair_phone")` one-time `#pair=` QR; optional `login_browser` for desktop member sessions |
-| **Self-Hosted 24×7 VPS / Docker** | **Mode C · Slim Single Container *(Optional)*** | `cp .env.example .env` (set `ACCESS_TOKEN` / `MCP_AUTH_TOKEN` on public hosts) → `docker compose up -d --build` (slim ~150 MB image, no Chromium by default) | Mobile web/PWA: `https://<domain>/`; Remote Streamable HTTP MCP: `https://<domain>/mcp` (Bearer Token); optional `AGENT_WEBHOOK_URL` |
+| **Antigravity** (Local Desktop / IDE Sidebar Plugin) | **Mode P · Auto-Discovered Local Plugin** | **Fresh install from GitHub:** clone directly into `~/.gemini/config/plugins/minitrip` (`git clone https://github.com/doubletooyang/MiniTrip.git ~/.gemini/config/plugins/minitrip`) and run `cd ~/.gemini/config/plugins/minitrip/backend && uv sync`. Ships `plugin.json`, `mcp_config.json` (`${PLUGIN_ROOT}`), `assets/logo.svg`, and `skills/minitrip/SKILL.md` for zero-config sidebar discovery.<br>**If already cloned elsewhere:** run `python scripts/install_antigravity_plugin.py --sync` to deploy `~/.gemini/config/plugins/minitrip/` linked to that repo. | **Sidebar & Side-Pane MCP App Mini-App** (auto-refreshes live on Agent writes without restarting host; Tiptap WYSIWYG direct edit + Enter-to-add, embedded Google/Amap maps, 4-KPI budget ledger, responsive desktop left-rail / narrow top-bar) + `trip(action="offline_link")` mobile pocket card |
+| **OpenAI Dots / Claude Duet / Meta Muse / Claude Code / Cursor / OpenClaw** (Cloud-VM or Local MCP Host) | **Mode A · Local MCP App Component *(Default)*** | 1. Clone repo & run `cd <REPO>/backend && uv sync` (no Node.js, no Chromium, < 100–140 MB RAM).<br>2. Register the **Compact MCP (`stdio`)** server below in the host's MCP config so `open_minitrip` mounts the prebuilt `ui://minitrip/app.html` mini-app directly inside chat/pane.<br>3. **If the host does NOT render MCP Apps HTML UI** (text/CLI-only host): keep the exact same backend via MCP or `minitrip` CLI and deliver the identical-UI offline pocket PWA (`trip(action="offline_link")`). | **In-Chat Fullscreen / Mobile MCP App Component** (auto-adapts to phone width with horizontal drag-reorder day bar + Tiptap WYSIWYG + live auto-sync) + `trip(action="offline_link")` pocket card for airplane mode; host Cron runs `minitrip watch poll-due`; L3 host browser verifies member rates & CAPTCHAs |
+| **WorkBuddy / Local Desktop Agent** (Phone Controlling Desktop) | **Mode B · Local Component + Mobile Pocket First** | Same `uv sync` + Compact MCP setup; **prefer the MCP App on desktop and `offline_link` for mobile access over 4G/5G without LAN pairing friction**; start background `uvicorn` only if the user explicitly asks to open it in a browser or sync live on the same Wi-Fi | Desktop: MCP App or `http://127.0.0.1:8000`; Same-Wi-Fi phone live sync: `--host 0.0.0.0` + `session_notify(action="pair_phone")` one-time `#pair=` QR; optional `login_browser` for desktop member sessions |
+| **Remote-Only Mobile Agent / 24×7 Self-Hosted VPS** (No Local Python Sandbox) | **Mode C · Remote Streamable HTTP MCP Container** | `cp .env.example .env` (set `ACCESS_TOKEN` / `MCP_AUTH_TOKEN` on public hosts) → `docker compose up -d --build` (slim ~150 MB image, no Chromium by default). Connect the mobile Agent to `https://<domain>/mcp` (Bearer Token). | Remote MCP Apps (`ui://minitrip/app.html`) rendered directly inside mobile Agent + mobile web/PWA at `https://<domain>/`; optional `AGENT_WEBHOOK_URL` |
 
-> **Dependencies & Boundaries:** Install `uv` automatically if missing (macOS/Linux: `curl -LsSf https://astral.sh/uv/install.sh | sh`; Windows: `irm https://astral.sh/uv/install.ps1 | iex`). The repo ships prebuilt `backend/app/mcp_app_dist/app.html` (44 KB), so Node.js is not required at runtime. In Mode B, if you start `uvicorn` in the background (Windows: `Start-Process -WindowStyle Hidden`, macOS/Linux: `nohup ... &`; never block foreground), verify `GET http://127.0.0.1:8000/api/health` returns `"status": "ok"` and **honestly inform Mode B users that background monitoring pauses while their computer sleeps or shuts down** (24×7 monitoring requires Mode A cloud VM or Mode C VPS).
+> **Dependencies & Boundaries:** Install `uv` automatically if missing (macOS/Linux: `curl -LsSf https://astral.sh/uv/install.sh | sh`; Windows: `irm https://astral.sh/uv/install.ps1 | iex`). The repo ships prebuilt `backend/app/mcp_app_dist/app.html` (~650 KB self-contained with Tiptap rich editor, zero Node.js runtime needed). Any host-specific `_meta` keys (such as Antigravity's sidebar entrypoint) are standard vendor-namespaced extensions safely ignored by other MCP Apps hosts. In Mode B, if you start `uvicorn` in the background (Windows: `Start-Process -WindowStyle Hidden`, macOS/Linux: `nohup ... &`; never block foreground), verify `GET http://127.0.0.1:8000/api/health` returns `"status": "ok"` and **honestly inform Mode B users that background monitoring pauses while their computer sleeps or shuts down** (24×7 monitoring requires Mode A cloud VM or Mode C VPS).
 
 - **Compact MCP Config** (default `MCP_TOOL_PROFILE=compact`: 7 high-semantic tools, ~80% fewer context tokens, bundled `ui://minitrip/app.html`):
   ```json
@@ -124,12 +125,12 @@ Detect your host environment first—**never blindly start `uvicorn` or install 
   - Add push channels via `session_notify(action="add_channel", data={...})`: **5 core mobile channels (Bark, WeCom, Telegram, ServerChan, WxPusher) push natively via `httpx` with zero extra packages**; install `uv sync --extra notify-extra` only if the user needs Email/Discord/Slack/Feishu/etc.
 
 ### Phase 4 · Pre-Departure Mobile Offline Kit (Zero-Token Attachments First)
-When the itinerary is finalized or the user is ready to depart, deliver two items together:
+When the itinerary is finalized or the user is ready to depart, deliver the offline mobile pocket kit:
 1. Call **`trip(action="offline_link", trip_id=..., data={"emit_html_card": true, "omit_inline_url": true})`** (or CLI `minitrip trip offline-link <id> --html --omit-url`):
-   - If your chat platform supports file attachments, **send the `< 15 KB` `.html` pocket card attachment first** (0 Base64 output tokens, 0 copy errors). If links only, pass `omit_inline_url: false` and send the `#s=v1...` link. Remind the user: **opening it once caches everything into mobile IndexedDB so it works fullscreen in airplane mode (read, check off tasks, log multi-currency expenses, snap receipts, and add to Home Screen).**
-   - **Long-trip fallback:** Trips whose token exceeds 24,000 chars automatically export a `.minitrip.json` bundle (also callable via `trip(action="export_snapshot", trip_id=...)` or `minitrip trip export-snapshot <id>`), which loads via "Import Offline Bundle" in the static PWA.
-   - **Refresh reminder:** In zero-server mode, after major itinerary or expense updates, resend a fresh pocket card/link so the phone updates its local snapshot.
-2. Call **`trip(action="export_ics", trip_id=...)`** (writes `data/exports/minitrip_trip_<id>.ics` with zero token bloat; CLI `minitrip trip export-ics <id> --out <path>`) and attach the `.ics` file for one-tap native iOS/Android Calendar import (daily plans + free-cancellation deadlines).
+   - If your chat platform supports file attachments, **send the `< 15 KB` `.html` pocket card attachment first** (0 Base64 output tokens, 0 copy errors). If links only, pass `omit_inline_url: false` and send the `#s=v1...` link. Remind the user in plain language: **opening it once saves the trip in their phone browser so it works in airplane mode (read, edit directly, check off tasks, log multi-currency expenses, snap receipts, and add to Home Screen).**
+   - **Long-trip fallback:** Trips whose token exceeds 24,000 chars automatically export a `.minitrip.json` bundle (also callable via `trip(action="export_snapshot", trip_id=...)` or `minitrip trip export-snapshot <id>`), which loads via "Import File" in the offline web view.
+   - **Refresh reminder:** In zero-server mode, after major itinerary or expense updates, resend a fresh pocket card/link so the phone updates its local copy.
+2. **Optional calendar export (only if the user explicitly asks):** `trip(action="export_ics", trip_id=...)` (writes `data/exports/minitrip_trip_<id>.ics`) is available on demand for system Calendar import.
 
 ### Phase 5 · Post-Trip Offline Sync & Cloud Receipt OCR
 - **Offline edits & expenses sync:** When the user sends a `minitrip_sync_v1` block copied/shared from the offline PWA, call `trip(action="apply_offline_sync", trip_id=..., data={"sync_payload": "<raw>"})` and summarize how many days updated and expenses added.
@@ -149,7 +150,7 @@ When the itinerary is finalized or the user is ready to depart, deliver two item
 ### 4.1 Daily Itinerary Markdown Standard
 Follow these 5 formatting rules whenever writing `content_md` (**format guide only—never write template placeholders into the database**):
 1. **Geographical flow & pacing:** Order chronologically (Morning / Lunch / Afternoon / Dinner & Evening) along a realistic route with transit and queue buffers.
-2. **Checkboxes for every actionable item (`- [ ]`):** Both the PWA and MCP App parse `^\s*[-*]\s+\[([ xX])\]\s+(.+)$` for zero-keyboard check-to-sink lists. Avoid plain numbered lists for tasks.
+2. **Checkboxes for every actionable item (`- [ ]`):** Both the MCP App and offline web PWA render daily plans in a unified Tiptap WYSIWYG editor (tap text directly to edit, press Enter to add a new checklist item, tap only the left checkbox to complete & sink with zero keyboard pop-up). Avoid plain numbered lists for tasks.
 3. **Concise high-signal entries:** Use `**HH:MM Place / Activity** — one-line highlight, reservation/queue tip, or pitfall`, highlighting key terminals/stations/codes in backticks.
 4. **Transit & logistics callout:** Put daily transit passes, transfers, dress code, or booking reminders in a clean `>` blockquote at the bottom.
 5. **No raw map URLs in prose:** Bind trip/day map links exclusively via `itinerary(action="set_map")` or `upsert_day(..., map_url=...)`.

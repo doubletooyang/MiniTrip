@@ -599,9 +599,9 @@ export default function PriceRadarPanel({
   return (
     <div className="space-y-4">
       {/* Top Filter Bar */}
-      <div className="rounded-2xl border border-[#E8DFD1] bg-white p-4 shadow-[0_1px_2px_rgba(44,38,33,0.04)]">
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex flex-wrap items-center gap-1.5">
+      <div className="rounded-2xl border border-[#E8DFD1] bg-white p-3.5 sm:p-4 shadow-[0_1px_2px_rgba(44,38,33,0.04)]">
+        <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5 sm:flex-wrap sm:overflow-visible sm:pb-0">
             {(
               [
                 { id: "all", label: t(`All (${watches.length})`, `全部 (${watches.length})`) },
@@ -615,7 +615,7 @@ export default function PriceRadarPanel({
               <button
                 key={cat.id}
                 onClick={() => setCatFilter(cat.id)}
-                className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
+                className={`shrink-0 rounded-xl px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
                   catFilter === cat.id
                     ? "bg-[#C96A3B] text-white shadow-xs"
                     : "border border-[#E8DFD1] bg-[#FBF8F3] text-[#6B5F54] hover:bg-[#F3ECE1]"
@@ -628,7 +628,7 @@ export default function PriceRadarPanel({
             <select
               value={dayFilter}
               onChange={(e) => setDayFilter(e.target.value)}
-              className="ml-1 rounded-xl border border-[#E8DFD1] bg-[#FBF8F3] px-3 py-1.5 text-xs font-semibold text-[#2C2621] focus:border-[#C96A3B] focus:outline-none cursor-pointer"
+              className="shrink-0 ml-0.5 rounded-xl border border-[#E8DFD1] bg-[#FBF8F3] px-2.5 py-1.5 text-xs font-semibold text-[#2C2621] focus:border-[#C96A3B] focus:outline-none cursor-pointer"
             >
               <option value="all">{t("Day: All", "按天筛选：全部")}</option>
               {days.map((d) => (
@@ -641,7 +641,7 @@ export default function PriceRadarPanel({
 
           {readOnlyRadar ? (
             <span className="inline-flex items-center gap-1 rounded-xl border border-[#E8DFD1] bg-[#FBF8F3] px-3 py-1.5 text-[11px] font-medium text-[#786D62]">
-              {t("📱 Offline snapshot (read-only) · Ask your Agent to refresh or edit watches", "📱 离线快照只读 · 在聊天中让 Agent 刷新/增删监控")}
+              {t("Offline view · Refresh or manage watches in chat when online", "离线查看模式 · 联网后可在对话中刷新或增删监控")}
             </span>
           ) : (
             <button
@@ -1090,10 +1090,15 @@ export default function PriceRadarPanel({
 
           {filteredWatches.length === 0 && (
             <div className="rounded-2xl border border-dashed border-[#DFD4C5] bg-white p-8 text-center text-xs text-[#786D62]">
-              {t(
-                "No watches yet. Ask your Personal Agent to track hotels, flights, or slot drops, or add one manually above.",
-                "暂无监控项。让你的 Personal Agent 按攻略添加真实机票、酒店或放位监控，或点击右上角手动添加。"
-              )}
+              {readOnlyRadar
+                ? t(
+                    "No watches yet. When online, ask in chat to track hotels, flights, or timed reservations.",
+                    "暂无监控项，联网后可在对话中添加酒店、机票或放位监控。"
+                  )
+                : t(
+                    "No watches yet. Ask in chat to track hotels, flights, or slot drops, or add one manually above.",
+                    "暂无监控项，可在对话中添加酒店、机票或放位监控，或点击右上角手动添加。"
+                  )}
             </div>
           )}
         </div>
@@ -1110,8 +1115,8 @@ export default function PriceRadarPanel({
           ) : (
             <div className="rounded-2xl border border-dashed border-[#DFD4C5] bg-white p-12 text-center text-sm text-[#786D62]">
               {t(
-                "Select a watch on the left, or ask your Personal Agent to add hotel, flight, or slot alerts.",
-                "选择左侧监控项，或让你的 Personal Agent 录入机票、酒店与预约监控。"
+                "Select a watch on the left, or add hotel, flight, or slot alerts in chat.",
+                "选择左侧监控项，或在对话中添加机票、酒店与预约监控。"
               )}
             </div>
           )}
