@@ -72,7 +72,8 @@ export async function compressReceiptImage(file: File): Promise<File> {
 
 export async function shareReceiptFilesToAgent(
   receipts: Array<{ file_name: string; mime_type: string; blob: Blob }>,
-  tripTitle: string
+  tripTitle: string,
+  lang: "en" | "zh" = "en"
 ): Promise<"shared" | "downloaded" | "cancelled"> {
   if (receipts.length === 0) return "cancelled";
 
@@ -91,8 +92,11 @@ export async function shareReceiptFilesToAgent(
   ) {
     try {
       await navigator.share({
-        title: `MiniTrip 离线小票 · ${tripTitle}`,
-        text: `这是我在「${tripTitle}」离线期间拍的 ${files.length} 张小票，请帮我识别商户与原币种金额并记入 MiniTrip 账本。`,
+        title: lang === "zh" ? `MiniTrip 离线小票 · ${tripTitle}` : `MiniTrip Offline Receipts · ${tripTitle}`,
+        text:
+          lang === "zh"
+            ? `这是我在「${tripTitle}」离线期间拍的 ${files.length} 张小票，请帮我识别商户与原币种金额并记入 MiniTrip 账本。`
+            : `Here are ${files.length} offline receipt photo(s) from "${tripTitle}". Please read the merchant, amount, and original currency and log them into my MiniTrip ledger.`,
         files,
       });
       return "shared";

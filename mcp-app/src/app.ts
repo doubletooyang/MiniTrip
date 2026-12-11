@@ -151,7 +151,7 @@ interface WorkspaceSnapshot {
   surface_hint?: string;
   highlight_watch_id?: number | null;
   bricks?: {
-    app?: { title?: string };
+    app?: { name?: string; title?: string; language?: string; default_currency?: string };
     bricks?: Record<string, { enabled?: boolean; label?: string }>;
   };
   update_info?: UpdateInfo;
@@ -209,12 +209,22 @@ function esc(raw: unknown): string {
     .replace(/'/g, "&#39;");
 }
 
+function isZh(): boolean {
+  const lang = String(snapshot?.bricks?.app?.language || "en").trim().toLowerCase();
+  return lang.startsWith("zh");
+}
+
+function t(en: string, zh: string): string {
+  return isZh() ? zh : en;
+}
+
 function fmtNum(val: number | null | undefined): string {
   if (val === null || val === undefined || Number.isNaN(Number(val))) return "—";
   const n = Number(val);
+  const loc = isZh() ? "zh-CN" : "en-US";
   return Number.isInteger(n)
-    ? n.toLocaleString("zh-CN")
-    : n.toLocaleString("zh-CN", { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+    ? n.toLocaleString(loc)
+    : n.toLocaleString(loc, { minimumFractionDigits: 0, maximumFractionDigits: 2 });
 }
 
 function showToast(msg: string): void {
@@ -276,6 +286,7 @@ function isBrickEnabled(key: string): boolean {
 
 function applySnapshot(next: WorkspaceSnapshot, preserveLocalView = false): void {
   snapshot = next;
+  document.documentElement.lang = isZh() ? "zh-CN" : "en";
   if (!preserveLocalView && next.view) {
     activeTab = normalizeTab(next.view);
   }
@@ -378,15 +389,15 @@ function renderSparkline(watch: WatchItem): string {
 
   return `
     <div class="mt-sparkline-wrap">
-      <svg class="mt-sparkline-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-label="价格趋势图">
+      <svg class="mt-sparkline-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-label="${t("Price trend chart", "价格趋势图")}">
         <path d="${areaPath}" fill="${fillColor}" />
         ${targetLine}
         <path d="${linePath}" fill="none" stroke="${strokeColor}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
         <circle cx="${lx}" cy="${ly}" r="3.2" fill="${strokeColor}" />
       </svg>
       <div class="mt-sparkline-legend">
-        <span>${esc(pts[0].t)} · 低 ${fmtNum(Math.min(...pts.map((p) => p.p)))}</span>
-        <span>${watch.target_price ? `目标 ${fmtNum(watch.target_price)} · ` : ""}高 ${fmtNum(Math.max(...pts.map((p) => p.p)))}</span>
+        <span>${esc(pts[0].t)} · ${t("Low", "低")} ${fmtNum(Math.min(...pts.map((p) => p.p)))}</span>
+        <span>${watch.target_price ? `${t("Target", "目标")} ${fmtNum(watch.target_price)} · ` : ""}${t("High", "高")} ${fmtNum(Math.max(...pts.map((p) => p.p)))}</span>
       </div>
     </div>
   `;
@@ -398,8 +409,8 @@ function renderItineraryTab(trip: ActiveTrip): string {
     return `
       <div class="mt-empty">
         <div class="mt-empty-icon">🧭</div>
-        <div class="mt-empty-title">还没有按天行程</div>
-        <div class="mt-empty-desc">直接告诉你的 Personal Agent 想去哪里玩几天，它会自动把按天攻略与勾选清单同步到这里。</div>
+        <div class="mt-empty-title">${t("No daily plans yet", "还没有按天行程")}</div>
+        <div class="mt-empty-desc">${t("Tell your Personal Agent where you're heading and for how many days—your day-by-day checklist will sync here automatically.", "直接告诉你的 Personal Agent 想去哪里玩几天，它会自动把按天攻略与勾选清单同步到这里。")}</div>
       </div>
     `;
   }
@@ -454,7 +465,7 @@ function renderItineraryTab(trip: ActiveTrip): string {
   const notesHtml = notesBody ? `<div class="mt-notes">${notesBody}</div>` : "";
   const mapBtn =
     currentDay.map_url && canLink
-      ? `<button class="mt-btn sm" data-action="open-link" data-url="${esc(currentDay.map_url)}">📍 打开地图</button>`
+      ? `<button class="mt-btn sm" data-action="open-link" data-url="${esc(currentDay.map_url)}">${t("📍 Open Map", "📍 打开地图")}</button>`
       : "";
 
   return `
@@ -473,12 +484,12 @@ function renderItineraryTab(trip: ActiveTrip): string {
             data-day-id="${currentDay.id}"
             ${canCall ? "" : "disabled"}
           >
-            ${currentDay.is_completed ? "↩ 恢复进行中" : "✓ 标为已完成"}
+            ${currentDay.is_completed ? t("↩ Reopen Day", "↩ 恢复进行中") : t("✓ Mark Done", "✓ 标为已完成")}
           </button>
         </div>
       </div>
       ${tasksHtml}
-      ${notesHtml || (!tasksHtml ? `<div class="mt-watch-sub">当天暂无详细笔记。</div>` : "")}
+      ${notesHtml || (!tasksHtml ? `<div class="mt-watch-sub">${t("No detailed notes for this day yet.", "当天暂无详细笔记。")}</div>` : "")}
     </div>
   `;
 }
@@ -489,8 +500,8 @@ function renderMonitorTab(trip: ActiveTrip): string {
     return `
       <div class="mt-empty">
         <div class="mt-empty-icon">📡</div>
-        <div class="mt-empty-title">暂无价格 / 放位监控</div>
-        <div class="mt-empty-desc">在对话中告诉我你想盯的酒店、机票或预约放位，我会自动帮你多平台同步比价并在降价时提醒。</div>
+        <div class="mt-empty-title">${t("No price or slot watches yet", "暂无价格 / 放位监控")}</div>
+        <div class="mt-empty-desc">${t("Ask your Personal Agent to track hotels, flights, or reservation drops—multi-platform quotes and drop alerts will appear here.", "在对话中告诉我你想盯的酒店、机票或预约放位，我会自动帮你多平台同步比价并在降价时提醒。")}</div>
       </div>
     `;
   }
@@ -510,7 +521,7 @@ function renderMonitorTab(trip: ActiveTrip): string {
       let priceBlock = "";
       if (isAvail) {
         const badgeCls = w.is_available ? "green" : "amber";
-        const label = w.is_available ? "已放位" : w.last_state_text || "监控中";
+        const label = w.is_available ? t("Available", "已放位") : w.last_state_text || t("Watching", "监控中");
         priceBlock = `<div class="mt-price-box"><span class="mt-pill ${badgeCls}">${esc(label)}</span></div>`;
       } else {
         const trendText =
@@ -519,11 +530,11 @@ function renderMonitorTab(trip: ActiveTrip): string {
             : w.trend_dir === "up" && w.trend_pct
               ? `↑ ${w.trend_pct}%`
               : w.lowest_price
-                ? `史低 ${fmtNum(w.lowest_price)}`
-                : "待首次查价";
+                ? `${t("All-time low", "史低")} ${fmtNum(w.lowest_price)}`
+                : t("Pending check", "待首次查价");
         priceBlock = `
           <div class="mt-price-box">
-            <div class="mt-price-val">${w.last_price !== null && w.last_price !== undefined ? `${esc(w.currency)} ${fmtNum(w.last_price)}` : "待查价"}</div>
+            <div class="mt-price-val">${w.last_price !== null && w.last_price !== undefined ? `${esc(w.currency)} ${fmtNum(w.last_price)}` : t("Pending", "待查价")}</div>
             <div class="mt-price-meta ${esc(w.trend_dir || "flat")}">${esc(trendText)}</div>
           </div>
         `;
@@ -556,14 +567,13 @@ function renderMonitorTab(trip: ActiveTrip): string {
       const openUrl = w.booking_url || w.last_platform_url;
       const openBtn =
         openUrl && canLink
-          ? `<button class="mt-btn sm" data-action="open-link" data-url="${esc(openUrl)}">↗ 去预订页</button>`
+          ? `<button class="mt-btn sm" data-action="open-link" data-url="${esc(openUrl)}">${t("↗ Book", "↗ 去预订页")}</button>`
           : "";
       const needsHostVerify =
         canMsg &&
-        !isAvail &&
         (w.status === "paused_verification" || w.status === "error" || w.status === "sold_out");
       const hostVerifyBtn = needsHostVerify
-        ? `<button class="mt-btn sm" data-action="host-verify-watch" data-watch-id="${w.id}" data-watch-name="${esc(w.name)}">✨ 云浏览器核验</button>`
+        ? `<button class="mt-btn sm" data-action="host-verify-watch" data-watch-id="${w.id}" data-watch-mode="${esc(w.watch_mode || "price")}" data-watch-name="${esc(w.name)}">${t("✨ Cloud Verify", "✨ 云浏览器核验")}</button>`
         : "";
 
       return `
@@ -571,7 +581,7 @@ function renderMonitorTab(trip: ActiveTrip): string {
           <div class="mt-watch-top">
             <div style="min-width:0">
               <div class="mt-watch-name">${icon} ${esc(w.name)}</div>
-              <div class="mt-watch-sub">${esc(dateStr || w.last_platform || "多平台监控")}${w.target_price ? ` · 目标 ≤ ${esc(w.currency)} ${fmtNum(w.target_price)}` : ""}</div>
+              <div class="mt-watch-sub">${esc(dateStr || w.last_platform || t("Multi-platform monitor", "多平台监控"))}${w.target_price ? ` · ${t("Target", "目标")} ≤ ${esc(w.currency)} ${fmtNum(w.target_price)}` : ""}</div>
             </div>
             ${priceBlock}
           </div>
@@ -579,7 +589,7 @@ function renderMonitorTab(trip: ActiveTrip): string {
           ${quotesHtml}
           ${errHtml}
           <div class="mt-watch-foot">
-            <span class="mt-watch-sub">${esc(w.last_platform ? `最低来源：${w.last_platform}` : "含税总价追踪")}</span>
+            <span class="mt-watch-sub">${esc(w.last_platform ? `${t("Lowest", "最低来源")}: ${w.last_platform}` : t("All-in tax-included tracking", "含税总价追踪"))}</span>
             <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
               ${hostVerifyBtn}
               ${openBtn}
@@ -589,7 +599,7 @@ function renderMonitorTab(trip: ActiveTrip): string {
                 data-watch-id="${w.id}"
                 ${!canCall || isChecking ? "disabled" : ""}
               >
-                ${isChecking ? "查价中…" : "↻ 立即查价"}
+                ${isChecking ? t("Checking…", "查价中…") : t("↻ Check Now", "↻ 立即查价")}
               </button>
             </div>
           </div>
@@ -613,30 +623,30 @@ function renderLedgerTab(trip: ActiveTrip): string {
             const booked = trip.booked_by_currency?.[curr] || 0;
             return `
               <div class="mt-kpi">
-                <div class="mt-kpi-label">${esc(curr)} 累计消费</div>
+                <div class="mt-kpi-label">${esc(curr)} ${t("Total Spend", "累计消费")}</div>
                 <div class="mt-kpi-val">${esc(curr)} ${fmtNum(total)}</div>
-                <div class="mt-kpi-sub">已付 ${fmtNum(booked)} · 待付 ${fmtNum(Math.max(0, total - booked))}</div>
+                <div class="mt-kpi-sub">${t("Paid", "已付")} ${fmtNum(booked)} · ${t("Unpaid", "待付")} ${fmtNum(Math.max(0, total - booked))}</div>
               </div>
             `;
           })
           .join("")
       : `
         <div class="mt-kpi">
-          <div class="mt-kpi-label">${esc(trip.base_currency)} 账本总计</div>
+          <div class="mt-kpi-label">${esc(trip.base_currency)} ${t("Ledger Total", "账本总计")}</div>
           <div class="mt-kpi-val">${esc(trip.base_currency)} 0</div>
-          <div class="mt-kpi-sub">按原币种独立记账，不强行折算</div>
+          <div class="mt-kpi-sub">${t("Tracked in original currencies—no fake FX conversion", "按原币种独立记账，不强行折算")}</div>
         </div>
       `;
 
   const settlementsHtml =
     trip.settlements.length > 0
       ? `
-        <div class="mt-section-title">AA 清算建议（分币种）</div>
+        <div class="mt-section-title">${t("Group Split Settlements (By Currency)", "AA 清算建议（分币种）")}</div>
         <div class="mt-settlement-list">
           ${trip.settlements
             .map(
               (s) =>
-                `<span class="mt-pill green">${esc(s.from)} → ${esc(s.to)}：<strong>${esc(s.currency)} ${fmtNum(s.amount)}</strong></span>`,
+                `<span class="mt-pill green">${esc(s.from)} → ${esc(s.to)}: <strong>${esc(s.currency)} ${fmtNum(s.amount)}</strong></span>`,
             )
             .join("")}
         </div>
@@ -646,16 +656,16 @@ function renderLedgerTab(trip: ActiveTrip): string {
   const receiptsHtml =
     trip.pending_receipts.length > 0
       ? `
-        <div class="mt-section-title">待确认小票（${trip.pending_receipts.length}）</div>
+        <div class="mt-section-title">${t(`Pending Receipts (${trip.pending_receipts.length})`, `待确认小票（${trip.pending_receipts.length}）`)}</div>
         ${trip.pending_receipts
           .map((r) => {
             const isSaving = busyReceiptId === r.id;
-            const defaultCurr = trip.local_currency || trip.base_currency || "CNY";
+            const defaultCurr = trip.local_currency || trip.base_currency || "USD";
             const thumb = r.thumb_data_uri
               ? `<img class="mt-receipt-thumb" src="${esc(r.thumb_data_uri)}" alt="${esc(r.original_filename)}" />`
               : `<div class="mt-receipt-thumb" style="display:flex;align-items:center;justify-content:center;font-size:22px">🧾</div>`;
             const askBtn = canMsg
-              ? `<button type="button" class="mt-btn sm" data-action="ask-ocr" data-receipt-id="${r.id}">✨ 让 Agent 识图</button>`
+              ? `<button type="button" class="mt-btn sm" data-action="ask-ocr" data-receipt-id="${r.id}">${t("✨ Ask Agent OCR", "✨ 让 Agent 识图")}</button>`
               : "";
             return `
               <form class="mt-receipt-card" data-form="confirm-receipt" data-receipt-id="${r.id}">
@@ -665,16 +675,16 @@ function renderLedgerTab(trip: ActiveTrip): string {
                     <strong style="font-size:13px">${esc(r.original_filename)}</strong>
                     <span class="mt-watch-sub">${esc(r.uploaded_by)} · ${esc(r.created_at)}</span>
                   </div>
-                  ${r.note ? `<div class="mt-watch-sub">备注：${esc(r.note)}</div>` : ""}
+                  ${r.note ? `<div class="mt-watch-sub">${t("Note", "备注")}: ${esc(r.note)}</div>` : ""}
                   <div class="mt-input-row">
-                    <input class="mt-input grow" name="title" placeholder="商户 / 项目名" value="${esc(r.note || "")}" required />
-                    <input class="mt-input num" name="amount" type="number" step="0.01" min="0.01" placeholder="金额" required />
+                    <input class="mt-input grow" name="title" placeholder="${t("Merchant / item", "商户 / 项目名")}" value="${esc(r.note || "")}" required />
+                    <input class="mt-input num" name="amount" type="number" step="0.01" min="0.01" placeholder="${t("Amount", "金额")}" required />
                     <input class="mt-input curr" name="currency" value="${esc(defaultCurr)}" maxlength="3" required />
                   </div>
                   <div style="display:flex;justify-content:flex-end;gap:6px">
                     ${askBtn}
                     <button type="submit" class="mt-btn sm primary" ${!canCall || isSaving ? "disabled" : ""}>
-                      ${isSaving ? "入账中…" : "确认入账"}
+                      ${isSaving ? t("Saving…", "入账中…") : t("Log Expense", "确认入账")}
                     </button>
                   </div>
                 </div>
@@ -688,7 +698,7 @@ function renderLedgerTab(trip: ActiveTrip): string {
   const expensesHtml =
     trip.expenses.length > 0
       ? `
-        <div class="mt-section-title">近期明细（${trip.expenses.length}）</div>
+        <div class="mt-section-title">${t(`Recent Expenses (${trip.expenses.length})`, `近期明细（${trip.expenses.length}）`)}</div>
         <div class="mt-card" style="padding:2px 12px">
           ${trip.expenses
             .map(
@@ -696,7 +706,7 @@ function renderLedgerTab(trip: ActiveTrip): string {
             <div class="mt-expense-row">
               <div style="min-width:0">
                 <div class="mt-expense-title">${esc(e.title)}</div>
-                <div class="mt-expense-meta">${esc(e.paid_by)} 付款 · ${esc(e.split_between.join(" / "))}${e.is_booked ? " · 已付" : ""}</div>
+                <div class="mt-expense-meta">${t(`Paid by ${esc(e.paid_by)}`, `${esc(e.paid_by)} 付款`)} · ${esc(e.split_between.join(" / "))}${e.is_booked ? t(" · Paid", " · 已付") : ""}</div>
               </div>
               <div class="mt-expense-amt">${esc(e.currency)} ${fmtNum(e.amount)}</div>
             </div>
@@ -705,7 +715,7 @@ function renderLedgerTab(trip: ActiveTrip): string {
             .join("")}
         </div>
       `
-      : `<div class="mt-card"><div class="mt-watch-sub" style="text-align:center;padding:10px 0">暂无消费记录，可以直接对 Agent 说“记一笔午餐 3200 JPY”或上传小票。</div></div>`;
+      : `<div class="mt-card"><div class="mt-watch-sub" style="text-align:center;padding:10px 0">${t('No expenses yet—tell your Agent "log lunch 28 EUR" or upload a receipt.', '暂无消费记录，可以直接对 Agent 说“记一笔午餐 3200 JPY”或上传小票。')}</div></div>`;
 
   return `
     <div class="mt-kpi-grid">${kpiCards}</div>
@@ -720,7 +730,7 @@ function render(): void {
     root.innerHTML = `
       <div class="mt-loading">
         <div class="mt-spinner"></div>
-        <div class="mt-loading-text">正在连接 MiniTrip 工作台…</div>
+        <div class="mt-loading-text">${t("Connecting to MiniTrip workspace…", "正在连接 MiniTrip 工作台…")}</div>
       </div>
     `;
     return;
@@ -736,24 +746,24 @@ function render(): void {
   const canMsg = Boolean(hostCaps?.message);
   const canFullscreen = isConnected && (isFullscreen || availableDisplayModes.includes("fullscreen"));
   const displayModeBtn = canFullscreen
-    ? `<button class="mt-btn sm" data-action="toggle-display-mode" title="${isFullscreen ? "收起回聊天流" : "展开全屏视图"}">${isFullscreen ? "↙ 收起" : "⛶ 全屏"}</button>`
+    ? `<button class="mt-btn sm" data-action="toggle-display-mode" title="${isFullscreen ? t("Collapse to chat", "收起回聊天流") : t("Expand fullscreen", "展开全屏视图")}">${isFullscreen ? t("↙ Collapse", "↙ 收起") : t("⛶ Fullscreen", "⛶ 全屏")}</button>`
     : "";
 
   if (!trip) {
     const starterBtn = canMsg
-      ? `<button class="mt-btn primary" data-action="starter-prompt">✨ 帮我规划一趟新旅行</button>`
+      ? `<button class="mt-btn primary" data-action="starter-prompt">${t("✨ Plan a New Trip", "✨ 帮我规划一趟新旅行")}</button>`
       : "";
     root.innerHTML = `
       <div class="mt-header">
         <div class="mt-brand-group">
           <div class="mt-logo">MT</div>
-          <strong>MiniTrip · Personal Agent 旅行组件</strong>
+          <strong>${t("MiniTrip · Personal Agent Travel Workspace", "MiniTrip · Personal Agent 旅行组件")}</strong>
         </div>
       </div>
       <div class="mt-empty">
         <div class="mt-empty-icon">🧳</div>
-        <div class="mt-empty-title">还没有任何行程</div>
-        <div class="mt-empty-desc">直接和你的 Personal Agent 聊目的地、预算与天数，行程、多平台酒店/机票比价监控、分币种账本都会实时呈现在这个小程序面板里。</div>
+        <div class="mt-empty-title">${t("No trips yet", "还没有任何行程")}</div>
+        <div class="mt-empty-desc">${t("Chat with your Personal Agent about destination, dates, and budget—your itinerary, price monitors, and multi-currency ledger will appear here once confirmed.", "直接和你的 Personal Agent 聊目的地、预算与天数，行程、多平台酒店/机票比价监控、分币种账本都会实时呈现在这个小程序面板里。")}</div>
         ${starterBtn}
       </div>
     `;
@@ -762,33 +772,36 @@ function render(): void {
 
   const tripOptions = (snapshot.trips || [])
     .map(
-      (t) =>
-        `<option value="${t.id}" ${t.id === trip.id ? "selected" : ""}>${esc(t.title)}${t.destination ? ` · ${esc(t.destination)}` : ""}</option>`,
+      (tr) =>
+        `<option value="${tr.id}" ${tr.id === trip.id ? "selected" : ""}>${esc(tr.title)}${tr.destination ? ` · ${esc(tr.destination)}` : ""}</option>`,
     )
     .join("");
 
+  const brickLabel = (key: string, enDef: string, zhDef: string) =>
+    snapshot?.bricks?.bricks?.[key]?.label || t(enDef, zhDef);
+
   const tabs: Array<{ id: "itinerary" | "monitor" | "ledger"; label: string; count?: number; enabled: boolean }> = [
-    { id: "itinerary", label: "行程", count: trip.days.length, enabled: isBrickEnabled("itinerary") },
-    { id: "monitor", label: "监控", count: trip.watches.length, enabled: isBrickEnabled("monitor") },
+    { id: "itinerary", label: brickLabel("itinerary", "Itinerary", "行程"), count: trip.days.length, enabled: isBrickEnabled("itinerary") },
+    { id: "monitor", label: brickLabel("monitor", "Monitor", "监控"), count: trip.watches.length, enabled: isBrickEnabled("monitor") },
     {
       id: "ledger",
-      label: "账本",
+      label: brickLabel("ledger", "Ledger", "账本"),
       count: trip.pending_receipts.length > 0 ? trip.pending_receipts.length : trip.expenses.length,
       enabled: isBrickEnabled("ledger"),
     },
   ];
 
-  const enabledTabs = tabs.filter((t) => t.enabled);
-  if (enabledTabs.length > 0 && !enabledTabs.some((t) => t.id === activeTab)) {
+  const enabledTabs = tabs.filter((tab) => tab.enabled);
+  if (enabledTabs.length > 0 && !enabledTabs.some((tab) => tab.id === activeTab)) {
     activeTab = enabledTabs[0].id;
   }
 
   const tabsHtml = enabledTabs
     .map(
-      (t) => `
-      <button class="mt-tab ${activeTab === t.id ? "active" : ""}" data-action="switch-tab" data-tab="${t.id}">
-        <span>${t.label}</span>
-        ${t.count ? `<span class="mt-tab-badge">${t.count}</span>` : ""}
+      (tab) => `
+      <button class="mt-tab ${activeTab === tab.id ? "active" : ""}" data-action="switch-tab" data-tab="${tab.id}">
+        <span>${esc(tab.label)}</span>
+        ${tab.count ? `<span class="mt-tab-badge">${tab.count}</span>` : ""}
       </button>
     `,
     )
@@ -801,10 +814,10 @@ function render(): void {
   const fxPill = trip.fx_display ? `<span class="mt-pill accent">💱 ${esc(trip.fx_display)}</span>` : "";
   const mapPill =
     trip.map_url && canLink
-      ? `<button class="mt-btn sm" data-action="open-link" data-url="${esc(trip.map_url)}">🗺️ 行程总图</button>`
+      ? `<button class="mt-btn sm" data-action="open-link" data-url="${esc(trip.map_url)}">${t("🗺️ Trip Map", "🗺️ 行程总图")}</button>`
       : "";
   const offlinePwaBtn = canLink && (trip.offline_pwa_url || canCall)
-    ? `<button class="mt-btn sm" data-action="open-offline-pwa">📱 离线大屏版</button>`
+    ? `<button class="mt-btn sm" data-action="open-offline-pwa">${t("📱 Offline Pocket", "📱 离线大屏版")}</button>`
     : "";
 
   let bodyHtml = "";
@@ -816,27 +829,27 @@ function render(): void {
   let updateBannerHtml = "";
   if (upd?.has_update && upd.update_level === "required") {
     const upgradeBtn = canMsg
-      ? `<button class="mt-btn primary sm" data-action="request-upgrade" data-ver="${esc(upd.latest_version || "")}">⚡ 一键无损升级</button>`
+      ? `<button class="mt-btn primary sm" data-action="request-upgrade" data-ver="${esc(upd.latest_version || "")}">${t("⚡ Upgrade Now", "⚡ 一键无损升级")}</button>`
       : "";
     updateBannerHtml = `
       <div style="margin:8px 0;padding:10px 12px;border-radius:12px;border:1px solid #E5B89B;background:#FDF2EB;color:#8C3D18;font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
         <div>
-          <strong>⚠️ MiniTrip 重要更新 v${esc(upd.latest_version || "")}</strong>
-          <div style="font-size:11px;opacity:0.9;margin-top:2px;">${esc(upd.summary || "建议立即更新以获取最新比价与预订支持")}（行程与账本数据完全保留）</div>
+          <strong>⚠️ ${t(`MiniTrip Required Update v${esc(upd.latest_version || "")}`, `MiniTrip 重要更新 v${esc(upd.latest_version || "")}`)}</strong>
+          <div style="font-size:11px;opacity:0.9;margin-top:2px;">${esc(upd.summary || t("Recommended update with latest pricing & booking fixes", "建议立即更新以获取最新比价与预订支持"))}${t(" (all trip & ledger data preserved)", "（行程与账本数据完全保留）")}</div>
         </div>
         ${upgradeBtn}
       </div>
     `;
   } else if (upd?.has_update && upd.update_level === "optional" && dismissedOptionalVer !== (upd.latest_version || "")) {
     const upgradeBtn = canMsg
-      ? `<button class="mt-btn sm" data-action="request-upgrade" data-ver="${esc(upd.latest_version || "")}">升级</button>`
+      ? `<button class="mt-btn sm" data-action="request-upgrade" data-ver="${esc(upd.latest_version || "")}">${t("Upgrade", "升级")}</button>`
       : "";
     updateBannerHtml = `
       <div style="margin:8px 0;padding:7px 10px;border-radius:10px;border:1px solid #E8DFD1;background:#FAF6F0;color:#6B5F54;font-size:11px;display:flex;align-items:center;justify-content:space-between;gap:8px;">
-        <span>✨ 发现新版本 <strong>v${esc(upd.latest_version || "")}</strong>${upd.summary ? `（${esc(upd.summary)}）` : ""}</span>
+        <span>✨ ${t("Update available", "发现新版本")} <strong>v${esc(upd.latest_version || "")}</strong>${upd.summary ? ` (${esc(upd.summary)})` : ""}</span>
         <span style="display:inline-flex;align-items:center;gap:6px;">
           ${upgradeBtn}
-          <button class="mt-btn sm" data-action="dismiss-update" data-ver="${esc(upd.latest_version || "")}" aria-label="关闭">✕</button>
+          <button class="mt-btn sm" data-action="dismiss-update" data-ver="${esc(upd.latest_version || "")}" aria-label="${t("Dismiss", "关闭")}">✕</button>
         </span>
       </div>
     `;
@@ -846,7 +859,7 @@ function render(): void {
     <div class="mt-header">
       <div class="mt-brand-group">
         <div class="mt-logo">MT</div>
-        <select class="mt-trip-select" data-action="switch-trip" ${canCall ? "" : "disabled"} aria-label="切换行程">
+        <select class="mt-trip-select" data-action="switch-trip" ${canCall ? "" : "disabled"} aria-label="${t("Switch trip", "切换行程")}">
           ${tripOptions}
         </select>
       </div>
@@ -860,7 +873,7 @@ function render(): void {
 
     <div class="mt-meta-row">
       ${datePill}
-      <span class="mt-pill">👥 ${esc(trip.members.join("、"))}</span>
+      <span class="mt-pill">👥 ${esc(trip.members.join(isZh() ? "、" : ", "))}</span>
       ${fxPill}
       ${mapPill}
       ${offlinePwaBtn}
@@ -869,21 +882,21 @@ function render(): void {
     ${bodyHtml}
 
     <div class="mt-footer">
-      <span>MiniTrip MCP App · 交互状态实时写入 SQLite</span>
-      <span>支持全屏展开与零服务器离线 PWA</span>
+      <span>${t("MiniTrip MCP App · Live sync to local SQLite", "MiniTrip MCP App · 交互状态实时写入 SQLite")}</span>
+      <span>${t("Fullscreen & Zero-Server Offline PWA Ready", "支持全屏展开与零服务器离线 PWA")}</span>
     </div>
   `;
 }
 
 async function callAppTool(name: string, args: Record<string, unknown>): Promise<WorkspaceSnapshot | null> {
   if (!isConnected) {
-    showToast("当前为静态预览模式，连接 MCP Host 后可实时写入。");
+    showToast(t("Static preview mode—connect an MCP host for live writes.", "当前为静态预览模式，连接 MCP Host 后可实时写入。"));
     return null;
   }
   try {
     const res = await app.callServerTool({ name, arguments: args });
     if (res.isError) {
-      showToast("操作返回异常，请稍后重试。");
+      showToast(t("Action returned an error. Please retry.", "操作返回异常，请稍后重试。"));
       return null;
     }
     const sc = (res as { structuredContent?: WorkspaceSnapshot }).structuredContent;
@@ -892,7 +905,7 @@ async function callAppTool(name: string, args: Record<string, unknown>): Promise
     }
     return null;
   } catch (err) {
-    showToast(`调用失败：${err instanceof Error ? err.message : String(err)}`);
+    showToast(`${t("Call failed", "调用失败")}: ${err instanceof Error ? err.message : String(err)}`);
     return null;
   }
 }
@@ -910,7 +923,7 @@ root.addEventListener("click", async (ev) => {
       currentDisplayMode = res.mode;
       render();
     } catch (err) {
-      showToast(`切换全屏失败：${err instanceof Error ? err.message : String(err)}`);
+      showToast(`${t("Display mode switch failed", "切换全屏失败")}: ${err instanceof Error ? err.message : String(err)}`);
     }
     return;
   }
@@ -950,7 +963,7 @@ root.addEventListener("click", async (ev) => {
     const reqTripId = snapshot.active_trip.id;
     let url = snapshot.active_trip.offline_pwa_url || "";
     if (!url && isConnected && hostCaps?.serverTools) {
-      showToast("正在生成零服务器离线链接…");
+      showToast(t("Generating zero-server offline link…", "正在生成零服务器离线链接…"));
       try {
         const res = await app.callServerTool({
           name: "app_get_offline_link",
@@ -958,7 +971,7 @@ root.addEventListener("click", async (ev) => {
         });
         const sc = (res as { structuredContent?: { offline_url?: string; error?: string } }).structuredContent;
         if (res.isError || sc?.error) {
-          showToast(`生成离线链接失败：${sc?.error || "服务端返回异常"}`);
+          showToast(`${t("Offline link failed", "生成离线链接失败")}: ${sc?.error || t("Server error", "服务端返回异常")}`);
           return;
         }
         if (sc?.offline_url && isSafeHttpUrl(sc.offline_url)) {
@@ -968,25 +981,25 @@ root.addEventListener("click", async (ev) => {
           }
         }
       } catch (err) {
-        showToast(`生成离线链接失败：${err instanceof Error ? err.message : String(err)}`);
+        showToast(`${t("Offline link failed", "生成离线链接失败")}: ${err instanceof Error ? err.message : String(err)}`);
         return;
       }
     }
     if (!url || !isSafeHttpUrl(url)) {
-      showToast("暂无法生成离线链接，请稍后重试。");
+      showToast(t("Unable to generate offline link right now.", "暂无法生成离线链接，请稍后重试。"));
       return;
     }
     if (isConnected && hostCaps?.openLinks) {
       try {
         const r = await app.openLink({ url });
-        if (r.isError) showToast("宿主拦截了外链跳转。");
+        if (r.isError) showToast(t("Host blocked external link navigation.", "宿主拦截了外链跳转。"));
       } catch (err) {
-        showToast(`打开离线链接失败：${err instanceof Error ? err.message : String(err)}`);
+        showToast(`${t("Failed to open offline link", "打开离线链接失败")}: ${err instanceof Error ? err.message : String(err)}`);
       }
     } else if (!isConnected) {
       window.open(url, "_blank", "noopener,noreferrer");
     } else {
-      showToast(`请手动访问：${url}`);
+      showToast(`${t("Open manually", "请手动访问")}: ${url}`);
     }
     return;
   }
@@ -994,20 +1007,20 @@ root.addEventListener("click", async (ev) => {
   if (action === "open-link") {
     const url = el.dataset.url;
     if (!url || !isSafeHttpUrl(url)) {
-      showToast("已拦截不安全的非 http/https 链接。");
+      showToast(t("Blocked unsafe non-http(s) URL.", "已拦截不安全的非 http/https 链接。"));
       return;
     }
     if (isConnected && hostCaps?.openLinks) {
       try {
         const r = await app.openLink({ url });
-        if (r.isError) showToast("宿主拦截了外链跳转。");
+        if (r.isError) showToast(t("Host blocked external link navigation.", "宿主拦截了外链跳转。"));
       } catch (err) {
-        showToast(`打开链接失败：${err instanceof Error ? err.message : String(err)}`);
+        showToast(`${t("Failed to open link", "打开链接失败")}: ${err instanceof Error ? err.message : String(err)}`);
       }
     } else if (!isConnected) {
       window.open(url, "_blank", "noopener,noreferrer");
     } else {
-      showToast(`请手动访问：${url}`);
+      showToast(`${t("Open manually", "请手动访问")}: ${url}`);
     }
     return;
   }
@@ -1017,7 +1030,7 @@ root.addEventListener("click", async (ev) => {
     const lineIdx = Number(el.dataset.line);
     // Optimistic UI toggle so checkbox sinks smoothly right away
     const day = snapshot.active_trip.days.find((d) => d.id === dayId);
-    const tk = day?.tasks.find((t) => t.line_index === lineIdx);
+    const tk = day?.tasks.find((item) => item.line_index === lineIdx);
     if (tk) {
       tk.checked = !tk.checked;
       render();
@@ -1039,7 +1052,7 @@ root.addEventListener("click", async (ev) => {
     });
     if (next) {
       applySnapshot(next, true);
-      showToast("日程完成状态已同步");
+      showToast(t("Day status synced", "日程完成状态已同步"));
     }
     return;
   }
@@ -1055,7 +1068,7 @@ root.addEventListener("click", async (ev) => {
       });
       if (next) {
         applySnapshot(next, true);
-        showToast("已刷新多平台实时报价");
+        showToast(t("Live quotes refreshed", "已刷新多平台实时报价"));
       }
     } finally {
       busyWatchId = null;
@@ -1066,39 +1079,43 @@ root.addEventListener("click", async (ev) => {
 
   if (action === "host-verify-watch" && snapshot?.active_trip && isConnected && hostCaps?.message) {
     const wid = el.dataset.watchId;
-    const wName = el.dataset.watchName || `监控 #${wid}`;
+    const wName = el.dataset.watchName || `Watch #${wid}`;
+    const isAvailMode = el.dataset.watchMode === "availability";
+    const promptText = isAvailMode
+      ? t(
+          `Please call watch(action="verification_brief", watch_id=${wid}) to inspect "${wName}", verify live availability in your read-only cloud browser, and write back via watch(action="record_verified_quote", watch_id=${wid}, data={"is_available": true|false, "state_text": "..."}).`,
+          `请调用 watch(action="verification_brief", watch_id=${wid}) 获取「${wName}」的核验链接，用你的只读云浏览器核验实时放位状态后，通过 watch(action="record_verified_quote", watch_id=${wid}, data={"is_available": true|false, "state_text": "..."}) 写回 MiniTrip。`,
+        )
+      : t(
+          `Please call watch(action="verification_brief", watch_id=${wid}) to get exact filters and URLs for "${wName}", verify the true tax-included total in your read-only cloud browser, and write back via watch(action="record_verified_quote", watch_id=${wid}, ...).`,
+          `请调用 watch(action="verification_brief", watch_id=${wid}) 获取「${wName}」的精准筛选口径与目标链接，用你的云端登录浏览器核验真实含税总价后，通过 watch(action="record_verified_quote", watch_id=${wid}, ...) 写回 MiniTrip。`,
+        );
     try {
       await app.sendMessage({
         role: "user",
-        content: [
-          {
-            type: "text",
-            text: `请调用 watch(action="verification_brief", watch_id=${wid}) 获取「${wName}」的精准筛选口径与目标链接，用你的云端登录浏览器核验真实含税总价后，通过 watch(action="record_verified_quote", watch_id=${wid}, ...) 写回 MiniTrip。`,
-          },
-        ],
+        content: [{ type: "text", text: promptText }],
       });
-      showToast("已通知 Personal Agent 接力核验");
+      showToast(t("Sent verification request to Agent", "已通知 Personal Agent 接力核验"));
     } catch (err) {
-      showToast(`通知 Agent 失败：${err instanceof Error ? err.message : String(err)}`);
+      showToast(`${t("Failed to notify Agent", "通知 Agent 失败")}: ${err instanceof Error ? err.message : String(err)}`);
     }
     return;
   }
 
   if (action === "ask-ocr" && snapshot?.active_trip && isConnected && hostCaps?.message) {
     const rid = el.dataset.receiptId;
+    const ocrPrompt = t(
+      `Please call ledger(action="get_receipt", trip_id=${snapshot.active_trip.id}, data={"receipt_id": ${rid}}) to read pending receipt #${rid} for trip #${snapshot.active_trip.id}, extract merchant, amount, and original currency, and log the expense.`,
+      `请调用 ledger(action="get_receipt", trip_id=${snapshot.active_trip.id}, data={"receipt_id": ${rid}}) 读取行程 #${snapshot.active_trip.id} 里待确认的小票 #${rid} 图像，识别商户与原币种金额并帮我入账。`,
+    );
     try {
       await app.sendMessage({
         role: "user",
-        content: [
-          {
-            type: "text",
-            text: `请调用 ledger(action="get_receipt", trip_id=${snapshot.active_trip.id}, data={"receipt_id": ${rid}}) 读取行程 #${snapshot.active_trip.id} 里待确认的小票 #${rid} 图像，识别商户与原币种金额并帮我入账。`,
-          },
-        ],
+        content: [{ type: "text", text: ocrPrompt }],
       });
-      showToast("已发送给 Personal Agent 识图");
+      showToast(t("Sent receipt to Personal Agent for OCR", "已发送给 Personal Agent 识图"));
     } catch (err) {
-      showToast(`发送识图请求失败：${err instanceof Error ? err.message : String(err)}`);
+      showToast(`${t("OCR request failed", "发送识图请求失败")}: ${err instanceof Error ? err.message : String(err)}`);
     }
     return;
   }
@@ -1107,10 +1124,18 @@ root.addEventListener("click", async (ev) => {
     try {
       await app.sendMessage({
         role: "user",
-        content: [{ type: "text", text: "帮我规划一趟 5 天旅行，按天写入 MiniTrip 并附上地图与比价监控。" }],
+        content: [
+          {
+            type: "text",
+            text: t(
+              "Help me plan a 5-day trip in chat first, then load the confirmed itinerary into MiniTrip with maps and price monitors.",
+              "先在聊天里帮我规划一趟 5 天旅行，确认后再写入 MiniTrip 并附上地图与比价监控。",
+            ),
+          },
+        ],
       });
     } catch (err) {
-      showToast(`发送请求失败：${err instanceof Error ? err.message : String(err)}`);
+      showToast(`${t("Request failed", "发送请求失败")}: ${err instanceof Error ? err.message : String(err)}`);
     }
     return;
   }
@@ -1126,11 +1151,19 @@ root.addEventListener("click", async (ev) => {
     try {
       await app.sendMessage({
         role: "user",
-        content: [{ type: "text", text: `请帮我无损更新 MiniTrip 到最新版本${ver}并重启服务（保留 data/ 与 .env）。` }],
+        content: [
+          {
+            type: "text",
+            text: t(
+              `Please run a lossless MiniTrip upgrade to the latest version${ver} (keep data/ and .env untouched).`,
+              `请帮我无损更新 MiniTrip 到最新版本${ver}并重启服务（保留 data/ 与 .env）。`,
+            ),
+          },
+        ],
       });
-      showToast("已通知 Personal Agent 执行无损升级");
+      showToast(t("Sent lossless upgrade request to Agent", "已通知 Personal Agent 执行无损升级"));
     } catch (err) {
-      showToast(`发送升级请求失败：${err instanceof Error ? err.message : String(err)}`);
+      showToast(`${t("Upgrade request failed", "发送升级请求失败")}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 });
@@ -1152,9 +1185,9 @@ root.addEventListener("submit", async (ev) => {
   const fd = new FormData(form);
   const title = String(fd.get("title") || "").trim();
   const amount = Number(fd.get("amount"));
-  const currency = String(fd.get("currency") || "CNY").trim().toUpperCase();
+  const currency = String(fd.get("currency") || (isZh() ? "CNY" : "USD")).trim().toUpperCase();
   if (!title || !Number.isFinite(amount) || amount <= 0) {
-    showToast("请填写完整项目名与有效金额");
+    showToast(t("Please enter a merchant name and valid amount.", "请填写完整项目名与有效金额"));
     return;
   }
   busyReceiptId = rid;
@@ -1166,12 +1199,12 @@ root.addEventListener("submit", async (ev) => {
       title,
       amount,
       currency,
-      paid_by: snapshot.active_trip.members[0] || "我",
+      paid_by: snapshot.active_trip.members[0] || (isZh() ? "我" : "Me"),
       split_between: snapshot.active_trip.members,
     });
     if (next) {
       applySnapshot(next, true);
-      showToast(`已入账：${title} (${currency} ${fmtNum(amount)})`);
+      showToast(`${t("Logged", "已入账")}: ${title} (${currency} ${fmtNum(amount)})`);
     }
   } finally {
     busyReceiptId = null;

@@ -4,6 +4,7 @@ import re
 from datetime import date, datetime, timedelta, timezone
 
 from app.models import Trip
+from app.services.bricks import is_zh_language
 
 
 def _ics_escape(raw: str) -> str:
@@ -58,11 +59,12 @@ def export_trip_to_ics(trip: Trip) -> str:
     """
     now_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     base_start = _parse_iso_date(trip.start_date)
+    zh = is_zh_language()
 
     lines: list[str] = [
         "BEGIN:VCALENDAR",
         "VERSION:2.0",
-        "PRODID:-//MiniTrip//Personal Agent Travel Companion//ZH",
+        f"PRODID:-//MiniTrip//Personal Agent Travel Companion//{'ZH' if zh else 'EN'}",
         "CALSCALE:GREGORIAN",
         f"X-WR-CALNAME:{_ics_escape(trip.title)}",
     ]
@@ -91,7 +93,7 @@ def export_trip_to_ics(trip: Trip) -> str:
             ln = re.sub(r"`([^`]+)`", r"\1", ln)
             desc_lines.append(ln)
         if d.map_url or trip.map_url:
-            desc_lines.append(f"地图导航：{d.map_url or trip.map_url}")
+            desc_lines.append(f"{'地图导航' if zh else 'Map'}: {d.map_url or trip.map_url}")
 
         summary = f"[{trip.title}] Day {d.day_number} · {d.title}"
         if re.match(r"^Day\s*\d+", d.title or "", re.IGNORECASE):
@@ -117,7 +119,13 @@ def export_trip_to_ics(trip: Trip) -> str:
         until_d = _parse_iso_date(extra.get("active_until"))
         if until_d is not None:
             event_count += 1
-            latest_price_str = str(w.last_price) if w.last_price is not None else "待查"
+            latest_price_str = str(w.last_price) if w.last_price is not None else ("待查" if zh else "Pending")
+            deadline_summary = f"⏰ [截止提醒] {w.name}" if zh else f"⏰ [Deadline] {w.name}"
+            deadline_desc = (
+                f"监控截止日期（免费取消/预订锁定检查）。最新报价：{latest_price_str} {w.currency}"
+                if zh
+                else f"Watch deadline (free cancellation / booking lock reminder). Latest quote: {latest_price_str} {w.currency}"
+            )
             lines.extend(
                 [
                     "BEGIN:VEVENT",
@@ -125,8 +133,8 @@ def export_trip_to_ics(trip: Trip) -> str:
                     f"DTSTAMP:{now_stamp}",
                     f"DTSTART;VALUE=DATE:{until_d.strftime('%Y%m%d')}",
                     f"DTEND;VALUE=DATE:{(until_d + timedelta(days=1)).strftime('%Y%m%d')}",
-                    f"SUMMARY:{_ics_escape(f'⏰ [截止提醒] {w.name}')}",
-                    f"DESCRIPTION:{_ics_escape(f'监控截止日期（免费取消/预订锁定检查）。最新报价：{latest_price_str} {w.currency}')}",
+                    f"SUMMARY:{_ics_escape(deadline_summary)}",
+                    f"DESCRIPTION:{_ics_escape(deadline_desc)}",
                     "END:VEVENT",
                 ]
             )

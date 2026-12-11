@@ -202,11 +202,11 @@ class OfflineSyncPayloadModel(BaseModel):
 # ==============================================================================
 
 class TripCreateArgs(_StrictModel):
-    title: str = Field(default="新行程", min_length=1, max_length=200)
+    title: str = Field(default="New Trip", min_length=1, max_length=200)
     destination: str = Field(default="", max_length=120)
     start_date: str = Field(default="", max_length=20)
     end_date: str = Field(default="", max_length=20)
-    base_currency: str = Field(default="CNY", max_length=10)
+    base_currency: str = Field(default="", max_length=10)
     local_currency: str = Field(default="", max_length=10)
     total_budget: FiniteNonNegFloat = 0.0
     members: list[str] | None = Field(default=None, max_length=50)

@@ -2,6 +2,7 @@
 
 import React, { useEffect, useMemo, useState } from "react";
 import type { PriceWatch } from "@/lib/api";
+import { tr, useAppLang } from "@/lib/i18n";
 
 const PLATFORM_BADGE: Record<string, { bg: string; fg: string; short: string }> = {
   booking: { bg: "#1E4E79", fg: "#FFFFFF", short: "B." },
@@ -46,6 +47,8 @@ export function PriceTrendSvgChart({
   watch: PriceWatch;
   compact?: boolean;
 }) {
+  const lang = useAppLang();
+  const t = (en: string, zh: string) => tr(lang, en, zh);
   const snapshots = watch.snapshots || [];
   const [activeIdx, setActiveIdx] = useState<number | null>(null);
 
@@ -148,7 +151,7 @@ export function PriceTrendSvgChart({
   if (!geom) {
     return (
       <div className="mt-3 rounded-xl border border-dashed border-[#E8DFD1] bg-[#FDFBF7] py-10 text-center text-xs text-[#786D62]">
-        暂无历史采样点，点击「立即查价」开始记录真实价格走势。
+        {t("No price history yet. Click Check Now to record live quotes.", "暂无历史采样点，点击「立即查价」开始记录真实价格走势。")}
       </div>
     );
   }
@@ -178,11 +181,14 @@ export function PriceTrendSvgChart({
         ) : (
           <>
             <span className="text-[#786D62]">
-              共 {geom.pts.length} 个采样点 · 轻点或悬停查看各次报价详情
+              {t(
+                `${geom.pts.length} snapshots · Tap or hover points for quote details`,
+                `共 ${geom.pts.length} 个采样点 · 轻点或悬停查看各次报价详情`
+              )}
             </span>
             {watch.target_price ? (
               <span className="font-semibold text-[#2F6F5E] tabular-nums">
-                目标 ≤ {watch.target_price.toLocaleString()} {watch.currency}
+                {t("Target", "目标")} ≤ {watch.target_price.toLocaleString()} {watch.currency}
               </span>
             ) : null}
           </>
@@ -193,7 +199,7 @@ export function PriceTrendSvgChart({
         viewBox={`0 0 ${geom.W} ${geom.H}`}
         className="w-full h-auto overflow-visible"
         role="img"
-        aria-label={`${watch.name} 价格走势图`}
+        aria-label={t(`${watch.name} price trend`, `${watch.name} 价格走势图`)}
         onMouseLeave={() => setActiveIdx(null)}
       >
         <defs>
@@ -222,7 +228,7 @@ export function PriceTrendSvgChart({
               fill="#2F6F5E"
               opacity="0.85"
             >
-              常见价带 {fmtCompactPrice(watch.typical_low || 0)}~{fmtCompactPrice(watch.typical_high || 0)}
+              {t("Typical", "常见价带")} {fmtCompactPrice(watch.typical_low || 0)}~{fmtCompactPrice(watch.typical_high || 0)}
             </text>
           </g>
         )}
@@ -277,7 +283,7 @@ export function PriceTrendSvgChart({
               fontWeight="600"
               fill="#2F6F5E"
             >
-              目标 {fmtCompactPrice(watch.target_price || 0)} {watch.currency}
+              {t("Target", "目标")} {fmtCompactPrice(watch.target_price || 0)} {watch.currency}
             </text>
           </g>
         )}
@@ -378,6 +384,8 @@ export function CategoryDonutSvgChart({
   items: Array<{ name: string; value: number }>;
   currency: string;
 }) {
+  const lang = useAppLang();
+  const t = (en: string, zh: string) => tr(lang, en, zh);
   const [activeIdx, setActiveIdx] = useState<number | null>(null);
 
   useEffect(() => {
@@ -415,7 +423,7 @@ export function CategoryDonutSvgChart({
   if (slices.arcs.length === 0) {
     return (
       <div className="mt-3 flex h-[170px] items-center justify-center rounded-xl border border-dashed border-[#E8DFD1] bg-[#FDFBF7] text-xs text-[#8C7E70]">
-        暂无 {currency} 分类消费记录
+        {t(`No ${currency} expenses by category yet`, `暂无 ${currency} 分类消费记录`)}
       </div>
     );
   }
@@ -427,7 +435,7 @@ export function CategoryDonutSvgChart({
   return (
     <div className="mt-3 flex flex-col items-center gap-3 sm:flex-row sm:items-center">
       <div className="relative h-[160px] w-[160px] shrink-0">
-        <svg viewBox="0 0 160 160" className="h-full w-full -rotate-90" role="img" aria-label="消费分类环形图">
+        <svg viewBox="0 0 160 160" className="h-full w-full -rotate-90" role="img" aria-label={t("Spending by category", "消费分类环形图")}>
           <circle cx="80" cy="80" r="58" fill="none" stroke="#F4EFE6" strokeWidth="20" />
           {slices.arcs.map((arc, idx) => {
             const isHi = safeActiveIdx === idx;
@@ -453,7 +461,7 @@ export function CategoryDonutSvgChart({
         </svg>
         <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center px-3">
           <span className="text-[10px] font-medium text-[#786D62] truncate max-w-[92px]">
-            {active ? active.name : `${currency} 合计`}
+            {active ? active.name : t(`${currency} Total`, `${currency} 合计`)}
           </span>
           <span className="mt-0.5 text-sm font-extrabold tabular-nums text-[#2C2621]">
             {active ? active.value.toLocaleString() : slices.total.toLocaleString()}

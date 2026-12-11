@@ -1142,3 +1142,136 @@ def test_cloud_vm_round4_all_14_fixes(upgrade_client: TestClient, tmp_path: Path
         assert cli_mod.main(["ledger", "get-receipt", str(tid), str(rid)]) == 0
     finally:
         upgrade_client.delete(f"/api/trips/{tid}")
+
+
+def test_english_first_default_and_agent_chinese_switch(upgrade_client: TestClient, tmp_path: Path):
+    import base64
+    import zlib
+    from sqlalchemy import select
+    from sqlalchemy.orm import selectinload
+    from app.models import Trip
+    from app.services.bricks import (
+        DEFAULT_BRICKS_CONFIG,
+        is_zh_language,
+        load_bricks_config,
+        save_bricks_config,
+    )
+    from app.services.calendar_ics import export_trip_to_ics
+    from app.services.snapshot_link import build_offline_pwa_link
+
+    orig_bricks = load_bricks_config()
+    en_tid: int | None = None
+    zh_tid: int | None = None
+    try:
+        # 1. Verify English-first defaults (bricks + SKILL.md)
+        save_bricks_config(DEFAULT_BRICKS_CONFIG)
+        cfg = load_bricks_config()
+        assert cfg["app"]["language"] == "en"
+        assert cfg["app"]["default_currency"] == "USD"
+        assert cfg["bricks"]["itinerary"]["label"] == "Itinerary"
+        assert is_zh_language(cfg) is False
+
+        skill_text = (Path(__file__).resolve().parents[2] / "SKILL.md").read_text(encoding="utf-8")
+        assert "English-first" in skill_text
+        assert '"language": "zh"' in skill_text
+
+        # 2. Default trip creation uses English currency/members/day title
+        en_resp = upgrade_client.post(
+            "/api/trips",
+            json={"title": "Lisbon Weekend", "destination": "Lisbon", "start_date": "2027-09-10"},
+        )
+        assert en_resp.status_code == 201
+        en_trip = en_resp.json()
+        en_tid = en_trip["id"]
+        assert en_trip["base_currency"] == "USD"
+        assert en_trip["members"] == ["Me"]
+        assert en_trip["days"][0]["title"] == "Day 1 · Departure & Arrival"
+
+        # 3. English offline pocket HTML + compact #s= omits default English bricks + English .ics
+        en_link = build_offline_pwa_link(en_tid, emit_html_card=True)
+        en_html_path = Path(en_link["html_card_path"])
+        en_html = en_html_path.read_text(encoding="utf-8")
+        assert "<html lang='en'>" in en_html
+        assert "Offline Pocket Card" in en_html
+        en_html_path.unlink(missing_ok=True)
+
+        en_token = en_link["offline_url"].split("#s=v1.", 1)[1]
+        en_pad = "=" * ((4 - len(en_token) % 4) % 4)
+        en_snap = json.loads(zlib.decompress(base64.urlsafe_b64decode(en_token + en_pad), -15))
+        assert "bricks" not in en_snap  # Default English bricks omitted for compactness
+
+        with SessionLocal() as db:
+            trip_en_orm = db.scalar(
+                select(Trip)
+                .where(Trip.id == en_tid)
+                .options(selectinload(Trip.days), selectinload(Trip.price_watches))
+            )
+            assert trip_en_orm is not None
+            en_ics = export_trip_to_ics(trip_en_orm)
+        assert "PRODID:-//MiniTrip//Personal Agent Travel Companion//EN" in en_ics
+
+        # 4. Agent switches language to Chinese via MCP `bricks(action="update", ...)`
+        srv_c, _ = mcp_server.build_mcp_server(profile="compact")
+        upd = json.loads(
+            asyncio.run(
+                srv_c.call_tool(
+                    "bricks",
+                    {
+                        "action": "update",
+                        "data": {
+                            "app": {"language": "zh", "default_currency": "CNY"},
+                            "bricks": {
+                                "itinerary": {"label": "行程"},
+                                "map": {"label": "地图"},
+                                "monitor": {"label": "监控"},
+                                "ledger": {"label": "账本"},
+                            },
+                        },
+                    },
+                )
+            ).content[0].text
+        )
+        assert upd["app"]["language"] == "zh"
+        assert is_zh_language() is True
+
+        # 5. Chinese trip defaults + snapshot MUST preserve `bricks.app.language == "zh"` + Chinese HTML & .ics
+        zh_resp = upgrade_client.post(
+            "/api/trips",
+            json={"title": "京都秋日慢游", "destination": "京都", "start_date": "2027-11-10"},
+        )
+        assert zh_resp.status_code == 201
+        zh_trip = zh_resp.json()
+        zh_tid = zh_trip["id"]
+        assert zh_trip["base_currency"] == "CNY"
+        assert zh_trip["members"] == ["我"]
+        assert zh_trip["days"][0]["title"] == "Day 1｜出发与抵达"
+
+        zh_link = build_offline_pwa_link(zh_tid, emit_html_card=True)
+        zh_html_path = Path(zh_link["html_card_path"])
+        zh_html = zh_html_path.read_text(encoding="utf-8")
+        assert "<html lang='zh-CN'>" in zh_html
+        assert "离线口袋卡" in zh_html
+        zh_html_path.unlink(missing_ok=True)
+
+        zh_token = zh_link["offline_url"].split("#s=v1.", 1)[1]
+        zh_pad = "=" * ((4 - len(zh_token) % 4) % 4)
+        zh_snap = json.loads(zlib.decompress(base64.urlsafe_b64decode(zh_token + zh_pad), -15))
+        assert zh_snap.get("bricks", {}).get("app", {}).get("language") == "zh"
+        assert zh_snap["bricks"]["bricks"]["itinerary"]["label"] == "行程"
+
+        with SessionLocal() as db:
+            trip_zh_orm = db.scalar(
+                select(Trip)
+                .where(Trip.id == zh_tid)
+                .options(selectinload(Trip.days), selectinload(Trip.price_watches))
+            )
+            assert trip_zh_orm is not None
+            zh_ics = export_trip_to_ics(trip_zh_orm)
+        assert "PRODID:-//MiniTrip//Personal Agent Travel Companion//ZH" in zh_ics
+    finally:
+        save_bricks_config(orig_bricks)
+        if en_tid is not None:
+            upgrade_client.delete(f"/api/trips/{en_tid}")
+        if zh_tid is not None:
+            upgrade_client.delete(f"/api/trips/{zh_tid}")
+

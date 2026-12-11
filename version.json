@@ -2,6 +2,6 @@
   "latest_version": "0.6.1",
   "min_required_version": "0.6.0",
   "update_level": "optional",
-  "summary": "零服务器离线口袋 PWA（138KB 首屏 + .html 口袋卡/.minitrip.json）、44KB 原生 MCP App、价格/放位监控精准度与无 Chromium 云端 VM 全面加固，以及先聊攻略后展示的零示例体验。",
+  "summary": "English-first zero-server offline pocket PWA (138KB first load + .html pocket card / .minitrip.json), 44KB native MCP App, accuracy-first multi-OTA & availability monitoring, Cloud-VM L3 hardening, and chat-before-reveal workflow.",
   "repo_url": "https://github.com/doubletooyang/MiniTrip"
 }

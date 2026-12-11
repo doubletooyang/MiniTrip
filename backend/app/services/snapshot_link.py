@@ -21,7 +21,7 @@ from app.database import SessionLocal, init_db
 from app.mcp_schemas import OfflineSyncPayloadModel
 from app.models import Expense, PriceWatch, Trip, TripDay
 from app.services.affiliate import build_booking_url, enrich_platform_quotes_for_egress
-from app.services.bricks import load_bricks_config
+from app.services.bricks import is_zh_language, load_bricks_config
 from app.services.currency import infer_local_currency
 from app.services.fx_live import get_trip_fx_reference
 from app.services.ledger_service import create_expense_record
@@ -95,12 +95,31 @@ def _prune_empty(obj: dict[str, Any]) -> dict[str, Any]:
 
 
 def _is_default_bricks(cfg: dict[str, Any]) -> bool:
-    bricks = cfg.get("bricks") if isinstance(cfg, dict) else None
+    if not isinstance(cfg, dict):
+        return False
+    app_cfg = cfg.get("app") if isinstance(cfg.get("app"), dict) else {}
+    if str(app_cfg.get("language") or "en").strip().lower() != "en":
+        return False
+    if str(app_cfg.get("name") or "MiniTrip").strip() != "MiniTrip":
+        return False
+    if str(app_cfg.get("icon_url") or "").strip():
+        return False
+    if str(app_cfg.get("default_currency") or "USD").strip().upper() != "USD":
+        return False
+    bricks = cfg.get("bricks")
     if not isinstance(bricks, dict):
         return False
+    expected_labels = {
+        "itinerary": "Itinerary",
+        "map": "Map",
+        "monitor": "Monitor",
+        "ledger": "Ledger",
+    }
     return all(
-        isinstance(bricks.get(k), dict) and bricks[k].get("enabled", True) is True
-        for k in ("itinerary", "map", "monitor", "ledger")
+        isinstance(bricks.get(k), dict)
+        and bricks[k].get("enabled", True) is True
+        and str(bricks[k].get("label") or default_lbl) == default_lbl
+        for k, default_lbl in expected_labels.items()
     )
 
 
@@ -231,7 +250,7 @@ def build_trip_offline_snapshot_dict(
             "summary_md": trip.summary_md or "",
             "map_provider": trip.map_provider or "google",
             "map_url": trip.map_url,
-            "members": list(trip.members or ["我"]),
+            "members": list(trip.members or (["我"] if is_zh_language(bricks_cfg) else ["Me"])),
         }
     )
     snap: dict[str, Any] = {
@@ -295,19 +314,28 @@ def write_offline_pocket_html(
     safe_title = _html.escape(title or f"MiniTrip #{trip_id}")
     safe_href = _html.escape(safe_offline_url, quote=True)
     safe_js_url = json.dumps(safe_offline_url).replace("</", "<\\/")
+    zh = is_zh_language()
+    html_lang = "zh-CN" if zh else "en"
+    page_title = f"{safe_title} · MiniTrip 离线口袋卡" if zh else f"{safe_title} · MiniTrip Offline Pocket Card"
+    desc_text = (
+        f"包含 {days_count} 天行程 · {watches_count} 条监控 · {expenses_count} 笔账单。数据仅保存在链接锚点中，永不上传服务器。"
+        if zh
+        else f"Includes {days_count} days · {watches_count} watches · {expenses_count} expenses. Stored strictly in the URL fragment and never uploaded to any server."
+    )
+    btn_text = "打开 MiniTrip 离线口袋版" if zh else "Open MiniTrip Offline Pocket"
     html_doc = (
-        "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
+        f"<!doctype html><html lang='{html_lang}'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        f"<title>{safe_title} · MiniTrip 离线口袋卡</title>"
+        f"<title>{page_title}</title>"
         "<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;"
-        "background:#FAF7F2;color:#2E2A25;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;padding:20px}"
+        "background:#FAF7F2;color:#2E2A25;font-family:-apple-system,BlinkMacSystemFont,'Inter','PingFang SC',sans-serif;padding:20px}"
         ".c{max-width:420px;width:100%;background:#fff;border:1px solid #EAE2D6;border-radius:18px;padding:22px;box-shadow:0 8px 24px rgba(46,42,37,.06)}"
         "h1{margin:0 0 8px;font-size:19px}p{margin:0 0 16px;font-size:13px;color:#6B5F54;line-height:1.5}"
         "a.btn{display:block;text-align:center;background:#2F6F5E;color:#fff;text-decoration:none;padding:12px 16px;border-radius:12px;font-weight:600;font-size:14px}"
         "</style></head><body><div class='c'>"
         f"<h1>🧳 {safe_title}</h1>"
-        f"<p>包含 {days_count} 天行程 · {watches_count} 条监控 · {expenses_count} 笔账单。数据仅保存在链接锚点中，永不上传服务器。</p>"
-        f"<a class='btn' href=\"{safe_href}\">打开 MiniTrip 离线口袋版</a>"
+        f"<p>{desc_text}</p>"
+        f"<a class='btn' href=\"{safe_href}\">{btn_text}</a>"
         "</div>"
         f"<script>try{{window.location.replace({safe_js_url});}}catch(_e){{}}</script>"
         "</body></html>"
@@ -410,7 +438,11 @@ def build_offline_pwa_link(
             out["snapshot_file_path"] = str(snap_path)
             out["snapshot_file_bytes"] = snap_bytes
         if len(token) > 24_000:
-            out["warning"] = "该行程内容较长，已自动导出 `.minitrip.json` 离线包文件（可发给用户在静态 PWA 点「导入离线包」一键载入，避免聊天软件截断超长链接）。"
+            out["warning"] = (
+                "该行程内容较长，已自动导出 `.minitrip.json` 离线包文件（可发给用户在静态 PWA 点「导入离线包」一键载入，避免聊天软件截断超长链接）。"
+                if is_zh_language()
+                else "This trip is large; a `.minitrip.json` offline bundle file was automatically exported so the user can import it in the static PWA without chat URL truncation."
+            )
         return out
 
 

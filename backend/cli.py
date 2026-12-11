@@ -43,7 +43,7 @@ def main(argv: list[str] | None = None) -> int:
     p_tc.add_argument("--destination", default="")
     p_tc.add_argument("--start-date", default="")
     p_tc.add_argument("--end-date", default="")
-    p_tc.add_argument("--base-currency", default="CNY")
+    p_tc.add_argument("--base-currency", default="")
     p_tc.add_argument("--local-currency", default="")
     p_tc.add_argument("--budget", type=float, default=0.0)
     p_tc.add_argument("--members", default="", help="Comma-separated member names")

@@ -326,7 +326,7 @@ def test_minitrip_bricks_share_bundle_fx_and_channels(client: TestClient, sample
     assert bricks["app"]["subtitle"] == ""
 
     guide = mcp_server.get_style_guide()
-    assert "行前" in guide and "日历" in guide
+    assert "English-first" in guide and ".ics" in guide
     assert "login_browser" in guide
     assert "zhanglong-ustc/flight-price-monitor" in guide
 
@@ -1185,7 +1185,7 @@ def test_two_tier_version_update_checker_and_mcp_prompting(client: TestClient, c
 
             srv_c, _ = mcp_server.build_mcp_server(profile="compact")
             open_res = asyncio.run(srv_c.call_tool("open_minitrip", {}))
-            assert "重要更新提醒" in open_res.content[0].text
+            assert "[Required Update]" in open_res.content[0].text
             assert open_res.structured_content["update_info"]["update_level"] == "required"
 
             assert cli.main(["version"]) == 0
@@ -1204,7 +1204,7 @@ def test_two_tier_version_update_checker_and_mcp_prompting(client: TestClient, c
             _ = check_for_updates(force=True)
             srv_c, _ = mcp_server.build_mcp_server(profile="compact")
             open_opt = asyncio.run(srv_c.call_tool("open_minitrip", {}))
-            assert "重要更新提醒" not in open_opt.content[0].text
+            assert "[Required Update]" not in open_opt.content[0].text
             assert open_opt.structured_content["update_info"]["update_level"] == "optional"
 
         # 7. Disabled via UPDATE_CHECK_ENABLED=False

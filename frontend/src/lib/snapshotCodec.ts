@@ -15,6 +15,7 @@ import type {
 } from "@/lib/api";
 import type { PendingOfflineExpense, StoredOfflineBundle } from "@/lib/idbStore";
 import type { PendingDayEdit } from "@/lib/offlineQueue";
+import type { AppLang } from "@/lib/i18n";
 
 const SNAPSHOT_PREFIX = "v1.";
 const MAX_DECOMPRESSED_BYTES = 5 * 1024 * 1024; // 5 MiB safety cap
@@ -81,10 +82,10 @@ export async function decodeSnapshotToken(rawInput: string): Promise<RawOfflineS
   }
 
   if (!token.startsWith(SNAPSHOT_PREFIX)) {
-    throw new Error("不支持的离线快照链接格式（需要 #s=v1. 开头）");
+    throw new Error("Unsupported offline snapshot link format (expected #s=v1.)");
   }
   if (typeof DecompressionStream === "undefined") {
-    throw new Error("当前浏览器版本较旧，不支持原生离线解压（请使用 Safari 16.4+ / Chrome / Edge）");
+    throw new Error("Your browser does not support native decompression (requires Safari 16.4+ / Chrome / Edge)");
   }
 
   const compressed = b64urlToBytes(token.slice(SNAPSHOT_PREFIX.length));
@@ -168,8 +169,8 @@ export function computeLocalBudgetSummary(
   trip: Pick<TripDetail, "id" | "base_currency" | "local_currency" | "total_budget" | "members">,
   expenses: Expense[]
 ): BudgetSummary {
-  const baseCurr = (trip.base_currency || "CNY").toUpperCase();
-  const members = trip.members && trip.members.length > 0 ? [...trip.members] : ["我"];
+  const baseCurr = (trip.base_currency || "USD").toUpperCase();
+  const members = trip.members && trip.members.length > 0 ? [...trip.members] : ["Me"];
   const memberSet = new Set<string>(members);
 
   const totalsByCurrency: Record<string, number> = {};
@@ -346,10 +347,13 @@ export function hydrateOfflineSnapshot(raw: RawOfflineSnapshot): {
   tripFingerprint: string | null;
 } {
   const tripId = Number(raw.trip.id) || 1;
-  const baseCurr = (raw.trip.base_currency || "CNY").toUpperCase();
+  const isZhSnap = String(raw.bricks?.app?.language || "en").toLowerCase().startsWith("zh");
+  const baseCurr = (raw.trip.base_currency || (isZhSnap ? "CNY" : "USD")).toUpperCase();
   const localCurr = raw.trip.local_currency ? raw.trip.local_currency.toUpperCase() : null;
   const members =
-    Array.isArray(raw.trip.members) && raw.trip.members.length > 0 ? raw.trip.members : ["我"];
+    Array.isArray(raw.trip.members) && raw.trip.members.length > 0
+      ? raw.trip.members
+      : [isZhSnap ? "我" : "Me"];
   const mapProv = (raw.trip.map_provider || "google") as MapProvider;
 
   const days: TripDay[] = (raw.days || []).map((d, idx) => ({
@@ -525,7 +529,7 @@ export function buildAgentSyncPayload(
   trip: TripDetail,
   dayEdits: PendingDayEdit[],
   offlineExpenses: PendingOfflineExpense[],
-  opts?: { tripFingerprint?: string | null; snapshotKey?: string | null }
+  opts?: { tripFingerprint?: string | null; snapshotKey?: string | null; lang?: AppLang }
 ): { payload: Record<string, unknown>; text: string; changeCount: number } {
   const tripDayEdits = dayEdits.filter((d) => {
     if (d.tripId !== trip.id) return false;
@@ -583,8 +587,12 @@ export function buildAgentSyncPayload(
   }
 
   const changeCount = formattedDays.length + formattedExpenses.length;
+  const isZh = opts?.lang === "zh";
+  const headerLine = isZh
+    ? `请把我在 MiniTrip 离线口袋版里的更新同步回行程「${trip.title}」(#${trip.id})（调用 trip action="apply_offline_sync"）：`
+    : `Please sync my MiniTrip Offline Pocket updates back into trip "${trip.title}" (#${trip.id}) using trip(action="apply_offline_sync"):`;
   const text = [
-    `请把我在 MiniTrip 离线口袋版里的更新同步回行程「${trip.title}」(#${trip.id})（调用 trip action="apply_offline_sync"）：`,
+    headerLine,
     "```json",
     JSON.stringify(payload, null, 2),
     "```",
@@ -629,12 +637,13 @@ function foldIcsLineUtf8(line: string, maxOctets = 75): string {
   return out.join("\r\n");
 }
 
-export function buildClientIcs(trip: TripDetail, watches: PriceWatch[]): string {
+export function buildClientIcs(trip: TripDetail, watches: PriceWatch[], lang: AppLang = "en"): string {
+  const isZh = lang === "zh";
   const nowStamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
   const lines = [
     "BEGIN:VCALENDAR",
     "VERSION:2.0",
-    "PRODID:-//MiniTrip//Offline Pocket PWA//CN",
+    `PRODID:-//MiniTrip//Offline Pocket PWA//${isZh ? "ZH" : "EN"}`,
     "CALSCALE:GREGORIAN",
     "METHOD:PUBLISH",
     `X-WR-CALNAME:${icsEscape(trip.title)}`,
@@ -666,7 +675,7 @@ export function buildClientIcs(trip: TripDetail, watches: PriceWatch[]): string 
           .slice(0, 1200)
       );
     }
-    if (d.map_url) descParts.push(`地图：${d.map_url}`);
+    if (d.map_url) descParts.push(`${isZh ? "地图" : "Map"}: ${d.map_url}`);
 
     lines.push(
       "BEGIN:VEVENT",
@@ -692,14 +701,26 @@ export function buildClientIcs(trip: TripDetail, watches: PriceWatch[]): string 
       `DTSTAMP:${nowStamp}`,
       `DTSTART;VALUE=DATE:${until.replace(/-/g, "")}`,
       `DTEND;VALUE=DATE:${endCompact}`,
-      `SUMMARY:${icsEscape(`⏰ 监控截止：${w.name}`)}`,
-      `DESCRIPTION:${icsEscape(w.last_price ? `当前最低：${w.currency} ${w.last_price}` : "价格/放位监控节点")}`,
+      `SUMMARY:${icsEscape(isZh ? `⏰ 监控截止：${w.name}` : `⏰ Watch Deadline: ${w.name}`)}`,
+      `DESCRIPTION:${icsEscape(
+        w.last_price
+          ? isZh
+            ? `当前最低：${w.currency} ${w.last_price}`
+            : `Latest lowest: ${w.currency} ${w.last_price}`
+          : isZh
+            ? "价格/放位监控节点"
+            : "Price/slot watch reminder"
+      )}`,
       "END:VEVENT"
     );
   }
 
   if (eventCount === 0) {
-    throw new Error("该行程尚未设置出发日期或日程日期，暂无法生成有效 .ics 日历文件");
+    throw new Error(
+      isZh
+        ? "该行程尚未设置出发日期或日程日期，暂无法生成有效 .ics 日历文件"
+        : "This trip has no start date or day dates yet—add dates before exporting .ics."
+    );
   }
 
   lines.push("END:VCALENDAR");

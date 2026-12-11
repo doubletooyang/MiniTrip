@@ -12,7 +12,7 @@ from app.config import settings
 from app.database import SessionLocal, init_db
 from app.models import Expense, PriceWatch, ReceiptPhoto, Trip, TripDay
 from app.services.affiliate import build_booking_url, enrich_platform_quotes_for_egress
-from app.services.bricks import load_bricks_config
+from app.services.bricks import is_zh_language, load_bricks_config
 from app.services.currency import infer_local_currency
 from app.services.fx_live import get_trip_fx_reference
 from app.services.split_calc import compute_multi_currency_splits
@@ -237,7 +237,7 @@ def build_workspace_snapshot(
             )
 
         # True per-currency ledger summary (zero fake FX conversion!)
-        members = list(t.members or ["我"])
+        members = list(t.members or (["我"] if is_zh_language(bricks) else ["Me"]))
         totals_by_curr: dict[str, float] = {}
         booked_by_curr: dict[str, float] = {}
         for e in t.expenses:

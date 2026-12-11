@@ -22,6 +22,7 @@ from app.schemas import (
     TripSummaryRead,
     TripUpdate,
 )
+from app.services.bricks import is_zh_language, load_bricks_config
 from app.services.markdown_io import (
     detect_map_provider,
     export_trip_to_markdown,
@@ -90,7 +91,7 @@ def list_trips(db: Session = Depends(get_db)):
                 summary_md=t.summary_md,
                 map_provider=t.map_provider,
                 map_url=t.map_url,
-                members=t.members or ["我"],
+                members=t.members or (["我"] if is_zh_language() else ["Me"]),
                 day_count=day_count,
                 completed_day_count=completed_count,
                 active_watch_count=watch_count,
@@ -104,11 +105,16 @@ def list_trips(db: Session = Depends(get_db)):
 
 @router.post("", response_model=TripDetailRead, status_code=201)
 def create_trip(payload: TripCreate, db: Session = Depends(get_db)):
+    bricks_cfg = load_bricks_config()
+    zh = is_zh_language(bricks_cfg)
+    default_curr = str((bricks_cfg.get("app") or {}).get("default_currency") or ("CNY" if zh else "USD")).upper()
     data = payload.model_dump()
+    if not data.get("base_currency"):
+        data["base_currency"] = default_curr
     if data.get("map_url") and not data.get("map_provider"):
         data["map_provider"] = detect_map_provider(data["map_url"])
     if not data.get("members"):
-        data["members"] = ["我"]
+        data["members"] = ["我"] if zh else ["Me"]
     trip = Trip(**data)
     db.add(trip)
     db.flush()
@@ -116,8 +122,12 @@ def create_trip(payload: TripCreate, db: Session = Depends(get_db)):
         trip_id=trip.id,
         day_number=1,
         date_str=trip.start_date,
-        title="Day 1｜出发与抵达",
-        content_md="- [ ] **09:00 - 12:00 ｜ 出发前往目的地**\n  - 点击任意文字可直接微调内容与时间\n",
+        title="Day 1｜出发与抵达" if zh else "Day 1 · Departure & Arrival",
+        content_md=(
+            "- [ ] **09:00 - 12:00 ｜ 出发前往目的地**\n  - 点击任意文字可直接微调内容与时间\n"
+            if zh
+            else "- [ ] **09:00 - 12:00 · Depart for destination**\n  - Click Edit to customize times and notes\n"
+        ),
     )
     db.add(day1)
     db.commit()

@@ -1,7 +1,7 @@
 {
   "name": "MiniTrip",
   "short_name": "MiniTrip",
-  "description": "行程、地图、多平台监控与多币种账本",
+  "description": "Itinerary, maps, multi-platform monitor & multi-currency ledger",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

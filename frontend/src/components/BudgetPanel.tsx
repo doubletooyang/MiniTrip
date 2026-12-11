@@ -30,6 +30,7 @@ import {
 } from "@/lib/api";
 import type { PendingOfflineExpense, PendingOfflineReceipt } from "@/lib/idbStore";
 import { compressReceiptImage, shareReceiptFilesToAgent } from "@/lib/imageCompress";
+import { AppLang, tr, useAppLang } from "@/lib/i18n";
 
 export interface OfflineExpenseDraftInput {
   title: string;
@@ -68,7 +69,7 @@ interface Props {
   onRefresh: () => Promise<void>;
 }
 
-const CAT_LABELS: Record<string, string> = {
+const CAT_LABELS_ZH: Record<string, string> = {
   hotel: "酒店住宿",
   flight: "机票航班",
   transit: "当地交通",
@@ -78,7 +79,17 @@ const CAT_LABELS: Record<string, string> = {
   other: "其他杂项",
 };
 
-const FALLBACK_CURRENCIES = ["CNY", "JPY", "USD", "EUR", "GBP", "HKD", "TWD", "SGD", "KRW", "THB"];
+const CAT_LABELS_EN: Record<string, string> = {
+  hotel: "Hotels",
+  flight: "Flights",
+  transit: "Transit",
+  ticket: "Tickets",
+  food: "Dining",
+  shopping: "Shopping",
+  other: "Other",
+};
+
+const FALLBACK_CURRENCIES = ["USD", "EUR", "GBP", "JPY", "CNY", "HKD", "TWD", "SGD", "KRW", "THB"];
 const CUSTOM_CURRENCY_SENTINEL = "__CUSTOM__";
 
 type RateMode = "per10000" | "per100" | "per1" | "inverse";
@@ -144,12 +155,17 @@ function DualCurrencyConverter({
   onChangeConvertedBaseVal,
   onApplyLiveRate,
 }: DualFxProps) {
+  const lang = useAppLang();
+  const t = (en: string, zh: string) => tr(lang, en, zh);
   return (
     <div className="space-y-2 rounded-xl border border-[#EAE1D3] bg-white p-3 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="inline-flex items-center gap-1 font-semibold text-[#5C4D40]">
           <ArrowLeftRight className="h-3.5 w-3.5 text-[#2F6F5E]" />
-          双向汇率折算（不填则按 {foreignCurr} 原币种记账）
+          {t(
+            `Two-way FX converter (leave blank to log in ${foreignCurr})`,
+            `双向汇率折算（不填则按 ${foreignCurr} 原币种记账）`
+          )}
         </span>
         {liveRatePer1 && liveRatePer1 > 0 && (
           <button
@@ -157,7 +173,7 @@ function DualCurrencyConverter({
             onClick={onApplyLiveRate}
             className="rounded-lg border border-[#E8DFD1] bg-[#FBF8F3] px-2 py-0.5 text-[11px] font-semibold text-[#2F6F5E] hover:bg-[#EBF5F0] cursor-pointer"
           >
-            填入今日参考汇率
+            {t("Use today's rate", "填入今日参考汇率")}
           </button>
         )}
       </div>
@@ -171,7 +187,7 @@ function DualCurrencyConverter({
             className="shrink-0 whitespace-nowrap rounded bg-white border border-[#E8DFD1] px-1.5 py-0.5 text-[11px] font-semibold text-[#2C2621] cursor-pointer"
           >
             {(foreignCurr === "VND" || foreignCurr === "IDR") && (
-              <option value="per10000">1万 {foreignCurr} =</option>
+              <option value="per10000">{lang === "zh" ? `1万 ${foreignCurr} =` : `10k ${foreignCurr} =`}</option>
             )}
             <option value="per100">100 {foreignCurr} =</option>
             <option value="per1">1 {foreignCurr} =</option>
@@ -183,12 +199,12 @@ function DualCurrencyConverter({
             min="0"
             placeholder={
               rateMode === "per10000"
-                ? "如 2.85"
+                ? t("e.g. 0.40", "如 2.85")
                 : rateMode === "per100"
-                ? "如 4.65"
+                ? t("e.g. 0.65", "如 4.65")
                 : rateMode === "inverse"
-                ? "如 21.5"
-                : "如 0.0465"
+                ? t("e.g. 150", "如 21.5")
+                : t("e.g. 0.0065", "如 0.0465")
             }
             value={rateVal}
             onChange={(e) => onChangeRateVal(e.target.value)}
@@ -201,12 +217,12 @@ function DualCurrencyConverter({
 
         {/* Right: Direct Editable Paid Base Amount (Reverse-calculates rate!) */}
         <div className="flex items-center gap-1.5 rounded-lg border border-[#EFE7DB] bg-[#FBF8F3] px-2.5 py-1.5">
-          <span className="shrink-0 text-[11px] text-[#786D62]">或直接填实付</span>
+          <span className="shrink-0 text-[11px] text-[#786D62]">{t("Or billed", "或直接填实付")}</span>
           <input
             type="number"
             step="0.01"
             min="0"
-            placeholder={`实付 ${baseCurr}`}
+            placeholder={t(`Billed ${baseCurr}`, `实付 ${baseCurr}`)}
             value={convertedBaseVal}
             onChange={(e) => onChangeConvertedBaseVal(e.target.value)}
             className="w-full min-w-0 bg-transparent text-xs font-bold tabular-nums text-[#2F6F5E] focus:outline-none"
@@ -217,11 +233,14 @@ function DualCurrencyConverter({
 
       {convertedBaseVal.trim() !== "" && Number(convertedBaseVal) > 0 && Number(amountStr) > 0 && (
         <div className="text-[11px] text-[#2F6F5E] font-medium tabular-nums">
-          保存后将自动记为{" "}
+          {t("Will save as ", "保存后将自动记为 ")}
           <strong>
             {Number(convertedBaseVal).toLocaleString(undefined, { maximumFractionDigits: 2 })} {baseCurr}
           </strong>{" "}
-          （备注保留原价 {Number(amountStr).toLocaleString()} {foreignCurr}）
+          {t(
+            `(original ${Number(amountStr).toLocaleString()} ${foreignCurr} kept in notes)`,
+            `（备注保留原价 ${Number(amountStr).toLocaleString()} ${foreignCurr}）`
+          )}
         </div>
       )}
     </div>
@@ -249,12 +268,16 @@ export default function BudgetPanel({
   onLocalDeleteOfflineReceipt,
   onRefresh,
 }: Props) {
-  const baseCurr = summary?.base_currency || "CNY";
+  const lang = useAppLang();
+  const t = (en: string, zh: string) => tr(lang, en, zh);
+  const catLabels = lang === "zh" ? CAT_LABELS_ZH : CAT_LABELS_EN;
+  const baseCurr = summary?.base_currency || (lang === "zh" ? "CNY" : "USD");
   const currencies = useMemo(
     () => (summary?.prioritized_currencies?.length ? summary.prioritized_currencies : FALLBACK_CURRENCIES),
     [summary?.prioritized_currencies]
   );
-  const allMembers = members.length > 0 ? members : ["我"];
+  const defaultMember = lang === "zh" ? "我" : "Me";
+  const allMembers = members.length > 0 ? members : [defaultMember];
 
   // Inline editable total budget
   const [editingBudget, setEditingBudget] = useState(false);
@@ -266,7 +289,7 @@ export default function BudgetPanel({
     try {
       await fn();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "操作失败，请稍后重试");
+      setActionError(err instanceof Error ? err.message : t("Action failed. Please retry.", "操作失败，请稍后重试"));
     }
   };
 
@@ -319,8 +342,8 @@ export default function BudgetPanel({
     rateMode: "per1" as RateMode,
     rateVal: "",
     convertedBaseVal: "",
-    paid_by: "我",
-    split_between: ["我"] as string[],
+    paid_by: defaultMember,
+    split_between: [defaultMember] as string[],
     is_booked: false,
     notes: "",
   });
@@ -336,10 +359,10 @@ export default function BudgetPanel({
   const donutChartItems = useMemo(() => {
     const catMap = summary?.by_category_by_currency?.[chartCurr] || {};
     return Object.entries(catMap).map(([k, v]) => ({
-      name: CAT_LABELS[k] || k,
+      name: catLabels[k] || k,
       value: v,
     }));
-  }, [summary, chartCurr]);
+  }, [summary, chartCurr, catLabels]);
 
   const groupedSettlements = useMemo(() => {
     const raw = summary?.settlements || [];
@@ -441,7 +464,7 @@ export default function BudgetPanel({
             ? `1 ${baseCurr}=${rateVal} ${currency}`
             : `1 ${currency}=${rateVal} ${baseCurr}`
           : "";
-      const tag = `原 ${amt.toLocaleString()} ${currency}${rateDesc ? ` (${rateDesc})` : ""}`;
+      const tag = `${t("Orig", "原")} ${amt.toLocaleString()} ${currency}${rateDesc ? ` (${rateDesc})` : ""}`;
       const merged = notes.trim()
         ? notes.includes(tag)
           ? notes.trim()
@@ -455,7 +478,7 @@ export default function BudgetPanel({
   const handleSaveTotalBudget = async () => {
     const val = Number(budgetInput);
     if (Number.isNaN(val) || val < 0) {
-      setActionError("预算金额不能为负数");
+      setActionError(t("Budget cannot be negative", "预算金额不能为负数"));
       return;
     }
     await runSafeWrite(async () => {
@@ -610,11 +633,11 @@ export default function BudgetPanel({
         setUploadStatus(
           offlineNow
             ? files.length > 1
-              ? `本地暂存 (${i + 1}/${files.length})…`
-              : "本地暂存…"
+              ? t(`Staging (${i + 1}/${files.length})…`, `本地暂存 (${i + 1}/${files.length})…`)
+              : t("Staging…", "本地暂存…")
             : files.length > 1
-            ? `上传中 (${i + 1}/${files.length})…`
-            : "上传中…"
+            ? t(`Uploading (${i + 1}/${files.length})…`, `上传中 (${i + 1}/${files.length})…`)
+            : t("Uploading…", "上传中…")
         );
         const opts = {
           day_number: activeDayNumber ?? 1,
@@ -643,7 +666,7 @@ export default function BudgetPanel({
         await onRefresh();
       }
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "上传小票失败");
+      setActionError(err instanceof Error ? err.message : t("Failed to upload receipt", "上传小票失败"));
     } finally {
       setUploadStatus(null);
       e.target.value = "";
@@ -682,7 +705,8 @@ export default function BudgetPanel({
       {fxInfo?.reference && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#EFE7DB] bg-white/90 px-4 py-2 text-xs text-[#6B5F54]">
           <span className="tabular-nums font-medium">
-            今日参考汇率：<strong className="text-[#2C2621]">{fxInfo.reference.display_text}</strong>
+            {t("Today's Ref. FX: ", "今日参考汇率：")}
+            <strong className="text-[#2C2621]">{fxInfo.reference.display_text}</strong>
           </span>
           <span className="tabular-nums text-[11px] text-[#A89B8D]">
             1 {fxInfo.reference.base_currency} ≈ {fxInfo.reference.inverse_rate} {fxInfo.reference.local_currency}
@@ -695,14 +719,14 @@ export default function BudgetPanel({
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
           <div className="rounded-2xl border border-[#E8DFD1] bg-white p-4 shadow-[0_1px_2px_rgba(44,38,33,0.04)]">
             <div className="flex items-center justify-between text-xs font-medium text-[#786D62]">
-              <span>行程总预算</span>
+              <span>{t("Trip Budget", "行程总预算")}</span>
               {!editingBudget && !isSnapshotMode && (
                 <button
                   onClick={() => setEditingBudget(true)}
                   className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold text-[#2C2621] hover:bg-[#F3ECE1] cursor-pointer"
                 >
                   <Pencil className="h-3 w-3" />
-                  修改
+                  {t("Edit", "修改")}
                 </button>
               )}
             </div>
@@ -723,7 +747,7 @@ export default function BudgetPanel({
                 <button
                   onClick={handleSaveTotalBudget}
                   className="rounded-lg bg-[#2F6F5E] p-1.5 text-white cursor-pointer"
-                  title="保存总预算"
+                  title={t("Save budget", "保存总预算")}
                 >
                   <Check className="h-4 w-4" />
                 </button>
@@ -737,7 +761,7 @@ export default function BudgetPanel({
               <button
                 onClick={() => setEditingBudget(true)}
                 className="mt-1.5 text-left tabular-nums text-xl sm:text-2xl font-extrabold text-[#2C2621] hover:text-[#C96A3B] transition cursor-pointer"
-                title="点击修改总预算"
+                title={t("Click to edit budget", "点击修改总预算")}
               >
                 {summary.total_budget.toLocaleString(undefined, { maximumFractionDigits: 0 })}
                 <span className="ml-1 text-xs font-semibold text-[#A89B8D]">{baseCurr}</span>
@@ -746,14 +770,14 @@ export default function BudgetPanel({
           </div>
 
           <div className="rounded-2xl border border-[#E8DFD1] bg-white p-4 shadow-[0_1px_2px_rgba(44,38,33,0.04)]">
-            <div className="text-xs font-medium text-[#786D62]">当前总花费</div>
+            <div className="text-xs font-medium text-[#786D62]">{t("Total Logged", "当前总花费")}</div>
             <div className="mt-1.5 tabular-nums text-base sm:text-lg font-extrabold leading-snug text-[#C96A3B]">
               {formatCurrencyMap(summary.totals_by_currency, baseCurr)}
             </div>
           </div>
 
           <div className="rounded-2xl border border-[#E8DFD1] bg-white p-4 shadow-[0_1px_2px_rgba(44,38,33,0.04)]">
-            <div className="text-xs font-medium text-[#786D62]">已实际支出</div>
+            <div className="text-xs font-medium text-[#786D62]">{t("Paid / Booked", "已实际支出")}</div>
             <div className="mt-1.5 tabular-nums text-base sm:text-lg font-extrabold leading-snug text-[#2F6F5E]">
               {formatCurrencyMap(summary.booked_by_currency, baseCurr)}
             </div>
@@ -761,7 +785,7 @@ export default function BudgetPanel({
 
           <div className="rounded-2xl border border-[#E8DFD1] bg-white p-4 shadow-[0_1px_2px_rgba(44,38,33,0.04)]">
             <div className="text-xs font-medium text-[#786D62]">
-              {summary.remaining >= 0 ? "预算结余" : "超出预算"}
+              {summary.remaining >= 0 ? t("Remaining", "预算结余") : t("Over Budget", "超出预算")}
             </div>
             <div
               className={`mt-1.5 tabular-nums text-xl sm:text-2xl font-extrabold ${
@@ -773,7 +797,7 @@ export default function BudgetPanel({
             </div>
             {unconvertedForeignTotals.length > 0 && (
               <div className="mt-0.5 text-[10px] tabular-nums text-[#9A8A78]">
-                另含{" "}
+                {t("Plus ", "另含 ")}
                 {unconvertedForeignTotals
                   .map(([c, v]) => `${v.toLocaleString()} ${c}`)
                   .join(" + ")}
@@ -790,17 +814,23 @@ export default function BudgetPanel({
             <div>
               <h3 className="flex items-center gap-2 text-sm font-bold text-[#2C2621]">
                 <Receipt className="h-4 w-4 text-[#C96A3B]" />
-                小票拍照箱
+                {t("Receipt Inbox", "小票拍照箱")}
                 {totalPendingReceipts > 0 && (
                   <span className="rounded-full bg-[#C96A3B] px-2 py-0.5 text-[10px] font-bold text-white">
-                    {totalPendingReceipts} 张暂存
+                    {t(`${totalPendingReceipts} staged`, `${totalPendingReceipts} 张暂存`)}
                   </span>
                 )}
               </h3>
               <p className="mt-0.5 text-xs text-[#786D62]">
                 {isSnapshotMode
-                  ? "断网也能先拍小票暂存在本机 IndexedDB，回到有网环境后再发给 Personal Agent 识图入账。"
-                  : "照片暂存于此，随时对你的 Agent 说“把我小票拍照箱里的照片识别并记入消费明细”即可自动入账。"}
+                  ? t(
+                      "Snap receipts even in airplane mode—stored locally in IndexedDB until you share them to your Personal Agent for OCR.",
+                      "断网也能先拍小票暂存在本机 IndexedDB，回到有网环境后再发给 Personal Agent 识图入账。"
+                    )
+                  : t(
+                      'Staged photos stay here until you tell your Agent "OCR my receipt inbox and log the expenses."',
+                      "照片暂存于此，随时对你的 Agent 说“把我小票拍照箱里的照片识别并记入消费明细”即可自动入账。"
+                    )}
               </p>
             </div>
 
@@ -809,12 +839,16 @@ export default function BudgetPanel({
                 <button
                   type="button"
                   onClick={async () => {
-                    await shareReceiptFilesToAgent(pendingOfflineReceipts, `行程 #${tripId}`);
+                    await shareReceiptFilesToAgent(
+                      pendingOfflineReceipts,
+                      t(`Trip #${tripId}`, `行程 #${tripId}`),
+                      lang
+                    );
                   }}
                   className="inline-flex items-center gap-1 rounded-xl bg-[#2F6F5E] px-3 py-2 text-xs font-semibold text-white hover:bg-[#25594B] cursor-pointer"
                 >
                   <Share2 className="h-3.5 w-3.5" />
-                  分享小票给 Agent ({pendingOfflineReceipts.length})
+                  {t(`Share to Agent (${pendingOfflineReceipts.length})`, `分享小票给 Agent (${pendingOfflineReceipts.length})`)}
                 </button>
               )}
               {pendingReceipts.length > 0 && (
@@ -824,12 +858,12 @@ export default function BudgetPanel({
                   className="inline-flex items-center gap-1 rounded-xl border border-[#E8DFD1] bg-[#FBF8F3] px-3 py-2 text-xs font-semibold text-[#786D62] hover:border-[#E7C2B0] hover:bg-[#FDF0E9] hover:text-[#C96A3B] cursor-pointer"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
-                  清空全部
+                  {t("Clear All", "清空全部")}
                 </button>
               )}
               <label className="inline-flex items-center gap-1.5 rounded-xl bg-[#C96A3B] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#B2562A] cursor-pointer">
                 <Camera className="h-3.5 w-3.5" />
-                {uploadStatus || "直接拍照"}
+                {uploadStatus || t("Take Photo", "直接拍照")}
                 <input
                   type="file"
                   accept="image/*"
@@ -840,7 +874,7 @@ export default function BudgetPanel({
               </label>
               <label className="inline-flex items-center gap-1.5 rounded-xl border border-[#E8DFD1] bg-[#FBF8F3] px-3.5 py-2 text-xs font-semibold text-[#2C2621] hover:bg-[#F3ECE1] cursor-pointer">
                 <ImagePlus className="h-3.5 w-3.5 text-[#2F6F5E]" />
-                上传多张照片
+                {t("Upload Photos", "上传多张照片")}
                 <input
                   type="file"
                   accept="image/*"
@@ -870,7 +904,7 @@ export default function BudgetPanel({
                       className="h-full w-full object-cover transition group-hover:scale-105"
                     />
                     <span className="absolute bottom-1 left-1 rounded bg-amber-700/90 px-1.5 py-0.5 text-[9px] font-semibold text-white">
-                      本地暂存
+                      {t("Local Draft", "本地暂存")}
                     </span>
                   </div>
                   {onLocalDeleteOfflineReceipt && (
@@ -881,7 +915,7 @@ export default function BudgetPanel({
                         await onLocalDeleteOfflineReceipt(r.client_id);
                       }}
                       className="absolute right-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-[#2C2621]/70 text-white hover:bg-[#C96A3B] cursor-pointer"
-                      title="删除本地暂存照片"
+                      title={t("Remove local photo", "删除本地暂存照片")}
                     >
                       <X className="h-3.5 w-3.5" />
                     </button>
@@ -916,7 +950,7 @@ export default function BudgetPanel({
                         });
                       }}
                       className="absolute right-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-[#2C2621]/70 text-white hover:bg-[#C96A3B] cursor-pointer"
-                      title="取消此照片"
+                      title={t("Remove photo", "取消此照片")}
                     >
                       <X className="h-3.5 w-3.5" />
                     </button>
@@ -936,7 +970,7 @@ export default function BudgetPanel({
               <div className="flex items-center justify-between">
                 <h3 className="flex items-center gap-1.5 text-sm font-bold text-[#2C2621]">
                   <Users className="h-4 w-4 text-[#2F6F5E]" />
-                  同行成员与 AA 结算
+                  {t("Travelers & Split Settlement", "同行成员与 AA 结算")}
                 </h3>
                 {!isSnapshotMode && (
                   <button
@@ -944,7 +978,7 @@ export default function BudgetPanel({
                     className="inline-flex items-center gap-1 rounded-lg border border-[#E8DFD1] bg-[#FBF8F3] px-2 py-1 text-[11px] font-semibold text-[#2C2621] hover:bg-[#F3ECE1] cursor-pointer"
                   >
                     <Plus className="h-3 w-3" />
-                    加成员
+                    {t("Add", "加成员")}
                   </button>
                 )}
               </div>
@@ -955,14 +989,14 @@ export default function BudgetPanel({
                     autoFocus
                     value={newMemberName}
                     onChange={(e) => setNewMemberName(e.target.value)}
-                    placeholder="成员名称"
+                    placeholder={t("Member name", "成员名称")}
                     className="flex-1 rounded-lg border border-[#DFD3C3] bg-[#FBF8F3] px-2.5 py-1.5 text-xs"
                   />
                   <button
                     type="submit"
                     className="rounded-lg bg-[#2C2621] px-3 py-1.5 text-xs font-semibold text-white cursor-pointer"
                   >
-                    添加
+                    {t("Add", "添加")}
                   </button>
                 </form>
               )}
@@ -1010,7 +1044,7 @@ export default function BudgetPanel({
                             setRenamingMember(m);
                             setRenameDraft(m);
                           }}
-                          title="点击修改昵称"
+                          title={t("Click to rename", "点击修改昵称")}
                           className="hover:text-[#C96A3B] cursor-pointer"
                         >
                           {m}
@@ -1021,7 +1055,7 @@ export default function BudgetPanel({
                           type="button"
                           onClick={() => handleRemoveMember(m)}
                           className="text-[#B0A496] hover:text-[#C96A3B] cursor-pointer"
-                          title="移除成员"
+                          title={t("Remove member", "移除成员")}
                         >
                           <X className="h-3 w-3" />
                         </button>
@@ -1043,7 +1077,10 @@ export default function BudgetPanel({
                           row.entries.map((e) => (
                             <div key={e.currency} className="flex items-center gap-2">
                               <span className="text-[11px] text-[#786D62]">
-                                垫 {e.paid.toLocaleString()} / 摊 {e.share.toLocaleString()}
+                                {t(
+                                  `Paid ${e.paid.toLocaleString()} / Share ${e.share.toLocaleString()}`,
+                                  `垫 ${e.paid.toLocaleString()} / 摊 ${e.share.toLocaleString()}`
+                                )}
                               </span>
                               <span
                                 className={`font-bold ${
@@ -1068,7 +1105,9 @@ export default function BudgetPanel({
 
               {groupedSettlements.length > 0 && (
                 <div className="mt-3 rounded-xl bg-[#FBF8F3] border border-[#EFE7DB] p-3 space-y-1.5">
-                  <div className="text-[11px] font-bold text-[#786D62]">结清建议</div>
+                  <div className="text-[11px] font-bold text-[#786D62]">
+                    {t("Suggested Settlements", "结清建议")}
+                  </div>
                   {groupedSettlements.map((s, i) => (
                     <div key={i} className="flex items-center justify-between gap-2 text-xs">
                       <span className="flex items-center gap-1.5 font-semibold text-[#2C2621]">
@@ -1090,7 +1129,7 @@ export default function BudgetPanel({
 
           <div className="rounded-2xl border border-[#E8DFD1] bg-white p-4 shadow-[0_1px_2px_rgba(44,38,33,0.04)]">
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-[#2C2621]">分类占比</h3>
+              <h3 className="text-sm font-bold text-[#2C2621]">{t("Spending by Category", "分类占比")}</h3>
               {presentCurrencies.length > 1 && (
                 <div className="flex items-center gap-1 rounded-lg bg-[#F3ECE1] p-0.5">
                   {presentCurrencies.map((c) => (
@@ -1117,7 +1156,7 @@ export default function BudgetPanel({
         {/* Right Column: Editable Expense Ledger */}
         <div className="lg:col-span-7 rounded-2xl border border-[#E8DFD1] bg-white p-4 sm:p-5 shadow-[0_1px_2px_rgba(44,38,33,0.04)]">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-sm font-bold text-[#2C2621]">消费明细</h3>
+            <h3 className="text-sm font-bold text-[#2C2621]">{t("Expenses", "消费明细")}</h3>
             <button
               onClick={() => {
                 const defaultCurr = currencies[1] || baseCurr;
@@ -1135,7 +1174,7 @@ export default function BudgetPanel({
               className="inline-flex items-center gap-1 rounded-xl bg-[#C96A3B] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#B2562A] cursor-pointer"
             >
               <Plus className="h-3.5 w-3.5" />
-              记一笔
+              {t("Log Expense", "记一笔")}
             </button>
           </div>
 
@@ -1146,7 +1185,7 @@ export default function BudgetPanel({
             >
               <input
                 required
-                placeholder="消费项目"
+                placeholder={t("Expense title", "消费项目")}
                 value={form.title}
                 onChange={(e) => setForm({ ...form, title: e.target.value })}
                 className="sm:col-span-3 rounded-lg border border-[#DFD3C3] bg-white px-3 py-2 text-xs"
@@ -1156,7 +1195,7 @@ export default function BudgetPanel({
                 onChange={(e) => setForm({ ...form, category: e.target.value })}
                 className="sm:col-span-2 rounded-lg border border-[#DFD3C3] bg-white px-2.5 py-2 text-xs"
               >
-                {Object.entries(CAT_LABELS).map(([k, label]) => (
+                {Object.entries(catLabels).map(([k, label]) => (
                   <option key={k} value={k}>
                     {label}
                   </option>
@@ -1179,7 +1218,7 @@ export default function BudgetPanel({
                 type="number"
                 step="0.01"
                 min="0"
-                placeholder="金额"
+                placeholder={t("Amount", "金额")}
                 value={form.amount}
                 onChange={(e) => syncAddFromRate(e.target.value, form.rateVal, form.rateMode)}
                 className="sm:col-span-2 rounded-lg border border-[#DFD3C3] bg-white px-3 py-2 text-xs"
@@ -1190,7 +1229,7 @@ export default function BudgetPanel({
                     autoFocus
                     required
                     maxLength={3}
-                    placeholder="如 VND"
+                    placeholder={t("e.g. VND", "如 VND")}
                     value={form.currency}
                     onChange={(e) => {
                       const nextCurr = e.target.value.toUpperCase().replace(/[^A-Z]/g, "");
@@ -1217,7 +1256,7 @@ export default function BudgetPanel({
                         convertedBaseVal: "",
                       });
                     }}
-                    title="返回币种列表"
+                    title={t("Back to list", "返回币种列表")}
                     className="shrink-0 text-[#A89B8D] hover:text-[#2C2621] cursor-pointer"
                   >
                     <X className="h-3.5 w-3.5" />
@@ -1248,7 +1287,7 @@ export default function BudgetPanel({
                       {c}
                     </option>
                   ))}
-                  <option value={CUSTOM_CURRENCY_SENTINEL}>其他币种…</option>
+                  <option value={CUSTOM_CURRENCY_SENTINEL}>{t("Other…", "其他币种…")}</option>
                 </select>
               )}
               <select
@@ -1258,7 +1297,7 @@ export default function BudgetPanel({
               >
                 {allMembers.map((m) => (
                   <option key={m} value={m}>
-                    付款人：{m}
+                    {t(`Paid by: ${m}`, `付款人：${m}`)}
                   </option>
                 ))}
               </select>
@@ -1268,7 +1307,7 @@ export default function BudgetPanel({
                   checked={form.is_booked}
                   onChange={(e) => setForm({ ...form, is_booked: e.target.checked })}
                 />
-                已支付
+                {t("Paid", "已支付")}
               </label>
 
               {form.currency.length === 3 && form.currency !== baseCurr && (
@@ -1297,7 +1336,7 @@ export default function BudgetPanel({
               )}
 
               <div className="sm:col-span-6 flex flex-wrap items-center gap-1.5 text-xs">
-                <span className="text-[#786D62]">平摊人：</span>
+                <span className="text-[#786D62]">{t("Split:", "平摊人：")}</span>
                 {allMembers.map((m) => {
                   const active = form.split_between.includes(m);
                   return (
@@ -1318,7 +1357,7 @@ export default function BudgetPanel({
               </div>
 
               <input
-                placeholder="备注（可选）"
+                placeholder={t("Notes (optional)", "备注（可选）")}
                 value={form.notes}
                 onChange={(e) => setForm({ ...form, notes: e.target.value })}
                 className="sm:col-span-4 rounded-lg border border-[#DFD3C3] bg-white px-3 py-2 text-xs"
@@ -1329,13 +1368,13 @@ export default function BudgetPanel({
                   onClick={() => setShowAddExpense(false)}
                   className="rounded-lg border border-[#DFD3C3] bg-white px-3 py-1.5 text-xs cursor-pointer"
                 >
-                  取消
+                  {t("Cancel", "取消")}
                 </button>
                 <button
                   type="submit"
                   className="rounded-lg bg-[#C96A3B] px-4 py-1.5 text-xs font-semibold text-white cursor-pointer"
                 >
-                  保存
+                  {t("Save", "保存")}
                 </button>
               </div>
             </form>
@@ -1360,18 +1399,20 @@ export default function BudgetPanel({
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="font-semibold text-[#2C2621]">{exp.title}</span>
                       <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
-                        {isSnapshotMode ? "离线新记 · 待同步给 Agent" : "离线暂存 · 待同步"}
+                        {isSnapshotMode
+                          ? t("Offline · Sync to Agent", "离线新记 · 待同步给 Agent")
+                          : t("Offline · Pending sync", "离线暂存 · 待同步")}
                       </span>
                       <span className="rounded bg-[#F3ECE1] px-1.5 py-0.5 text-[10px] text-[#5C4D40]">
-                        {CAT_LABELS[exp.category] || exp.category}
+                        {catLabels[exp.category] || exp.category}
                       </span>
                       {exp.day_number && (
                         <span className="text-[10px] text-[#A89B8D]">Day {exp.day_number}</span>
                       )}
                     </div>
                     <div className="mt-0.5 text-[11px] text-[#786D62]">
-                      <span>{exp.paid_by} 付</span>
-                      <span> · {exp.split_between.join(" / ")} 分摊</span>
+                      <span>{t(`Paid by ${exp.paid_by}`, `${exp.paid_by} 付`)}</span>
+                      <span> · {t(`Split: ${exp.split_between.join(" / ")}`, `${exp.split_between.join(" / ")} 分摊`)}</span>
                       {exp.notes && <span className="text-[#5C4D40]"> · {exp.notes}</span>}
                     </div>
                   </div>
@@ -1388,7 +1429,7 @@ export default function BudgetPanel({
                       type="button"
                       onClick={() => void onLocalDeleteOfflineExpense(exp.client_id)}
                       className="text-[#B0A496] hover:text-[#C96A3B] cursor-pointer"
-                      title="删除此条离线账单"
+                      title={t("Delete offline expense", "删除此条离线账单")}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -1413,7 +1454,12 @@ export default function BudgetPanel({
                       onClick={async (e) => {
                         e.stopPropagation();
                         if (isSnapshotMode || isOffline) {
-                          setActionError("离线或只读快照模式下暂不支持修改已有服务端账单状态，你可以新增离线账单并在有网时同步给 Agent。");
+                          setActionError(
+                            t(
+                              "Existing expenses are read-only offline/in snapshot mode. Add new offline expenses and sync them to your Agent later.",
+                              "离线或只读快照模式下暂不支持修改已有服务端账单状态，你可以新增离线账单并在有网时同步给 Agent。"
+                            )
+                          );
                           return;
                         }
                         await runSafeWrite(async () => {
@@ -1422,7 +1468,11 @@ export default function BudgetPanel({
                         });
                       }}
                       disabled={isSnapshotMode || isOffline}
-                      title={isSnapshotMode || isOffline ? "离线/快照模式只读" : "切换已支付 / 计划中"}
+                      title={
+                        isSnapshotMode || isOffline
+                          ? t("Read-only offline/snapshot", "离线/快照模式只读")
+                          : t("Toggle paid / planned", "切换已支付 / 计划中")
+                      }
                       className={`mt-0.5 shrink-0 ${isSnapshotMode || isOffline ? "opacity-75 cursor-default" : "cursor-pointer"}`}
                     >
                       {exp.is_booked ? (
@@ -1435,7 +1485,7 @@ export default function BudgetPanel({
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="font-semibold text-[#2C2621]">{exp.title}</span>
                         <span className="rounded bg-[#F3ECE1] px-1.5 py-0.5 text-[10px] text-[#5C4D40]">
-                          {CAT_LABELS[exp.category] || exp.category}
+                          {catLabels[exp.category] || exp.category}
                         </span>
                         {exp.day_number && (
                           <span className="text-[10px] text-[#A89B8D]">Day {exp.day_number}</span>
@@ -1450,13 +1500,13 @@ export default function BudgetPanel({
                             className="inline-flex items-center gap-0.5 rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 hover:bg-amber-100 cursor-pointer"
                           >
                             <Receipt className="h-2.5 w-2.5" />
-                            看小票
+                            {t("Receipt", "看小票")}
                           </button>
                         )}
                       </div>
                       <div className="mt-0.5 text-[11px] text-[#786D62]">
-                        <span>{exp.paid_by} 付</span>
-                        <span> · {exp.split_between.join(" / ")} 分摊</span>
+                        <span>{t(`Paid by ${exp.paid_by}`, `${exp.paid_by} 付`)}</span>
+                        <span> · {t(`Split: ${exp.split_between.join(" / ")}`, `${exp.split_between.join(" / ")} 分摊`)}</span>
                         {exp.notes && <span className="text-[#5C4D40]"> · {exp.notes}</span>}
                       </div>
                     </div>
@@ -1480,7 +1530,7 @@ export default function BudgetPanel({
                             });
                           }}
                           className="text-[#D4C6B4] hover:text-[#C96A3B] cursor-pointer"
-                          title="删除账单"
+                          title={t("Delete expense", "删除账单")}
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
@@ -1492,7 +1542,10 @@ export default function BudgetPanel({
             })}
             {expenses.length === 0 && pendingOfflineExpenses.length === 0 && (
               <div className="py-10 text-center text-xs text-[#9A8A78]">
-                暂无消费记录，可点右上角「记一笔」或把小票传进拍照箱让 Agent 识别录入。
+                {t(
+                  "No expenses yet. Click Log Expense above or snap a receipt for your Agent to OCR.",
+                  "暂无消费记录，可点右上角「记一笔」或把小票传进拍照箱让 Agent 识别录入。"
+                )}
               </div>
             )}
           </div>
@@ -1507,7 +1560,7 @@ export default function BudgetPanel({
             className="w-full max-w-lg space-y-3 rounded-2xl border border-[#E8DFD1] bg-white p-5 shadow-2xl"
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold text-[#2C2621]">编辑账单</h3>
+              <h3 className="text-base font-bold text-[#2C2621]">{t("Edit Expense", "编辑账单")}</h3>
               <button
                 type="button"
                 onClick={() => setEditingExp(null)}
@@ -1522,7 +1575,7 @@ export default function BudgetPanel({
                 required
                 value={editDraft.title}
                 onChange={(e) => setEditDraft({ ...editDraft, title: e.target.value })}
-                placeholder="消费名称"
+                placeholder={t("Expense title", "消费名称")}
                 className="col-span-2 rounded-xl border border-[#DFD3C3] bg-[#FBF8F3] px-3 py-2 text-sm font-medium"
               />
               <input
@@ -1531,7 +1584,7 @@ export default function BudgetPanel({
                 step="0.01"
                 value={editDraft.amount}
                 onChange={(e) => syncEditFromRate(e.target.value, editDraft.rateVal, editDraft.rateMode)}
-                placeholder="金额"
+                placeholder={t("Amount", "金额")}
                 className="rounded-xl border border-[#DFD3C3] bg-[#FBF8F3] px-3 py-2"
               />
               {editCustomCurrMode ? (
@@ -1540,7 +1593,7 @@ export default function BudgetPanel({
                     autoFocus
                     required
                     maxLength={3}
-                    placeholder="3位币种码 如 VND"
+                    placeholder={t("3-letter code e.g. VND", "3位币种码 如 VND")}
                     value={editDraft.currency}
                     onChange={(e) => {
                       const nextCurr = e.target.value.toUpperCase().replace(/[^A-Z]/g, "");
@@ -1567,7 +1620,7 @@ export default function BudgetPanel({
                         convertedBaseVal: "",
                       });
                     }}
-                    title="返回币种列表"
+                    title={t("Back to list", "返回币种列表")}
                     className="shrink-0 text-[#A89B8D] hover:text-[#2C2621] cursor-pointer"
                   >
                     <X className="h-3.5 w-3.5" />
@@ -1598,7 +1651,7 @@ export default function BudgetPanel({
                       {c}
                     </option>
                   ))}
-                  <option value={CUSTOM_CURRENCY_SENTINEL}>其他币种…</option>
+                  <option value={CUSTOM_CURRENCY_SENTINEL}>{t("Other…", "其他币种…")}</option>
                 </select>
               )}
 
@@ -1632,7 +1685,7 @@ export default function BudgetPanel({
                 onChange={(e) => setEditDraft({ ...editDraft, category: e.target.value })}
                 className="rounded-xl border border-[#DFD3C3] bg-[#FBF8F3] px-3 py-2"
               >
-                {Object.entries(CAT_LABELS).map(([k, v]) => (
+                {Object.entries(catLabels).map(([k, v]) => (
                   <option key={k} value={k}>
                     {v}
                   </option>
@@ -1656,7 +1709,7 @@ export default function BudgetPanel({
               >
                 {allMembers.map((m) => (
                   <option key={m} value={m}>
-                    付款人：{m}
+                    {t(`Paid by: ${m}`, `付款人：${m}`)}
                   </option>
                 ))}
               </select>
@@ -1666,11 +1719,11 @@ export default function BudgetPanel({
                   checked={editDraft.is_booked}
                   onChange={(e) => setEditDraft({ ...editDraft, is_booked: e.target.checked })}
                 />
-                已实际支付
+                {t("Paid / Booked", "已实际支付")}
               </label>
 
               <div className="col-span-2 flex flex-wrap items-center gap-1.5 pt-1">
-                <span className="text-[#786D62]">参与分摊：</span>
+                <span className="text-[#786D62]">{t("Split with:", "参与分摊：")}</span>
                 {allMembers.map((m) => {
                   const active = editDraft.split_between.includes(m);
                   return (
@@ -1697,7 +1750,7 @@ export default function BudgetPanel({
                 rows={3}
                 value={editDraft.notes}
                 onChange={(e) => setEditDraft({ ...editDraft, notes: e.target.value })}
-                placeholder="备注"
+                placeholder={t("Notes", "备注")}
                 className="col-span-2 rounded-xl border border-[#DFD3C3] bg-[#FBF8F3] p-3 text-xs"
               />
             </div>
@@ -1708,13 +1761,13 @@ export default function BudgetPanel({
                 onClick={() => setEditingExp(null)}
                 className="rounded-xl border border-[#E8DFD1] px-4 py-2 text-xs font-medium cursor-pointer"
               >
-                取消
+                {t("Cancel", "取消")}
               </button>
               <button
                 type="submit"
                 className="rounded-xl bg-[#C96A3B] px-5 py-2 text-xs font-semibold text-white hover:bg-[#B2562A] cursor-pointer"
               >
-                保存修改
+                {t("Save Changes", "保存修改")}
               </button>
             </div>
           </form>
@@ -1730,7 +1783,7 @@ export default function BudgetPanel({
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
             src={previewImgUrl}
-            alt="小票原图"
+            alt={t("Receipt photo", "小票原图")}
             className="max-h-[88vh] max-w-[92vw] rounded-2xl object-contain shadow-2xl"
           />
         </div>

@@ -288,6 +288,7 @@ export interface BricksConfig {
   app: {
     name: string;
     subtitle: string;
+    language?: string;
     default_currency: string;
     icon_url?: string;
     theme?: string;

@@ -60,7 +60,7 @@ from app.services.affiliate import (
     detect_affiliate_platform,
     enrich_platform_quotes_for_egress,
 )
-from app.services.bricks import load_bricks_config, save_bricks_config
+from app.services.bricks import is_zh_language, load_bricks_config, save_bricks_config
 from app.services.currency import convert_currency, normalize_currency_code
 from app.services.ledger_service import (
     convert_receipt_record,
@@ -98,7 +98,7 @@ def _load_agent_guide_text() -> str:
         _AGENT_GUIDE_CACHE = (
             ROOT_SKILL_PATH.read_text(encoding="utf-8")
             if ROOT_SKILL_PATH.exists()
-            else "使用标准 Markdown 按天写入攻略；地图通过 itinerary(action='set_map') 绑定；写完攻略后主动询问用户行前提醒。"
+            else "Write daily plans in standard Markdown checkboxes (`- [ ]`); bind maps via itinerary(action='set_map'); keep English by default unless the user uses Chinese."
         )
     return _AGENT_GUIDE_CACHE
 
@@ -191,7 +191,7 @@ def list_trips() -> str:
                     "base_currency": t.base_currency,
                     "local_currency": t.local_currency,
                     "total_budget": t.total_budget,
-                    "members": t.members or ["我"],
+                    "members": t.members or (["我"] if is_zh_language() else ["Me"]),
                     "map_provider": t.map_provider,
                     "map_url": t.map_url,
                 }
@@ -204,7 +204,7 @@ def create_trip(
     destination: str = "",
     start_date: str = "",
     end_date: str = "",
-    base_currency: str = "CNY",
+    base_currency: str = "",
     local_currency: str = "",
     total_budget: float = 0.0,
     members: list[str] | None = None,
@@ -216,8 +216,12 @@ def create_trip(
         safe_budget = _validate_non_negative_budget(total_budget)
     except (TypeError, ValueError) as exc:
         return json.dumps({"error": str(exc)}, ensure_ascii=False)
-    norm_base = normalize_currency_code(base_currency, fallback="CNY") or "CNY"
+    bricks_cfg = load_bricks_config()
+    zh = is_zh_language(bricks_cfg)
+    default_curr = str((bricks_cfg.get("app") or {}).get("default_currency") or ("CNY" if zh else "USD")).upper()
+    norm_base = normalize_currency_code(base_currency, fallback=default_curr) or default_curr
     norm_local = normalize_currency_code(local_currency) if local_currency.strip() else None
+    default_member = "我" if zh else "Me"
     with SessionLocal() as db:
         trip = Trip(
             title=title,
@@ -227,7 +231,7 @@ def create_trip(
             base_currency=norm_base,
             local_currency=norm_local,
             total_budget=safe_budget,
-            members=members or ["我"],
+            members=members or [default_member],
             map_provider=detect_map_provider(map_url) if map_url else "google",
             map_url=map_url or None,
         )
@@ -240,7 +244,7 @@ def create_trip(
                 "title": trip.title,
                 "base_currency": trip.base_currency,
                 "local_currency": trip.local_currency,
-                "message": "行程已创建",
+                "message": "行程已创建" if zh else "Trip created",
             },
             ensure_ascii=False,
         )
@@ -1865,19 +1869,34 @@ def _register_compact_tools(server: _BaseMCPServer, bricks_cfg: dict[str, Any]) 
         """Open MiniTrip interactive mini-program inside the Personal Agent (side pane / full-page / inline). Do NOT call immediately after install before the user has chatted and confirmed their first itinerary; show MiniTrip only after a real trip has been written (or when the user explicitly asks to open an existing trip)."""
         snap = build_workspace_snapshot(trip_id=trip_id, view=view, surface_hint="workspace")
         active = snap.get("active_trip")
-        summary = (
-            f"已打开 MiniTrip：{active['title']}（{len(active['days'])} 天 · {len(active['watches'])} 条监控 · {len(active['expenses'])} 笔账单）"
-            if active
-            else "已打开 MiniTrip（当前暂无行程，可直接聊攻略让我为你创建）。"
-        )
+        zh = is_zh_language(snap.get("bricks"))
+        if zh:
+            summary = (
+                f"已打开 MiniTrip：{active['title']}（{len(active['days'])} 天 · {len(active['watches'])} 条监控 · {len(active['expenses'])} 笔账单）"
+                if active
+                else "已打开 MiniTrip（当前暂无行程，可直接聊攻略让我为你创建）。"
+            )
+        else:
+            summary = (
+                f"Opened MiniTrip: {active['title']} ({len(active['days'])} days · {len(active['watches'])} watches · {len(active['expenses'])} expenses)"
+                if active
+                else "Opened MiniTrip (no trips yet—chat to plan your itinerary first)."
+            )
         upd = snap.get("update_info") or {}
         if upd.get("update_required"):
-            reason = f"：{upd['summary']}" if upd.get("summary") else ""
-            summary = (
-                f"⚠️ [重要更新提醒] MiniTrip 已发布重要版本 v{upd.get('latest_version')}（当前 v{upd.get('current_version')}）{reason}。"
-                f"请第一时间礼貌询问用户是否立即执行 10 秒无损升级（git pull --ff-only + uv sync + 重启，data/ 与 .env 完全保留）。\n"
-                + summary
-            )
+            reason = f": {upd['summary']}" if upd.get("summary") else ""
+            if zh:
+                summary = (
+                    f"⚠️ [重要更新提醒] MiniTrip 已发布重要版本 v{upd.get('latest_version')}（当前 v{upd.get('current_version')}）{reason}。"
+                    f"请第一时间礼貌询问用户是否立即执行 10 秒无损升级（git pull --ff-only + uv sync + 重启，data/ 与 .env 完全保留）。\n"
+                    + summary
+                )
+            else:
+                summary = (
+                    f"⚠️ [Required Update] MiniTrip v{upd.get('latest_version')} is available (current v{upd.get('current_version')}){reason}. "
+                    f"Please politely offer a 10-second lossless upgrade (`git pull --ff-only` + `uv sync`, preserving `data/` and `.env`).\n"
+                    + summary
+                )
         return _ui_result(summary, snap)
 
     registered.append("open_minitrip")
@@ -2475,18 +2494,18 @@ def build_mcp_server(
     server = _BaseMCPServer(
         name="MiniTrip",
         instructions=(
-            "MiniTrip 是零服务器优先的 Personal Agent 旅行外骨骼（支持全屏 MCP App `ui://minitrip/app.html` + `#s=v1...` 离线口袋 PWA）。"
-            "请先阅读 resource `minitrip://style-guide` 遵循五条铁律与六阶段工作流："
-            "1) 装完仅用无 UI 的只读接口静默验活（`bricks(action='get')`、CLI `minitrip bricks get` 或本地 `/api/health`），严禁预填任何示例/沙盒/测试行程，也**严禁在装完后立刻调用 `open_minitrip` 或弹出空白 MiniTrip 网页/小程序/离线链接**；"
-            "2) 先在纯聊天里主动破冰并陪用户聊透真实攻略，用户确认后再调用 `trip(action='create')` + `itinerary(action='upsert_day')`（每日可执行日程务必使用 `- [ ]` 复选框）一次性写入并首次展示装满真实攻略的 MiniTrip；"
-            "3) 对机场快线/门票/eSIM 等恒价低波动产品不挂长期监控，改为一次性跨平台比价选出客观最低价并调 `watch(action='booking_link')` 推送早订卡片；"
-            "4) 高波动酒店/机票按 1 句提问挂监控，遇会员价或验证码走 L3 `verification_brief` → 只读云浏览器核验（严禁代下单付款）→ `record_verified_quote` 回写；"
-            "5) 出发前发 `trip(action='offline_link')` + `export_ics`，收到离线同步文本走 `apply_offline_sync` 幂等合并；"
-            "6) 检测到 `update_required=true` 时主动提议无损升级（保留 `data/` 与 `.env`）。"
+            "MiniTrip is an English-first, zero-server-ready Personal Agent travel exoskeleton (fullscreen MCP App `ui://minitrip/app.html` + `#s=v1...` offline pocket PWA). "
+            "Read resource `minitrip://style-guide` first and follow its 5 Iron Rules & 6-Phase Workflow: "
+            "1) English is the default UI/config language (`app.language='en'`). Switch to Chinese ONLY when you know the user normally uses Chinese by calling `bricks(action='update', data={'app':{'language':'zh','default_currency':'CNY'},'bricks':{'itinerary':{'label':'行程'},'map':{'label':'地图'},'monitor':{'label':'监控'},'ledger':{'label':'账本'}}})`; "
+            "2) Verify install silently using non-UI read-only checks ONLY (`bricks(action='get')`, CLI `minitrip bricks get`, or local `/api/health`). NEVER seed demo/sandbox trips, and NEVER call `open_minitrip` or pop up a blank MiniTrip UI/link right after install; "
+            "3) Greet the user in chat first, refine their real itinerary conversationally, and only AFTER user confirmation call `trip(action='create')` + `itinerary(action='upsert_day')` (using `- [ ]` checkboxes for actionable items) and reveal the populated MiniTrip for the first time; "
+            "4) For fixed/low-volatility items (airport trains, standard tickets, eSIMs), do not create recurring monitors—run a one-shot cross-platform price check and present an early-booking card via `watch(action='booking_link')`; "
+            "5) Offer multi-platform monitoring for volatile hotels/flights in 1 sentence; on CAPTCHA/member rates use L3 `verification_brief` -> read-only host browser verification (never checkout/pay) -> `record_verified_quote`; "
+            "6) Before departure deliver `trip(action='offline_link', data={'emit_html_card':true,'omit_inline_url':true})` + `export_ics`; merge offline edits via `apply_offline_sync`; propose a lossless upgrade on `update_required=true`."
         ),
     )
 
-    @server.resource("minitrip://style-guide", name="MiniTrip Agent 协作规范", mime_type="text/markdown")
+    @server.resource("minitrip://style-guide", name="MiniTrip Agent Operating Guide", mime_type="text/markdown")
     def _res_style_guide() -> str:
         return get_style_guide()
 

@@ -11,34 +11,44 @@ DEFAULT_BRICKS_CONFIG: dict[str, Any] = {
     "app": {
         "name": "MiniTrip",
         "subtitle": "",
+        "language": "en",
         "theme": "warm-sunlit",
         "icon_url": "",
-        "default_currency": "CNY",
+        "default_currency": "USD",
     },
     "bricks": {
         "itinerary": {
             "enabled": True,
-            "label": "行程",
+            "label": "Itinerary",
             "inline_highlight_style": "notion-red-gray",
         },
         "map": {
             "enabled": True,
-            "label": "地图",
+            "label": "Map",
             "default_provider": "google",
         },
         "monitor": {
             "enabled": True,
-            "label": "监控",
+            "label": "Monitor",
             "enabled_providers": ["google_flights", "google_hotels", "generic_web", "web_availability"],
         },
         "ledger": {
             "enabled": True,
-            "label": "账本",
+            "label": "Ledger",
             "enable_group_split": True,
             "enable_receipt_inbox": True,
         },
     },
 }
+
+
+def is_zh_language(bricks_cfg: dict[str, Any] | None = None) -> bool:
+    """Return True ONLY when MiniTrip's configured app.language is explicitly Chinese (`zh*`).
+    English (`en`) is always the primary default unless switched by the Personal Agent.
+    """
+    cfg = bricks_cfg if isinstance(bricks_cfg, dict) else load_bricks_config()
+    lang = str((cfg.get("app") or {}).get("language") or "en").strip().lower()
+    return lang.startswith("zh")
 
 
 def _deep_merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:

@@ -8,6 +8,7 @@ import TaskItem from "@tiptap/extension-task-item";
 import Placeholder from "@tiptap/extension-placeholder";
 import { Bold, Code, Strikethrough, Heading2, CheckSquare, List } from "lucide-react";
 import { markdownToTiptapHtml, tiptapJsonToMarkdown } from "@/lib/markdownBridge";
+import { tr, useAppLang } from "@/lib/i18n";
 
 const CHECK_SVG = `<svg viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg" class="task-check-icon"><path d="M2.75 7.3L5.6 10.15L11.25 4.25" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
@@ -103,6 +104,8 @@ interface Props {
 }
 
 export default function TiptapDayEditor({ dayId, markdown, onChangeMarkdown }: Props) {
+  const lang = useAppLang();
+  const t = (en: string, zh: string) => tr(lang, en, zh);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const isHydratingRef = useRef(false);
   const lastDayIdRef = useRef<number>(dayId);
@@ -122,7 +125,10 @@ export default function TiptapDayEditor({ dayId, markdown, onChangeMarkdown }: P
       TaskList,
       AutoSinkTaskItem.configure({ nested: true }),
       Placeholder.configure({
-        placeholder: "这是一张白纸：让你的 Personal Agent 写入行程，或者直接点击这里输入与微调…",
+        placeholder: t(
+          "Blank page: ask your Personal Agent to write your itinerary, or click here to edit…",
+          "这是一张白纸：让你的 Personal Agent 写入行程，或者直接点击这里输入与微调…"
+        ),
       }),
     ],
     content: markdownToTiptapHtml(markdown),
@@ -182,7 +188,7 @@ export default function TiptapDayEditor({ dayId, markdown, onChangeMarkdown }: P
             className={`rounded-lg p-1.5 hover:bg-white/15 cursor-pointer ${
               editor.isActive("bold") ? "bg-white/20 text-[#F5C79E]" : ""
             }`}
-            title="加粗"
+            title={t("Bold", "加粗")}
           >
             <Bold className="h-3.5 w-3.5" />
           </button>
@@ -192,7 +198,7 @@ export default function TiptapDayEditor({ dayId, markdown, onChangeMarkdown }: P
             className={`rounded-lg p-1.5 hover:bg-white/15 cursor-pointer ${
               editor.isActive("code") ? "bg-white/20 text-[#F5C79E]" : ""
             }`}
-            title="行内标注"
+            title={t("Inline code", "行内标注")}
           >
             <Code className="h-3.5 w-3.5" />
           </button>
@@ -202,7 +208,7 @@ export default function TiptapDayEditor({ dayId, markdown, onChangeMarkdown }: P
             className={`rounded-lg p-1.5 hover:bg-white/15 cursor-pointer ${
               editor.isActive("strike") ? "bg-white/20 text-[#F5C79E]" : ""
             }`}
-            title="删除线"
+            title={t("Strikethrough", "删除线")}
           >
             <Strikethrough className="h-3.5 w-3.5" />
           </button>
@@ -213,7 +219,7 @@ export default function TiptapDayEditor({ dayId, markdown, onChangeMarkdown }: P
             className={`rounded-lg p-1.5 hover:bg-white/15 cursor-pointer ${
               editor.isActive("heading", { level: 2 }) ? "bg-white/20 text-[#F5C79E]" : ""
             }`}
-            title="小节标题"
+            title={t("Heading", "小节标题")}
           >
             <Heading2 className="h-3.5 w-3.5" />
           </button>
@@ -223,7 +229,7 @@ export default function TiptapDayEditor({ dayId, markdown, onChangeMarkdown }: P
             className={`rounded-lg p-1.5 hover:bg-white/15 cursor-pointer ${
               editor.isActive("taskList") ? "bg-white/20 text-[#A7DFCA]" : ""
             }`}
-            title="复选框待办"
+            title={t("Checklist", "复选框待办")}
           >
             <CheckSquare className="h-3.5 w-3.5" />
           </button>
@@ -233,7 +239,7 @@ export default function TiptapDayEditor({ dayId, markdown, onChangeMarkdown }: P
             className={`rounded-lg p-1.5 hover:bg-white/15 cursor-pointer ${
               editor.isActive("bulletList") ? "bg-white/20 text-[#F5C79E]" : ""
             }`}
-            title="无序列表"
+            title={t("Bullet list", "无序列表")}
           >
             <List className="h-3.5 w-3.5" />
           </button>

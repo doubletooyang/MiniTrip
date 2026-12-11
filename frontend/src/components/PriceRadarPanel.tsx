@@ -25,6 +25,7 @@ import {
   TrendingUp,
 } from "lucide-react";
 import { api, isSafeHttpUrl, PlatformQuote, PriceWatch, ProviderInfo, TripDay } from "@/lib/api";
+import { AppLang, tr, useAppLang } from "@/lib/i18n";
 
 interface Props {
   tripId: number;
@@ -38,29 +39,30 @@ interface Props {
 
 const CATEGORY_META: Record<
   string,
-  { label: string; icon: React.ComponentType<{ className?: string }> }
+  { labelEn: string; labelZh: string; icon: React.ComponentType<{ className?: string }> }
 > = {
-  hotel: { label: "酒店", icon: Hotel },
-  flight: { label: "机票", icon: Plane },
-  train: { label: "火车票", icon: Train },
-  ticket: { label: "门票", icon: Ticket },
-  dining: { label: "订餐/放位", icon: Utensils },
-  custom: { label: "自定义网页", icon: Globe },
+  hotel: { labelEn: "Hotel", labelZh: "酒店", icon: Hotel },
+  flight: { labelEn: "Flight", labelZh: "机票", icon: Plane },
+  train: { labelEn: "Train", labelZh: "火车票", icon: Train },
+  ticket: { labelEn: "Ticket", labelZh: "门票", icon: Ticket },
+  dining: { labelEn: "Dining / Slots", labelZh: "订餐/放位", icon: Utensils },
+  custom: { labelEn: "Web Page", labelZh: "自定义网页", icon: Globe },
 };
 
 const PLATFORM_STYLE: Record<string, { bg: string; fg: string; short: string; label: string }> = {
   booking: { bg: "#1E4E79", fg: "#FFFFFF", short: "B.", label: "Booking" },
   trip: { bg: "#3B6FB6", fg: "#FFFFFF", short: "T", label: "Trip.com" },
   agoda: { bg: "#C95B48", fg: "#FFFFFF", short: "a", label: "Agoda" },
-  ctrip: { bg: "#2B80A8", fg: "#FFFFFF", short: "携", label: "携程" },
-  fliggy: { bg: "#E09F3E", fg: "#2C2621", short: "飞", label: "飞猪" },
+  ctrip: { bg: "#2B80A8", fg: "#FFFFFF", short: "C", label: "Ctrip" },
+  fliggy: { bg: "#E09F3E", fg: "#2C2621", short: "F", label: "Fliggy" },
   google_flights: { bg: "#2F6F5E", fg: "#FFFFFF", short: "G", label: "Google Flights" },
   klook: { bg: "#D97736", fg: "#FFFFFF", short: "K", label: "Klook" },
-  train_12306: { bg: "#3C8063", fg: "#FFFFFF", short: "铁", label: "12306" },
-  official: { bg: "#5C4D40", fg: "#FFFFFF", short: "官", label: "官网" },
+  train_12306: { bg: "#3C8063", fg: "#FFFFFF", short: "R", label: "12306" },
+  official: { bg: "#5C4D40", fg: "#FFFFFF", short: "O", label: "Official" },
 };
 
-function summarizeHiddenFilters(w: PriceWatch): string {
+function summarizeHiddenFilters(w: PriceWatch, lang: AppLang): string {
+  const isZh = lang === "zh";
   const extra = (w.extra_params || {}) as Record<string, unknown>;
   const parts: string[] = [];
 
@@ -69,49 +71,64 @@ function summarizeHiddenFilters(w: PriceWatch): string {
     const children = typeof extra.children === "number" ? extra.children : 0;
     const rooms = typeof extra.rooms === "number" ? extra.rooms : null;
     if (adults || rooms || children) {
-      let occ = `${adults ?? 2}人`;
-      if (children > 0) occ += `${children}童`;
-      occ += `${rooms ?? 1}间`;
-      parts.push(occ);
+      if (isZh) {
+        let occ = `${adults ?? 2}人`;
+        if (children > 0) occ += `${children}童`;
+        occ += `${rooms ?? 1}间`;
+        parts.push(occ);
+      } else {
+        let occ = `${adults ?? 2}A`;
+        if (children > 0) occ += ` ${children}C`;
+        occ += ` · ${rooms ?? 1}R`;
+        parts.push(occ);
+      }
     }
-    if (extra.breakfast === true) parts.push("含早");
-    else if (extra.breakfast === false) parts.push("不含早");
-    if (extra.free_cancellation === true) parts.push("免费取消");
+    if (extra.breakfast === true) parts.push(isZh ? "含早" : "Breakfast incl.");
+    else if (extra.breakfast === false) parts.push(isZh ? "不含早" : "Room only");
+    if (extra.free_cancellation === true) parts.push(isZh ? "免费取消" : "Free cancel");
     if (typeof extra.room_keyword === "string" && extra.room_keyword.trim()) {
-      parts.push(`房型:${extra.room_keyword.trim()}`);
+      parts.push(`${isZh ? "房型" : "Room"}:${extra.room_keyword.trim()}`);
     }
     const mode = String(extra.price_mode || "total_tax_included");
-    parts.push(mode === "per_night" ? "含税每晚" : "含税总价");
+    parts.push(
+      mode === "per_night"
+        ? isZh ? "含税每晚" : "Tax incl./night"
+        : isZh ? "含税总价" : "All-in total"
+    );
   } else if (w.category === "flight") {
     const adults = typeof extra.adults === "number" ? extra.adults : 1;
     const children = typeof extra.children === "number" ? extra.children : 0;
     const infants = typeof extra.infants === "number" ? extra.infants : 0;
     if (adults > 1 || children > 0 || infants > 0) {
-      parts.push(`${adults}成人${children ? `${children}童` : ""}${infants ? `${infants}婴` : ""}`);
+      parts.push(
+        isZh
+          ? `${adults}成人${children ? `${children}童` : ""}${infants ? `${infants}婴` : ""}`
+          : `${adults}A${children ? ` ${children}C` : ""}${infants ? ` ${infants}I` : ""}`
+      );
     }
-    const seatMap: Record<string, string> = {
-      premium_economy: "超经",
-      business: "商务舱",
-      first: "头等舱",
+    const seatMap: Record<string, [string, string]> = {
+      premium_economy: ["Prem. Econ", "超经"],
+      business: ["Business", "商务舱"],
+      first: ["First", "头等舱"],
     };
-    const seatLabel = seatMap[String(extra.seat || "").toLowerCase()];
-    if (seatLabel) parts.push(seatLabel);
-    if (extra.max_stops === 0 || extra.non_stop === true) parts.push("直飞");
-    else if (typeof extra.max_stops === "number") parts.push(`≤${extra.max_stops}转`);
+    const seatPair = seatMap[String(extra.seat || "").toLowerCase()];
+    if (seatPair) parts.push(isZh ? seatPair[1] : seatPair[0]);
+    if (extra.max_stops === 0 || extra.non_stop === true) parts.push(isZh ? "直飞" : "Nonstop");
+    else if (typeof extra.max_stops === "number") parts.push(isZh ? `≤${extra.max_stops}转` : `≤${extra.max_stops} stop`);
     if (typeof extra.checked_bags === "number" && extra.checked_bags > 0) {
-      parts.push(`含${extra.checked_bags}托运`);
+      parts.push(isZh ? `含${extra.checked_bags}托运` : `${extra.checked_bags} checked bag`);
     } else if (typeof extra.carry_on_bags === "number" && extra.carry_on_bags > 0) {
-      parts.push("含登机箱");
+      parts.push(isZh ? "含登机箱" : "Carry-on incl.");
     }
-    if (extra.exclude_basic_economy !== false) parts.push("排除基础经济舱");
+    if (extra.exclude_basic_economy !== false) parts.push(isZh ? "排除基础经济舱" : "No Basic Econ");
     if (typeof extra.departure_time_window === "string" && extra.departure_time_window.trim()) {
-      parts.push(`起飞${extra.departure_time_window.trim()}`);
+      parts.push(`${isZh ? "起飞" : "Dep "}${extra.departure_time_window.trim()}`);
     }
-    parts.push("含税总价");
+    parts.push(isZh ? "含税总价" : "All-in total");
   }
 
   if (typeof extra.active_until === "string" && extra.active_until.trim()) {
-    parts.push(`监控至 ${extra.active_until.trim()}`);
+    parts.push(`${isZh ? "监控至" : "Until"} ${extra.active_until.trim()}`);
   }
   return parts.join(" · ");
 }
@@ -154,6 +171,8 @@ export default function PriceRadarPanel({
   isOffline = false,
   onRefresh,
 }: Props) {
+  const lang = useAppLang();
+  const t = (en: string, zh: string) => tr(lang, en, zh);
   const readOnlyRadar = isSnapshotMode || isOffline;
   const [catFilter, setCatFilter] = useState<string>("all");
   const [dayFilter, setDayFilter] = useState<string>("all");
@@ -184,9 +203,9 @@ export default function PriceRadarPanel({
     room_or_cabin: "",
     target_url: "",
     selector_hint: "",
-    watch_keyword: "满席,Sold Out,售罄",
+    watch_keyword: "Sold Out,Fully Booked,满席,售罄",
     trigger_when: "disappears" as "appears" | "disappears" | "changed",
-    currency: "CNY",
+    currency: lang === "zh" ? "CNY" : "USD",
     target_price: "",
     drop_percent_threshold: 12,
     bug_deal_percent_threshold: 35,
@@ -225,7 +244,7 @@ export default function PriceRadarPanel({
       );
       await onRefresh();
     } catch (err) {
-      setCheckFeedback(`⚠️ 查价失败：${(err as Error).message}`);
+      setCheckFeedback(`⚠️ ${t("Check failed", "查价失败")}: ${(err as Error).message}`);
     } finally {
       setCheckingId(null);
     }
@@ -263,7 +282,7 @@ export default function PriceRadarPanel({
       setCheckFeedback(null);
       await onRefresh();
     } catch (err) {
-      setCheckFeedback(`⚠️ 新建监控失败：${(err as Error).message}`);
+      setCheckFeedback(`⚠️ ${t("Failed to create watch", "新建监控失败")}: ${(err as Error).message}`);
     }
   };
 
@@ -289,17 +308,17 @@ export default function PriceRadarPanel({
         watch_keyword: sourceDraft.watch_keyword,
       });
       setEditingSourceId(null);
-      setCheckFeedback("✅ 已更新数据源与目标链接");
+      setCheckFeedback(t("✅ Source & target URL updated", "✅ 已更新数据源与目标链接"));
       await onRefresh();
     } catch (err) {
-      setCheckFeedback(`⚠️ 更新数据源失败：${(err as Error).message}`);
+      setCheckFeedback(`⚠️ ${t("Failed to update source", "更新数据源失败")}: ${(err as Error).message}`);
     }
   };
 
   const renderDetailBody = (w: PriceWatch, compact: boolean) => {
     const isAvail = w.watch_mode === "availability";
     const directUrl = w.booking_url || w.last_platform_url || w.lowest_platform_url || w.target_url;
-    const platLabel = w.last_platform || w.lowest_platform || "目标页面";
+    const platLabel = w.last_platform || w.lowest_platform || t("Target page", "目标页面");
     const platformQuotes: PlatformQuote[] =
       Array.isArray(w.platform_quotes) && w.platform_quotes.length > 0
         ? w.platform_quotes
@@ -325,14 +344,15 @@ export default function PriceRadarPanel({
               <h3 className="text-base font-bold text-[#2C2621]">{w.name}</h3>
               <p className="mt-0.5 text-xs text-[#786D62]">
                 {isAvail
-                  ? `预约放位监控 · ${
-                      w.trigger_when === "appears"
-                        ? `出现「${w.watch_keyword}」提醒`
-                        : w.trigger_when === "disappears"
-                        ? `「${w.watch_keyword}」消失时提醒`
-                        : "区域文本变动提醒"
-                    }`
-                  : "节点显示当次最低价平台 · 小变动交由 Agent 提示，大降价/跌破目标价直推"}
+                  ? w.trigger_when === "appears"
+                    ? t(`Slot watch · Alert when "${w.watch_keyword}" appears`, `预约放位监控 · 出现「${w.watch_keyword}」提醒`)
+                    : w.trigger_when === "disappears"
+                      ? t(`Slot watch · Alert when "${w.watch_keyword}" disappears`, `预约放位监控 · 「${w.watch_keyword}」消失时提醒`)
+                      : t("Slot watch · Alert on text change", "预约放位监控 · 区域文本变动提醒")
+                  : t(
+                      "Points show the lowest platform per check · Minor changes surface in Agent chat; major drops push immediately",
+                      "节点显示当次最低价平台 · 小变动交由 Agent 提示，大降价/跌破目标价直推"
+                    )}
               </p>
             </div>
           )}
@@ -345,7 +365,7 @@ export default function PriceRadarPanel({
                 className="inline-flex items-center gap-1 rounded-xl border border-[#E8DFD1] bg-[#FBF8F3] px-3 py-1.5 text-xs font-semibold text-[#5C4D40] hover:bg-[#F3ECE1] cursor-pointer"
               >
                 <Settings2 className="h-3.5 w-3.5" />
-                数据源
+                {t("Source", "数据源")}
               </button>
             )}
             {isSafeHttpUrl(directUrl) && (
@@ -359,7 +379,7 @@ export default function PriceRadarPanel({
                     : "bg-[#C96A3B] hover:bg-[#B2562A]"
                 }`}
               >
-                {isAvail ? "前往预约页" : `打开最低价（${platLabel}）`}
+                {isAvail ? t("Open Booking Page", "前往预约页") : t(`Book Lowest (${platLabel})`, `打开最低价（${platLabel}）`)}
                 <ExternalLink className="h-3.5 w-3.5" />
               </a>
             )}
@@ -368,7 +388,7 @@ export default function PriceRadarPanel({
 
         {w.last_error && (
           <div className="rounded-xl border border-[#F0D9B5] bg-[#FDF7EB] px-3 py-2 text-xs text-[#8A5212]">
-            ⚠️ 上次查价提示：{w.last_error}
+            ⚠️ {t("Last check note: ", "上次查价提示：")}{w.last_error}
           </div>
         )}
 
@@ -384,14 +404,14 @@ export default function PriceRadarPanel({
             >
               {providers.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.is_custom ? "[自定义] " : ""}
+                  {p.is_custom ? t("[Custom] ", "[自定义] ") : ""}
                   {p.name}
                 </option>
               ))}
             </select>
             {isAvail ? (
               <input
-                placeholder="监测关键词（逗号分隔）"
+                placeholder={t("Keywords (comma-separated)", "监测关键词（逗号分隔）")}
                 value={sourceDraft.watch_keyword}
                 onChange={(e) => setSourceDraft({ ...sourceDraft, watch_keyword: e.target.value })}
                 className="rounded-lg border border-[#DFD4C5] bg-white px-2.5 py-1.5"
@@ -399,20 +419,20 @@ export default function PriceRadarPanel({
             ) : (
               <input
                 type="number"
-                placeholder="目标心理价（可选）"
+                placeholder={t("Target price (optional)", "目标心理价（可选）")}
                 value={sourceDraft.target_price}
                 onChange={(e) => setSourceDraft({ ...sourceDraft, target_price: e.target.value })}
                 className="rounded-lg border border-[#DFD4C5] bg-white px-2.5 py-1.5"
               />
             )}
             <input
-              placeholder="目标网页链接 URL"
+              placeholder={t("Target web URL", "目标网页链接 URL")}
               value={sourceDraft.target_url}
               onChange={(e) => setSourceDraft({ ...sourceDraft, target_url: e.target.value })}
               className="sm:col-span-2 rounded-lg border border-[#DFD4C5] bg-white px-2.5 py-1.5"
             />
             <input
-              placeholder="CSS 选择器或 regex:正则（可选）"
+              placeholder={t("CSS selector or regex:... (optional)", "CSS 选择器或 regex:正则（可选）")}
               value={sourceDraft.selector_hint}
               onChange={(e) => setSourceDraft({ ...sourceDraft, selector_hint: e.target.value })}
               className="rounded-lg border border-[#DFD4C5] bg-white px-2.5 py-1.5"
@@ -423,13 +443,13 @@ export default function PriceRadarPanel({
                 onClick={() => setEditingSourceId(null)}
                 className="rounded-lg border border-[#DFD4C5] bg-white px-3 py-1.5 text-[#6B5F54] cursor-pointer"
               >
-                取消
+                {t("Cancel", "取消")}
               </button>
               <button
                 type="submit"
                 className="rounded-lg bg-[#2F6F5E] px-3.5 py-1.5 font-semibold text-white cursor-pointer"
               >
-                保存
+                {t("Save", "保存")}
               </button>
             </div>
           </form>
@@ -445,10 +465,12 @@ export default function PriceRadarPanel({
               }`}
             >
               <div className="font-bold text-sm">
-                {w.is_available ? "🎉 检测到可预约放位" : "⏳ 暂未放位，后台持续盯守中"}
+                {w.is_available
+                  ? t("🎉 Availability Detected", "🎉 检测到可预约放位")
+                  : t("⏳ No slots yet—watching in background", "⏳ 暂未放位，后台持续盯守中")}
               </div>
               <p className="mt-1 opacity-90">
-                {w.last_state_text || "点击「立即巡检」获取实时页面状态。"}
+                {w.last_state_text || t("Click Check Now to fetch live page status.", "点击「立即巡检」获取实时页面状态。")}
               </p>
             </div>
 
@@ -475,21 +497,23 @@ export default function PriceRadarPanel({
             <PriceLineChart key={`${w.id}-${compact ? "m" : "d"}`} watch={w} compact={compact} />
             {platformQuotes.length > 0 && (
               <div className="border-t border-[#F4EFE6] pt-2.5 space-y-1.5">
-                <div className="text-[11px] font-medium text-[#8E8071]">当次各平台比价（点击直达）</div>
+                <div className="text-[11px] font-medium text-[#8E8071]">
+                  {t("Latest Cross-Platform Quotes (Click to Book)", "当次各平台比价（点击直达）")}
+                </div>
                 <div className="flex flex-wrap items-center gap-1.5">
                   {platformQuotes.map((q, idx) => {
                     const st = PLATFORM_STYLE[q.platform_code] || PLATFORM_STYLE.official;
                     const isOk = q.status === "ok" && q.price !== null;
                     const statusLabel =
                       q.status === "login_required"
-                        ? "需登录看价"
+                        ? t("Login req.", "需登录看价")
                         : q.status === "sold_out"
-                        ? "条件售罄"
+                        ? t("Sold out", "条件售罄")
                         : q.status === "verification_required"
-                        ? "需验证"
+                        ? t("Verify req.", "需验证")
                         : q.status === "unavailable"
-                        ? "暂不可直连"
-                        : "未出价";
+                        ? t("Unavailable", "暂不可直连")
+                        : t("No quote", "未出价");
                     const pillClass = isOk
                       ? q.is_lowest
                         ? "border-[#BCE0D4] bg-[#ECF6F2] text-[#235648]"
@@ -516,7 +540,7 @@ export default function PriceRadarPanel({
                         )}
                         {isOk && q.is_lowest && (
                           <span className="rounded bg-[#2F6F5E] px-1 py-0.2 text-[9px] font-bold text-white">
-                            最低
+                            {t("Best", "最低")}
                           </span>
                         )}
                       </>
@@ -549,7 +573,7 @@ export default function PriceRadarPanel({
             )}
             {curvePlatforms.length > 0 && (
               <div className="flex flex-wrap items-center gap-3 border-t border-[#F4EFE6] pt-2.5 text-[11px] text-[#6B5F54]">
-                <span className="text-[#A89B8D]">节点平台：</span>
+                <span className="text-[#A89B8D]">{t("Sources:", "节点平台：")}</span>
                 {curvePlatforms.map(([code, label]) => {
                   const st = PLATFORM_STYLE[code] || PLATFORM_STYLE.official;
                   return (
@@ -580,12 +604,12 @@ export default function PriceRadarPanel({
           <div className="flex flex-wrap items-center gap-1.5">
             {(
               [
-                { id: "all", label: `全部 (${watches.length})` },
-                { id: "hotel", label: "酒店" },
-                { id: "flight", label: "机票" },
-                { id: "train", label: "火车票" },
-                { id: "ticket", label: "门票" },
-                { id: "availability", label: "订餐/放位" },
+                { id: "all", label: t(`All (${watches.length})`, `全部 (${watches.length})`) },
+                { id: "hotel", label: t("Hotels", "酒店") },
+                { id: "flight", label: t("Flights", "机票") },
+                { id: "train", label: t("Trains", "火车票") },
+                { id: "ticket", label: t("Tickets", "门票") },
+                { id: "availability", label: t("Dining / Slots", "订餐/放位") },
               ] as const
             ).map((cat) => (
               <button
@@ -606,10 +630,10 @@ export default function PriceRadarPanel({
               onChange={(e) => setDayFilter(e.target.value)}
               className="ml-1 rounded-xl border border-[#E8DFD1] bg-[#FBF8F3] px-3 py-1.5 text-xs font-semibold text-[#2C2621] focus:border-[#C96A3B] focus:outline-none cursor-pointer"
             >
-              <option value="all">按天筛选：全部</option>
+              <option value="all">{t("Day: All", "按天筛选：全部")}</option>
               {days.map((d) => (
                 <option key={d.id} value={String(d.day_number)}>
-                  仅看 Day {d.day_number}
+                  {t(`Day ${d.day_number} only`, `仅看 Day ${d.day_number}`)}
                 </option>
               ))}
             </select>
@@ -617,7 +641,7 @@ export default function PriceRadarPanel({
 
           {readOnlyRadar ? (
             <span className="inline-flex items-center gap-1 rounded-xl border border-[#E8DFD1] bg-[#FBF8F3] px-3 py-1.5 text-[11px] font-medium text-[#786D62]">
-              📱 离线快照只读 · 在聊天中让 Agent 刷新/增删监控
+              {t("📱 Offline snapshot (read-only) · Ask your Agent to refresh or edit watches", "📱 离线快照只读 · 在聊天中让 Agent 刷新/增删监控")}
             </span>
           ) : (
             <button
@@ -625,7 +649,7 @@ export default function PriceRadarPanel({
               className="inline-flex items-center gap-1.5 rounded-xl bg-[#C96A3B] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#B2562A] transition cursor-pointer"
             >
               <Plus className="h-3.5 w-3.5" />
-              添加监控
+              {t("Add Watch", "添加监控")}
             </button>
           )}
         </div>
@@ -642,7 +666,7 @@ export default function PriceRadarPanel({
             className="mt-4 space-y-3 rounded-xl border border-[#E8DFD1] bg-[#FBF8F3] p-4"
           >
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-bold text-[#6B5F54]">监控模式：</span>
+              <span className="text-xs font-bold text-[#6B5F54]">{t("Mode:", "监控模式：")}</span>
               <button
                 type="button"
                 onClick={() =>
@@ -654,7 +678,7 @@ export default function PriceRadarPanel({
                     : "border border-[#E8DFD1] bg-white text-[#6B5F54]"
                 }`}
               >
-                价格监控（酒店/机票/车票/门票）
+                {t("Price Monitor (Hotels / Flights / Tickets)", "价格监控（酒店/机票/车票/门票）")}
               </button>
               <button
                 type="button"
@@ -673,7 +697,7 @@ export default function PriceRadarPanel({
                     : "border border-[#E8DFD1] bg-white text-[#6B5F54]"
                 }`}
               >
-                预约/放位监控（餐厅/限量门票）
+                {t("Availability / Slot Drop (Dining / Timed Tickets)", "预约/放位监控（餐厅/限量门票）")}
               </button>
             </div>
 
@@ -682,8 +706,8 @@ export default function PriceRadarPanel({
                 required
                 placeholder={
                   newWatch.watch_mode === "availability"
-                    ? "名称（如 热门餐厅或限量门票预约放位）"
-                    : "标的（如 酒店全名 / 出发机场 -> 到达机场）"
+                    ? t("Name (e.g. Restaurant or timed ticket slot)", "名称（如 热门餐厅或限量门票预约放位）")
+                    : t("Target (e.g. Hotel name / Origin -> Destination)", "标的（如 酒店全名 / 出发机场 -> 到达机场）")
                 }
                 value={newWatch.name}
                 onChange={(e) => setNewWatch({ ...newWatch, name: e.target.value })}
@@ -705,12 +729,12 @@ export default function PriceRadarPanel({
                 }}
                 className="rounded-lg border border-[#DFD4C5] bg-white px-3 py-2 text-xs"
               >
-                <option value="hotel">酒店</option>
-                <option value="flight">机票</option>
-                <option value="train">火车票</option>
-                <option value="ticket">门票</option>
-                <option value="dining">订餐/预约</option>
-                <option value="custom">自定义网页</option>
+                <option value="hotel">{t("Hotel", "酒店")}</option>
+                <option value="flight">{t("Flight", "机票")}</option>
+                <option value="train">{t("Train", "火车票")}</option>
+                <option value="ticket">{t("Ticket", "门票")}</option>
+                <option value="dining">{t("Dining / Slots", "订餐/预约")}</option>
+                <option value="custom">{t("Custom Web Page", "自定义网页")}</option>
               </select>
               <select
                 value={newWatch.day_number}
@@ -719,7 +743,7 @@ export default function PriceRadarPanel({
               >
                 {days.map((d) => (
                   <option key={d.id} value={d.day_number}>
-                    绑定 Day {d.day_number}
+                    {t(`Bind Day ${d.day_number}`, `绑定 Day ${d.day_number}`)}
                   </option>
                 ))}
               </select>
@@ -728,7 +752,7 @@ export default function PriceRadarPanel({
                 <>
                   <input
                     required
-                    placeholder="预约页 / 放票官网链接 URL"
+                    placeholder={t("Booking / ticket drop URL", "预约页 / 放票官网链接 URL")}
                     value={newWatch.target_url}
                     onChange={(e) => setNewWatch({ ...newWatch, target_url: e.target.value })}
                     className="sm:col-span-2 rounded-lg border border-[#DFD4C5] bg-white px-3 py-2 text-xs"
@@ -743,12 +767,12 @@ export default function PriceRadarPanel({
                     }
                     className="rounded-lg border border-[#DFD4C5] bg-white px-3 py-2 text-xs"
                   >
-                    <option value="disappears">满席/售罄词消失时提醒</option>
-                    <option value="appears">出现可预约词时提醒</option>
-                    <option value="changed">监测区域文字变动时提醒</option>
+                    <option value="disappears">{t("Alert when Sold Out keyword disappears", "满席/售罄词消失时提醒")}</option>
+                    <option value="appears">{t("Alert when Available keyword appears", "出现可预约词时提醒")}</option>
+                    <option value="changed">{t("Alert when page section changes", "监测区域文字变动时提醒")}</option>
                   </select>
                   <input
-                    placeholder="关键词（如 满席,Sold Out）"
+                    placeholder={t("Keywords (e.g. Sold Out, Fully Booked)", "关键词（如 满席,Sold Out）")}
                     value={newWatch.watch_keyword}
                     onChange={(e) => setNewWatch({ ...newWatch, watch_keyword: e.target.value })}
                     className="rounded-lg border border-[#DFD4C5] bg-white px-3 py-2 text-xs"
@@ -757,20 +781,20 @@ export default function PriceRadarPanel({
               ) : (
                 <>
                   <input
-                    placeholder="目标网页链接 URL（机票可留空，填机场码即可）"
+                    placeholder={t("Target URL (optional for flights if airport codes are given)", "目标网页链接 URL（机票可留空，填机场码即可）")}
                     value={newWatch.target_url}
                     onChange={(e) => setNewWatch({ ...newWatch, target_url: e.target.value })}
                     className="sm:col-span-2 rounded-lg border border-[#DFD4C5] bg-white px-3 py-2 text-xs"
                   />
                   <input
-                    placeholder="城市/航线（如 PVG -> NRT）"
+                    placeholder={t("City / Route (e.g. JFK -> LHR)", "城市/航线（如 SHA -> SIN）")}
                     value={newWatch.city_or_route}
                     onChange={(e) => setNewWatch({ ...newWatch, city_or_route: e.target.value })}
                     className="rounded-lg border border-[#DFD4C5] bg-white px-3 py-2 text-xs"
                   />
                   <input
                     type="number"
-                    placeholder="目标心理价"
+                    placeholder={t("Target price", "目标心理价")}
                     value={newWatch.target_price}
                     onChange={(e) => setNewWatch({ ...newWatch, target_price: e.target.value })}
                     className="rounded-lg border border-[#DFD4C5] bg-white px-3 py-2 text-xs"
@@ -788,7 +812,7 @@ export default function PriceRadarPanel({
                     className="rounded-lg border border-[#DFD4C5] bg-white px-3 py-2 text-xs"
                   />
                   <input
-                    placeholder="CSS 选择器或 regex:正则（可选）"
+                    placeholder={t("CSS selector or regex:... (optional)", "CSS 选择器或 regex:正则（可选）")}
                     value={newWatch.selector_hint}
                     onChange={(e) => setNewWatch({ ...newWatch, selector_hint: e.target.value })}
                     className="sm:col-span-2 rounded-lg border border-[#DFD4C5] bg-white px-3 py-2 text-xs"
@@ -803,7 +827,7 @@ export default function PriceRadarPanel({
               >
                 {providers.map((p) => (
                   <option key={p.id} value={p.id}>
-                    {p.is_custom ? "[自定义] " : ""}
+                    {p.is_custom ? t("[Custom] ", "[自定义] ") : ""}
                     {p.name}
                   </option>
                 ))}
@@ -811,7 +835,7 @@ export default function PriceRadarPanel({
               <input
                 type="number"
                 min={15}
-                placeholder="检查间隔(分钟)"
+                placeholder={t("Interval (min)", "检查间隔(分钟)")}
                 value={newWatch.interval_minutes}
                 onChange={(e) =>
                   setNewWatch({ ...newWatch, interval_minutes: Number(e.target.value) })
@@ -824,13 +848,13 @@ export default function PriceRadarPanel({
                   onClick={() => setShowAddForm(false)}
                   className="rounded-lg border border-[#DFD4C5] bg-white px-3 py-1.5 text-xs text-[#6B5F54] cursor-pointer"
                 >
-                  取消
+                  {t("Cancel", "取消")}
                 </button>
                 <button
                   type="submit"
                   className="rounded-lg bg-[#C96A3B] px-4 py-1.5 text-xs font-semibold text-white cursor-pointer"
                 >
-                  保存
+                  {t("Save", "保存")}
                 </button>
               </div>
             </div>
@@ -842,13 +866,16 @@ export default function PriceRadarPanel({
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
         <div className="lg:col-span-5 space-y-2.5">
           {filteredWatches.map((w) => {
-            const Icon = CATEGORY_META[w.category]?.icon || Radar;
+            const catMeta = CATEGORY_META[w.category];
+            const Icon = catMeta?.icon || Radar;
+            const catLabel = catMeta ? (lang === "zh" ? catMeta.labelZh : catMeta.labelEn) : w.category;
             const isSelectedDesktop = activeWatch?.id === w.id;
             const isExpandedMobile = expandedMobileId === w.id;
             const isAvailMode = w.watch_mode === "availability";
             const hasBug = !isAvailMode && w.snapshots.some((s) => s.is_anomaly);
             const trend = getPriceTrend(w);
             const platStyle = PLATFORM_STYLE[w.last_platform_code || "official"] || PLATFORM_STYLE.official;
+            const filterSummary = !isAvailMode ? summarizeHiddenFilters(w, lang) : "";
 
             return (
               <div
@@ -871,7 +898,7 @@ export default function PriceRadarPanel({
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="inline-flex items-center gap-1 rounded-md bg-[#F3ECE1] px-2 py-0.5 text-[11px] font-semibold text-[#5C4D40]">
                         <Icon className="h-3 w-3" />
-                        {CATEGORY_META[w.category]?.label || w.category}
+                        {catLabel}
                       </span>
                       {w.day_number && (
                         <span className="rounded-md bg-[#FBF8F3] border border-[#EFE7DB] px-1.5 py-0.5 text-[10px] font-semibold text-[#786D62]">
@@ -881,38 +908,38 @@ export default function PriceRadarPanel({
                       {hasBug && (
                         <span className="inline-flex items-center gap-0.5 rounded-md bg-[#FDF0E9] px-1.5 py-0.5 text-[10px] font-bold text-[#C96A3B]">
                           <Flame className="h-3 w-3" />
-                          曾现大跳水
+                          {t("Big Drop", "曾现大跳水")}
                         </span>
                       )}
                       {w.status === "paused_verification" && (
                         <span className="inline-flex items-center gap-0.5 rounded-md bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
                           <AlertTriangle className="h-3 w-3" />
-                          需验证
+                          {t("Verify Req.", "需验证")}
                         </span>
                       )}
                       {w.status === "sold_out" && (
                         <span className="inline-flex items-center gap-0.5 rounded-md bg-amber-50 border border-amber-200 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
                           <AlertTriangle className="h-3 w-3" />
-                          条件房型暂售罄
+                          {t("Sold Out", "条件房型暂售罄")}
                         </span>
                       )}
                       {w.status === "expired" && (
                         <span className="inline-flex items-center gap-0.5 rounded-md bg-[#F3ECE1] px-1.5 py-0.5 text-[10px] font-semibold text-[#786D62]">
-                          已到期停用
+                          {t("Expired", "已到期停用")}
                         </span>
                       )}
                     </div>
                     <h4 className="mt-1.5 font-bold text-sm text-[#2C2621] truncate">{w.name}</h4>
                     <p className="mt-0.5 text-xs text-[#786D62] truncate">
                       {isAvailMode
-                        ? w.last_state_text || `监测：${w.watch_keyword || "网页变动"}`
-                        : `${w.check_in ? `${w.check_in}${w.check_out ? ` ~ ${w.check_out}` : ""}` : "未定日期"}${
+                        ? w.last_state_text || t(`Watching: ${w.watch_keyword || "page change"}`, `监测：${w.watch_keyword || "网页变动"}`)
+                        : `${w.check_in ? `${w.check_in}${w.check_out ? ` ~ ${w.check_out}` : ""}` : t("Dates flexible", "未定日期")}${
                             w.room_or_cabin ? ` · ${w.room_or_cabin}` : ""
                           }`}
                     </p>
-                    {!isAvailMode && summarizeHiddenFilters(w) && (
+                    {filterSummary && (
                       <p className="mt-0.5 text-[11px] text-[#8E8071] truncate">
-                        {summarizeHiddenFilters(w)}
+                        {filterSummary}
                       </p>
                     )}
                   </div>
@@ -930,12 +957,12 @@ export default function PriceRadarPanel({
                         {w.is_available ? (
                           <>
                             <CheckCircle2 className="h-3.5 w-3.5" />
-                            已放位
+                            {t("Available", "已放位")}
                           </>
                         ) : (
                           <>
                             <Clock className="h-3.5 w-3.5" />
-                            盯守中
+                            {t("Watching", "盯守中")}
                           </>
                         )}
                       </span>
@@ -944,7 +971,7 @@ export default function PriceRadarPanel({
                         <div className="flex items-baseline justify-end gap-1.5 tabular-nums">
                           {trend && trend.direction === "down" && (
                             <span
-                              title={`较上次下降 ${Math.abs(trend.diff).toLocaleString()} ${w.currency}`}
+                              title={t(`Down ${Math.abs(trend.diff).toLocaleString()} ${w.currency} vs previous`, `较上次下降 ${Math.abs(trend.diff).toLocaleString()} ${w.currency}`)}
                               className="inline-flex items-center gap-0.5 rounded-full bg-[#EBF5F0] px-1.5 py-0.5 text-[10px] font-bold text-[#2F6F5E]"
                             >
                               <TrendingDown className="h-3 w-3 stroke-[2.2]" />
@@ -953,7 +980,7 @@ export default function PriceRadarPanel({
                           )}
                           {trend && trend.direction === "up" && (
                             <span
-                              title={`较上次上涨 ${Math.abs(trend.diff).toLocaleString()} ${w.currency}`}
+                              title={t(`Up ${Math.abs(trend.diff).toLocaleString()} ${w.currency} vs previous`, `较上次上涨 ${Math.abs(trend.diff).toLocaleString()} ${w.currency}`)}
                               className="inline-flex items-center gap-0.5 rounded-full bg-[#FDEEE9] px-1.5 py-0.5 text-[10px] font-bold text-[#B8543B]"
                             >
                               <TrendingUp className="h-3 w-3 stroke-[2.2]" />
@@ -975,7 +1002,7 @@ export default function PriceRadarPanel({
                             >
                               {platStyle.short}
                             </span>
-                            {w.last_platform} 最低
+                            {t(`${w.last_platform} lowest`, `${w.last_platform} 最低`)}
                           </div>
                         )}
                       </>
@@ -987,9 +1014,9 @@ export default function PriceRadarPanel({
                 <div className="mt-3 flex items-center justify-between border-t border-[#F4EFE6] pt-2.5 text-[11px] text-[#786D62]">
                   <span className="tabular-nums truncate">
                     {isAvailMode
-                      ? `每 ${w.interval_minutes} 分钟巡检`
-                      : `历史最低：${w.lowest_price ? `${w.lowest_price.toLocaleString()} ${w.currency}` : "--"}${
-                          w.target_price ? ` · 目标 ${w.target_price}` : ""
+                      ? t(`Every ${w.interval_minutes} min`, `每 ${w.interval_minutes} 分钟巡检`)
+                      : `${t("All-time low: ", "历史最低：")}${w.lowest_price ? `${w.lowest_price.toLocaleString()} ${w.currency}` : "--"}${
+                          w.target_price ? ` · ${t("Target", "目标")} ${w.target_price}` : ""
                         }`}
                   </span>
                   <div className="flex items-center gap-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
@@ -1004,12 +1031,12 @@ export default function PriceRadarPanel({
                     >
                       {isExpandedMobile ? (
                         <>
-                          收起
+                          {t("Hide", "收起")}
                           <ChevronUp className="h-3 w-3" />
                         </>
                       ) : (
                         <>
-                          {isAvailMode ? "详情" : "曲线"}
+                          {isAvailMode ? t("Details", "详情") : t("Chart", "曲线")}
                           <ChevronDown className="h-3 w-3" />
                         </>
                       )}
@@ -1023,7 +1050,11 @@ export default function PriceRadarPanel({
                           className="inline-flex items-center gap-1 rounded-lg bg-[#FBF8F3] border border-[#E8DFD1] px-2 py-1 font-semibold text-[#2C2621] hover:bg-[#F3ECE1] cursor-pointer disabled:opacity-50"
                         >
                           <RefreshCw className={`h-3 w-3 ${checkingId === w.id ? "animate-spin" : ""}`} />
-                          {checkingId === w.id ? "查询中" : isAvailMode ? "立即巡检" : "立即查价"}
+                          {checkingId === w.id
+                            ? t("Checking", "查询中")
+                            : isAvailMode
+                              ? t("Check Slot", "立即巡检")
+                              : t("Check Now", "立即查价")}
                         </button>
 
                         <button
@@ -1034,11 +1065,11 @@ export default function PriceRadarPanel({
                               if (expandedMobileId === w.id) setExpandedMobileId(null);
                               await onRefresh();
                             } catch (err) {
-                              setCheckFeedback(`⚠️ 删除监控失败：${(err as Error).message}`);
+                              setCheckFeedback(`⚠️ ${t("Delete failed", "删除监控失败")}: ${(err as Error).message}`);
                             }
                           }}
                           className="p-0.5 text-[#C7B9A8] hover:text-[#C96A3B] cursor-pointer"
-                          title="删除监控"
+                          title={t("Delete watch", "删除监控")}
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
@@ -1059,7 +1090,10 @@ export default function PriceRadarPanel({
 
           {filteredWatches.length === 0 && (
             <div className="rounded-2xl border border-dashed border-[#DFD4C5] bg-white p-8 text-center text-xs text-[#786D62]">
-              暂无监控项。让你的 Personal Agent 按攻略添加真实机票、酒店或放位监控，或点击右上角手动添加。
+              {t(
+                "No watches yet. Ask your Personal Agent to track hotels, flights, or slot drops, or add one manually above.",
+                "暂无监控项。让你的 Personal Agent 按攻略添加真实机票、酒店或放位监控，或点击右上角手动添加。"
+              )}
             </div>
           )}
         </div>
@@ -1075,7 +1109,10 @@ export default function PriceRadarPanel({
             </div>
           ) : (
             <div className="rounded-2xl border border-dashed border-[#DFD4C5] bg-white p-12 text-center text-sm text-[#786D62]">
-              选择左侧监控项，或让你的 Personal Agent 录入机票、酒店与预约监控。
+              {t(
+                "Select a watch on the left, or ask your Personal Agent to add hotel, flight, or slot alerts.",
+                "选择左侧监控项，或让你的 Personal Agent 录入机票、酒店与预约监控。"
+              )}
             </div>
           )}
         </div>

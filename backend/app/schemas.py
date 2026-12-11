@@ -56,13 +56,13 @@ class TripBase(BaseModel):
     destination: str = ""
     start_date: str | None = None
     end_date: str | None = None
-    base_currency: str = "CNY"
+    base_currency: str = "USD"
     local_currency: str | None = None
     total_budget: float = Field(default=0.0, ge=0, allow_inf_nan=False)
     summary_md: str = ""
     map_provider: str = "google"
     map_url: str | None = None
-    members: list[str] = Field(default_factory=lambda: ["我"])
+    members: list[str] = Field(default_factory=lambda: ["Me"])
 
     @field_validator("total_budget", mode="before")
     @classmethod
@@ -71,7 +71,8 @@ class TripBase(BaseModel):
 
 
 class TripCreate(TripBase):
-    pass
+    base_currency: str | None = None
+    members: list[str] | None = None
 
 
 class TripUpdate(BaseModel):

@@ -20,12 +20,13 @@ import {
   PendingDayEdit,
   removePendingDayEdit,
 } from "@/lib/offlineQueue";
+import { tr, useAppLang } from "@/lib/i18n";
 
 const TiptapDayEditor = dynamic(() => import("@/components/TiptapDayEditor"), {
   ssr: false,
   loading: () => (
     <div className="rounded-xl border border-dashed border-[#E8DFD1] bg-[#FBF8F3] py-8 text-center text-xs text-[#8C7E70]">
-      正在加载富文本编辑器…
+      Loading editor…
     </div>
   ),
 });
@@ -252,6 +253,8 @@ export default function ItineraryView({
   onPendingQueueChange,
   onAuthExpired,
 }: Props) {
+  const lang = useAppLang();
+  const t = (en: string, zh: string) => tr(lang, en, zh);
   const queueScope = isSnapshotMode
     ? ({ originScope: "snapshot", snapshotKey: snapshotKey || `snap_${tripId}` } as const)
     : ({ originScope: "server" } as const);
@@ -379,7 +382,7 @@ export default function ItineraryView({
           setDraftIssue(null);
           setSaveState("queued");
         } else {
-          setSaveError((err as Error).message || "保存失败，内容已暂存本地");
+          setSaveError((err as Error).message || t("Save failed; draft kept locally", "保存失败，内容已暂存本地"));
           setDraftIssue(getPendingDayEdit(targetTripId, targetDayId, queueScopeRef.current));
           setSaveState("error");
         }
@@ -480,7 +483,7 @@ export default function ItineraryView({
       onPendingQueueChange?.();
       await onRefresh();
     } catch (err) {
-      setSaveError((err as Error).message || "覆盖保存失败");
+      setSaveError((err as Error).message || t("Overwrite save failed", "覆盖保存失败"));
       setSaveState("error");
     } finally {
       setResolvingIssue(false);
@@ -588,8 +591,8 @@ export default function ItineraryView({
     } catch (err) {
       setSaveError(
         isOffline || (typeof navigator !== "undefined" && navigator.onLine === false)
-          ? "离线状态暂不支持切换整天完成状态，请联网后再试"
-          : `状态更新失败：${(err as Error).message}`
+          ? t("Toggling day completion requires a connection.", "离线状态暂不支持切换整天完成状态，请联网后再试")
+          : `${t("Status update failed", "状态更新失败")}: ${(err as Error).message}`
       );
       setSaveState("error");
     }
@@ -615,28 +618,30 @@ export default function ItineraryView({
             <span className="tabular-nums text-xs font-medium text-[#786D62]">{day.date_str}</span>
           )}
           {saveState === "saving" && (
-            <span className="text-[11px] text-[#A89B8D]">自动保存中…</span>
+            <span className="text-[11px] text-[#A89B8D]">{t("Saving…", "自动保存中…")}</span>
           )}
           {saveState === "saved" && (
-            <span className="text-[11px] text-[#2F6F5E]">已自动保存</span>
+            <span className="text-[11px] text-[#2F6F5E]">{t("Saved", "已自动保存")}</span>
           )}
           {saveState === "queued" && (
             <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
               <CloudOff className="h-3 w-3" />
-              {isSnapshotMode ? "已存本地 · 可点上方同步给 Agent" : "已暂存本地 · 联网自动同步"}
+              {isSnapshotMode
+                ? t("Saved locally · Sync to Agent above", "已存本地 · 可点上方同步给 Agent")
+                : t("Queued offline · Auto-syncs when online", "已暂存本地 · 联网自动同步")}
             </span>
           )}
           {saveState === "error" && (
             <span className="inline-flex items-center gap-1.5 rounded-full border border-[#E7C2B0] bg-[#FDF0E9] px-2.5 py-0.5 text-[10px] font-semibold text-[#9A4720]">
               <AlertCircle className="h-3 w-3 shrink-0" />
-              <span>{saveError || "保存失败（已暂存本地）"}</span>
+              <span>{saveError || t("Save failed (kept locally)", "保存失败（已暂存本地）")}</span>
               <button
                 type="button"
                 onClick={handleRetrySave}
                 className="inline-flex items-center gap-0.5 underline hover:text-[#6B2D10] cursor-pointer"
               >
                 <RefreshCw className="h-2.5 w-2.5" />
-                重试
+                {t("Retry", "重试")}
               </button>
             </span>
           )}
@@ -658,12 +663,12 @@ export default function ItineraryView({
             {isEditingBody ? (
               <>
                 <Check className="h-3.5 w-3.5" />
-                完成编辑
+                {t("Done", "完成编辑")}
               </>
             ) : (
               <>
                 <Pencil className="h-3.5 w-3.5 text-[#C96A3B]" />
-                编辑正文
+                {t("Edit", "编辑正文")}
               </>
             )}
           </button>
@@ -679,12 +684,12 @@ export default function ItineraryView({
             {day.is_completed ? (
               <>
                 <RotateCcw className="h-3.5 w-3.5" />
-                恢复进行中
+                {t("Reopen", "恢复进行中")}
               </>
             ) : (
               <>
                 <CheckCircle2 className="h-3.5 w-3.5" />
-                标记已完成
+                {t("Mark Done", "标记已完成")}
               </>
             )}
           </button>
@@ -693,7 +698,7 @@ export default function ItineraryView({
             <button
               onClick={() => onDeleteDay(day)}
               className="inline-flex items-center justify-center rounded-xl border border-[#E8DFD1] bg-white p-1.5 text-[#B0A496] hover:border-[#E7C2B0] hover:bg-[#FDF0E9] hover:text-[#C96A3B] transition cursor-pointer"
-              title="删除这一天"
+              title={t("Delete day", "删除这一天")}
             >
               <Trash2 className="h-3.5 w-3.5" />
             </button>
@@ -705,17 +710,24 @@ export default function ItineraryView({
         <div className="mt-4 rounded-xl border border-[#E7C2B0] bg-[#FDF5EF] p-3.5 text-xs text-[#8C3D18] space-y-2">
           <div className="font-bold">
             {draftIssue.syncStatus === "conflict"
-              ? "⚠️ 检测到版本冲突：你离线期间电脑端或 Agent 也修改了这一天"
-              : "⚠️ 离线草稿未能同步到服务端（已停止自动重试）"}
+              ? t(
+                  "⚠️ Version conflict: this day was also edited on desktop or by your Agent while offline",
+                  "⚠️ 检测到版本冲突：你离线期间电脑端或 Agent 也修改了这一天"
+                )
+              : t(
+                  "⚠️ Offline draft failed to sync (auto-retry paused)",
+                  "⚠️ 离线草稿未能同步到服务端（已停止自动重试）"
+                )}
           </div>
           {draftIssue.lastError && <div className="text-[11px] opacity-90">{draftIssue.lastError}</div>}
           {draftIssue.syncStatus === "conflict" && draftIssue.serverConflict && (
             <div className="rounded-lg border border-[#E8DFD1] bg-white/80 p-2.5 text-[11px] text-[#5C4D40]">
               <div className="font-semibold text-[#2C2621]">
-                服务端最新版标题：{draftIssue.serverConflict.title}
+                {t("Server latest title: ", "服务端最新版标题：")}
+                {draftIssue.serverConflict.title}
               </div>
               <div className="mt-1 line-clamp-3 whitespace-pre-wrap opacity-85">
-                {draftIssue.serverConflict.content_md || "（无正文）"}
+                {draftIssue.serverConflict.content_md || t("(Empty)", "（无正文）")}
               </div>
             </div>
           )}
@@ -728,7 +740,9 @@ export default function ItineraryView({
               }
               className="rounded-lg bg-[#C96A3B] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#B2562A] disabled:opacity-50 cursor-pointer"
             >
-              {draftIssue.syncStatus === "conflict" ? "保留本机修改（覆盖服务端）" : "重试保存"}
+              {draftIssue.syncStatus === "conflict"
+                ? t("Keep local edit (overwrite server)", "保留本机修改（覆盖服务端）")
+                : t("Retry save", "重试保存")}
             </button>
             <button
               type="button"
@@ -736,7 +750,9 @@ export default function ItineraryView({
               onClick={handleDiscardLocalDraft}
               className="rounded-lg border border-[#DFD3C3] bg-white px-3 py-1.5 text-[11px] font-semibold text-[#5C4D40] hover:bg-[#F3ECE1] disabled:opacity-50 cursor-pointer"
             >
-              {draftIssue.syncStatus === "conflict" ? "放弃本地草稿（使用服务端最新版）" : "放弃此条草稿"}
+              {draftIssue.syncStatus === "conflict"
+                ? t("Discard local draft (use server)", "放弃本地草稿（使用服务端最新版）")
+                : t("Discard draft", "放弃此条草稿")}
             </button>
           </div>
         </div>
@@ -752,11 +768,11 @@ export default function ItineraryView({
           setTitle(v);
           scheduleAutoSave({ title: v });
         }}
-        placeholder="输入当天行程标题…"
+        placeholder={t("Enter day title…", "输入当天行程标题…")}
         className="mt-5 mb-4 w-full resize-none overflow-hidden bg-transparent text-xl sm:text-2xl font-bold leading-snug tracking-tight text-[#2C2621] placeholder:text-[#C7B9A8] focus:outline-none"
       />
 
-      {/* Default: Ultra-light zero-Tiptap interactive Markdown reader; click "编辑正文" to lazy-load Tiptap */}
+      {/* Default: Ultra-light zero-Tiptap interactive Markdown reader; click Edit to lazy-load Tiptap */}
       {isEditingBody ? (
         <TiptapDayEditor
           dayId={day.id}
@@ -774,7 +790,10 @@ export default function ItineraryView({
               onClick={() => setIsEditingBody(true)}
               className="w-full rounded-xl border border-dashed border-[#E8DFD1] bg-[#FDFBF7] py-10 text-center text-sm text-[#A89B8D] hover:border-[#C96A3B]/50 hover:text-[#6B5F54] transition cursor-pointer"
             >
-              这是一张白纸：让你的 Personal Agent 写入行程，或者点击这里开始编辑…
+              {t(
+                "Blank page: ask your Personal Agent to write your itinerary, or click here to start editing…",
+                "这是一张白纸：让你的 Personal Agent 写入行程，或者点击这里开始编辑…"
+              )}
             </button>
           ) : (
             <div className="ProseMirror space-y-2.5">

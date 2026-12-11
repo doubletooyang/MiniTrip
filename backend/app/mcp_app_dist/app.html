@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -10,49 +10,49 @@
   <div id="app" class="mt-shell">
     <div class="mt-loading">
       <div class="mt-spinner"></div>
-      <div class="mt-loading-text">正在加载 MiniTrip 工作台…</div>
+      <div class="mt-loading-text">Loading MiniTrip workspace…</div>
     </div>
   </div>
-  <script>"use strict";(()=>{function O(n){let e=n==="dark"?"dark":"light";document.documentElement.setAttribute("data-theme",e),document.documentElement.style.colorScheme=e}function V(n){let e=document.documentElement.style;for(let[t,i]of Object.entries(n))typeof t=="string"&&t.startsWith("--")&&typeof i=="string"&&i.trim()&&e.setProperty(t,i)}var B=class{constructor(e,t={}){this.nextId=1;this.pending=new Map;this.resizeObserver=null;this.lastReportedW=0;this.lastReportedH=0;this.listening=!1;this.handleMessage=e=>{if(e.source!==window.parent)return;let t=e.data;if(!t||typeof t!="object"||t.jsonrpc!=="2.0")return;if("id"in t&&!("method"in t)){let c=t,r=Number(c.id),o=this.pending.get(r);if(!o)return;this.pending.delete(r),window.clearTimeout(o.timer),c.error?o.reject(new Error(c.error.message||`JSON-RPC error ${c.error.code}`)):o.resolve(c.result);return}let i=String(t.method||""),s=t.params||{},a="id"in t&&t.id!==void 0;if(i==="ui/notifications/tool-input"){this.ontoolinput?.(s);return}if(i==="ui/notifications/tool-result"){this.ontoolresult?.(s);return}if(i==="ui/notifications/host-context-changed"){let c=s;this.hostContext={...this.hostContext||{},...c},this.onhostcontextchanged?.(this.hostContext);return}if(i==="ui/resource-teardown"){this.resizeObserver?.disconnect(),this.resizeObserver=null,a&&window.parent.postMessage({jsonrpc:"2.0",id:t.id,result:{}},"*");return}if(a&&i==="ping"){window.parent.postMessage({jsonrpc:"2.0",id:t.id,result:{}},"*");return}a&&window.parent.postMessage({jsonrpc:"2.0",id:t.id,error:{code:-32601,message:`Method not found: ${i}`}},"*")};this.appInfo=e,this.appCapabilities=t}getHostCapabilities(){return this.hostCapabilities}getHostContext(){return this.hostContext}ensureListener(){this.listening||(this.listening=!0,window.addEventListener("message",this.handleMessage))}sendNotification(e,t={}){window.parent.postMessage({jsonrpc:"2.0",method:e,params:t},"*")}sendRequest(e,t,i=3e4){this.ensureListener();let s=this.nextId++;return new Promise((a,c)=>{let r=window.setTimeout(()=>{this.pending.delete(s),c(new Error(`MCP Host request timed out (${e})`))},i);this.pending.set(s,{resolve:o=>a(o),reject:c,timer:r}),window.parent.postMessage({jsonrpc:"2.0",id:s,method:e,params:t},"*")})}startAutoResize(){if(typeof ResizeObserver>"u"||this.resizeObserver)return;let e=0,t=()=>{e=0;let i=document.documentElement,s=Math.ceil(i.scrollWidth||i.clientWidth||0),a=Math.ceil(document.body?.scrollHeight||i.scrollHeight||0);s>0&&a>0&&(Math.abs(s-this.lastReportedW)>=2||Math.abs(a-this.lastReportedH)>=2)&&(this.lastReportedW=s,this.lastReportedH=a,this.sendNotification("ui/notifications/size-changed",{width:s,height:a}))};this.resizeObserver=new ResizeObserver(()=>{e||(e=window.requestAnimationFrame(t))}),this.resizeObserver.observe(document.documentElement),document.body&&this.resizeObserver.observe(document.body),t()}async connect(){this.ensureListener();let e=await this.sendRequest("ui/initialize",{protocolVersion:"2026-01-26",appInfo:this.appInfo,appCapabilities:this.appCapabilities},1e4);this.hostCapabilities=e?.hostCapabilities,this.hostContext=e?.hostContext,this.sendNotification("ui/notifications/initialized",{}),this.startAutoResize()}callServerTool(e){return this.sendRequest("tools/call",{name:e.name,arguments:e.arguments||{}},45e3)}openLink(e){return this.sendRequest("ui/open-link",{url:e.url},1e4)}requestDisplayMode(e){return this.sendRequest("ui/request-display-mode",{mode:e.mode},1e4)}sendMessage(e){return this.sendRequest("ui/message",e,15e3)}};var H=document.getElementById("app"),d=null,C="itinerary",P=null,U=null,z=null,J=null,D=null,b,N="inline",Q=[],v=!1,x=document.createElement("div");x.id="mt-toast-host";x.setAttribute("aria-live","polite");x.style.position="fixed";x.style.left="50%";x.style.bottom="14px";x.style.transform="translateX(-50%)";x.style.zIndex="9999";x.style.pointerEvents="none";document.body.appendChild(x);var y=new B({name:"MiniTrip",version:"0.6.1"},{availableDisplayModes:["inline","fullscreen"]});function q(n){if(typeof n!="string"||!n.trim())return!1;try{let e=new URL(n.trim());return e.protocol==="http:"||e.protocol==="https:"}catch{return!1}}function l(n){return String(n??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;")}function $(n){if(n==null||Number.isNaN(Number(n)))return"\u2014";let e=Number(n);return Number.isInteger(e)?e.toLocaleString("zh-CN"):e.toLocaleString("zh-CN",{minimumFractionDigits:0,maximumFractionDigits:2})}function m(n){x.innerHTML="";let e=document.createElement("div");e.className="mt-toast";let t=document.createElement("span");t.textContent=n,e.appendChild(t),x.appendChild(e),D!==null&&window.clearTimeout(D),D=window.setTimeout(()=>{x.innerHTML="",D=null},3200)}function Y(n){if(!n)return;let e=!1;if(n.theme&&O(n.theme),n.styles?.variables&&V(n.styles.variables),n.displayMode&&n.displayMode!==N&&(N=n.displayMode,e=!0),Array.isArray(n.availableDisplayModes)&&(Q=n.availableDisplayModes,e=!0),n.safeAreaInsets){let t=document.documentElement.style;t.setProperty("--mt-safe-top",`${Math.max(0,n.safeAreaInsets.top||0)}px`),t.setProperty("--mt-safe-right",`${Math.max(0,n.safeAreaInsets.right||0)}px`),t.setProperty("--mt-safe-bottom",`${Math.max(0,n.safeAreaInsets.bottom||0)}px`),t.setProperty("--mt-safe-left",`${Math.max(0,n.safeAreaInsets.left||0)}px`)}e&&d&&k()}function X(n){return n==="monitor"||n==="radar"?"monitor":n==="ledger"||n==="budget"?"ledger":"itinerary"}function F(n){let e=d?.bricks?.bricks?.[n];return e?e.enabled!==!1:!0}function w(n,e=!1){d=n,!e&&n.view&&(C=X(n.view));let t=n.active_trip?.days||[];t.length>0?P!==null&&t.some(s=>s.id===P)||(P=(t.find(a=>!a.is_completed)||t[0]).id):P=null,k()}function Z(n){if(!n||!n.trim())return"";let e=n.split(/\r?\n/),t=[],i=!1,s=()=>{i&&(t.push("</ul>"),i=!1)},a=c=>l(c).replace(/\*\*(.+?)\*\*/g,"<strong>$1</strong>").replace(/`([^`]+)`/g,"<code>$1</code>");for(let c of e){let r=c.trim();if(!r){s();continue}if(/^[-*]\s+\[[ xX]\]\s+/.test(r)){s();continue}let o=r.match(/^#{1,4}\s+(.+)$/);if(o){s(),t.push(`<h4>${a(o[1])}</h4>`);continue}let g=r.match(/^[-*•]\s+(.+)$/);if(g){i||(t.push("<ul>"),i=!0),t.push(`<li>${a(g[1])}</li>`);continue}s(),t.push(`<p>${a(r)}</p>`)}return s(),t.join("")}function G(n){let e=(n.points||[]).filter(f=>typeof f.p=="number"&&Number.isFinite(f.p));if(e.length<2)return"";let t=e.map(f=>f.p);n.target_price&&n.target_price>0&&t.push(n.target_price);let i=Math.min(...t),s=Math.max(...t),a=Math.max(s-i,s*.05,1),c=i-a*.12,r=s+a*.12,o=280,g=54,p=f=>e.length===1?o/2:6+f/(e.length-1)*(o-12),M=f=>g-6-(f-c)/(r-c)*(g-12),I=`M ${e.map((f,j)=>`${p(j).toFixed(1)},${M(f.p).toFixed(1)}`).join(" L ")}`,L=`${I} L ${p(e.length-1).toFixed(1)},${g-3} L ${p(0).toFixed(1)},${g-3} Z`,A="";if(n.target_price&&n.target_price>0){let f=M(n.target_price).toFixed(1);A=`<line x1="4" y1="${f}" x2="${o-4}" y2="${f}" stroke="#C96A3B" stroke-width="1.2" stroke-dasharray="4 3" opacity="0.85" />`}let R=e[e.length-1],_=p(e.length-1).toFixed(1),S=M(R.p).toFixed(1),u=n.trend_dir==="up"?"#B84A39":"#2F6F5E",h=n.trend_dir==="up"?"rgba(184,74,57,0.12)":"rgba(47,111,94,0.14)";return`
+  <script>"use strict";(()=>{function J(n){let e=n==="dark"?"dark":"light";document.documentElement.setAttribute("data-theme",e),document.documentElement.style.colorScheme=e}function Q(n){let e=document.documentElement.style;for(let[t,i]of Object.entries(n))typeof t=="string"&&t.startsWith("--")&&typeof i=="string"&&i.trim()&&e.setProperty(t,i)}var j=class{constructor(e,t={}){this.nextId=1;this.pending=new Map;this.resizeObserver=null;this.lastReportedW=0;this.lastReportedH=0;this.listening=!1;this.handleMessage=e=>{if(e.source!==window.parent)return;let t=e.data;if(!t||typeof t!="object"||t.jsonrpc!=="2.0")return;if("id"in t&&!("method"in t)){let p=t,a=Number(p.id),c=this.pending.get(a);if(!c)return;this.pending.delete(a),window.clearTimeout(c.timer),p.error?c.reject(new Error(p.error.message||`JSON-RPC error ${p.error.code}`)):c.resolve(p.result);return}let i=String(t.method||""),r=t.params||{},o="id"in t&&t.id!==void 0;if(i==="ui/notifications/tool-input"){this.ontoolinput?.(r);return}if(i==="ui/notifications/tool-result"){this.ontoolresult?.(r);return}if(i==="ui/notifications/host-context-changed"){let p=r;this.hostContext={...this.hostContext||{},...p},this.onhostcontextchanged?.(this.hostContext);return}if(i==="ui/resource-teardown"){this.resizeObserver?.disconnect(),this.resizeObserver=null,o&&window.parent.postMessage({jsonrpc:"2.0",id:t.id,result:{}},"*");return}if(o&&i==="ping"){window.parent.postMessage({jsonrpc:"2.0",id:t.id,result:{}},"*");return}o&&window.parent.postMessage({jsonrpc:"2.0",id:t.id,error:{code:-32601,message:`Method not found: ${i}`}},"*")};this.appInfo=e,this.appCapabilities=t}getHostCapabilities(){return this.hostCapabilities}getHostContext(){return this.hostContext}ensureListener(){this.listening||(this.listening=!0,window.addEventListener("message",this.handleMessage))}sendNotification(e,t={}){window.parent.postMessage({jsonrpc:"2.0",method:e,params:t},"*")}sendRequest(e,t,i=3e4){this.ensureListener();let r=this.nextId++;return new Promise((o,p)=>{let a=window.setTimeout(()=>{this.pending.delete(r),p(new Error(`MCP Host request timed out (${e})`))},i);this.pending.set(r,{resolve:c=>o(c),reject:p,timer:a}),window.parent.postMessage({jsonrpc:"2.0",id:r,method:e,params:t},"*")})}startAutoResize(){if(typeof ResizeObserver>"u"||this.resizeObserver)return;let e=0,t=()=>{e=0;let i=document.documentElement,r=Math.ceil(i.scrollWidth||i.clientWidth||0),o=Math.ceil(document.body?.scrollHeight||i.scrollHeight||0);r>0&&o>0&&(Math.abs(r-this.lastReportedW)>=2||Math.abs(o-this.lastReportedH)>=2)&&(this.lastReportedW=r,this.lastReportedH=o,this.sendNotification("ui/notifications/size-changed",{width:r,height:o}))};this.resizeObserver=new ResizeObserver(()=>{e||(e=window.requestAnimationFrame(t))}),this.resizeObserver.observe(document.documentElement),document.body&&this.resizeObserver.observe(document.body),t()}async connect(){this.ensureListener();let e=await this.sendRequest("ui/initialize",{protocolVersion:"2026-01-26",appInfo:this.appInfo,appCapabilities:this.appCapabilities},1e4);this.hostCapabilities=e?.hostCapabilities,this.hostContext=e?.hostContext,this.sendNotification("ui/notifications/initialized",{}),this.startAutoResize()}callServerTool(e){return this.sendRequest("tools/call",{name:e.name,arguments:e.arguments||{}},45e3)}openLink(e){return this.sendRequest("ui/open-link",{url:e.url},1e4)}requestDisplayMode(e){return this.sendRequest("ui/request-display-mode",{mode:e.mode},1e4)}sendMessage(e){return this.sendRequest("ui/message",e,15e3)}};var I=document.getElementById("app"),u=null,C="itinerary",N=null,O=null,z=null,X=null,B=null,h,D="inline",Z=[],b=!1,k=document.createElement("div");k.id="mt-toast-host";k.setAttribute("aria-live","polite");k.style.position="fixed";k.style.left="50%";k.style.bottom="14px";k.style.transform="translateX(-50%)";k.style.zIndex="9999";k.style.pointerEvents="none";document.body.appendChild(k);var _=new j({name:"MiniTrip",version:"0.6.1"},{availableDisplayModes:["inline","fullscreen"]});function F(n){if(typeof n!="string"||!n.trim())return!1;try{let e=new URL(n.trim());return e.protocol==="http:"||e.protocol==="https:"}catch{return!1}}function l(n){return String(n??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;")}function U(){return String(u?.bricks?.app?.language||"en").trim().toLowerCase().startsWith("zh")}function s(n,e){return U()?e:n}function w(n){if(n==null||Number.isNaN(Number(n)))return"\u2014";let e=Number(n),t=U()?"zh-CN":"en-US";return Number.isInteger(e)?e.toLocaleString(t):e.toLocaleString(t,{minimumFractionDigits:0,maximumFractionDigits:2})}function g(n){k.innerHTML="";let e=document.createElement("div");e.className="mt-toast";let t=document.createElement("span");t.textContent=n,e.appendChild(t),k.appendChild(e),B!==null&&window.clearTimeout(B),B=window.setTimeout(()=>{k.innerHTML="",B=null},3200)}function G(n){if(!n)return;let e=!1;if(n.theme&&J(n.theme),n.styles?.variables&&Q(n.styles.variables),n.displayMode&&n.displayMode!==D&&(D=n.displayMode,e=!0),Array.isArray(n.availableDisplayModes)&&(Z=n.availableDisplayModes,e=!0),n.safeAreaInsets){let t=document.documentElement.style;t.setProperty("--mt-safe-top",`${Math.max(0,n.safeAreaInsets.top||0)}px`),t.setProperty("--mt-safe-right",`${Math.max(0,n.safeAreaInsets.right||0)}px`),t.setProperty("--mt-safe-bottom",`${Math.max(0,n.safeAreaInsets.bottom||0)}px`),t.setProperty("--mt-safe-left",`${Math.max(0,n.safeAreaInsets.left||0)}px`)}e&&u&&x()}function Y(n){return n==="monitor"||n==="radar"?"monitor":n==="ledger"||n==="budget"?"ledger":"itinerary"}function W(n){let e=u?.bricks?.bricks?.[n];return e?e.enabled!==!1:!0}function M(n,e=!1){u=n,document.documentElement.lang=U()?"zh-CN":"en",!e&&n.view&&(C=Y(n.view));let t=n.active_trip?.days||[];t.length>0?N!==null&&t.some(r=>r.id===N)||(N=(t.find(o=>!o.is_completed)||t[0]).id):N=null,x()}function K(n){if(!n||!n.trim())return"";let e=n.split(/\r?\n/),t=[],i=!1,r=()=>{i&&(t.push("</ul>"),i=!1)},o=p=>l(p).replace(/\*\*(.+?)\*\*/g,"<strong>$1</strong>").replace(/`([^`]+)`/g,"<code>$1</code>");for(let p of e){let a=p.trim();if(!a){r();continue}if(/^[-*]\s+\[[ xX]\]\s+/.test(a)){r();continue}let c=a.match(/^#{1,4}\s+(.+)$/);if(c){r(),t.push(`<h4>${o(c[1])}</h4>`);continue}let f=a.match(/^[-*•]\s+(.+)$/);if(f){i||(t.push("<ul>"),i=!0),t.push(`<li>${o(f[1])}</li>`);continue}r(),t.push(`<p>${o(a)}</p>`)}return r(),t.join("")}function tt(n){let e=(n.points||[]).filter(v=>typeof v.p=="number"&&Number.isFinite(v.p));if(e.length<2)return"";let t=e.map(v=>v.p);n.target_price&&n.target_price>0&&t.push(n.target_price);let i=Math.min(...t),r=Math.max(...t),o=Math.max(r-i,r*.05,1),p=i-o*.12,a=r+o*.12,c=280,f=54,m=v=>e.length===1?c/2:6+v/(e.length-1)*(c-12),$=v=>f-6-(v-p)/(a-p)*(f-12),A=`M ${e.map((v,L)=>`${m(L).toFixed(1)},${$(v.p).toFixed(1)}`).join(" L ")}`,q=`${A} L ${m(e.length-1).toFixed(1)},${f-3} L ${m(0).toFixed(1)},${f-3} Z`,H="";if(n.target_price&&n.target_price>0){let v=$(n.target_price).toFixed(1);H=`<line x1="4" y1="${v}" x2="${c-4}" y2="${v}" stroke="#C96A3B" stroke-width="1.2" stroke-dasharray="4 3" opacity="0.85" />`}let E=e[e.length-1],T=m(e.length-1).toFixed(1),y=$(E.p).toFixed(1),P=n.trend_dir==="up"?"#B84A39":"#2F6F5E",d=n.trend_dir==="up"?"rgba(184,74,57,0.12)":"rgba(47,111,94,0.14)";return`
     <div class="mt-sparkline-wrap">
-      <svg class="mt-sparkline-svg" viewBox="0 0 ${o} ${g}" preserveAspectRatio="none" aria-label="\u4EF7\u683C\u8D8B\u52BF\u56FE">
-        <path d="${L}" fill="${h}" />
-        ${A}
-        <path d="${I}" fill="none" stroke="${u}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
-        <circle cx="${_}" cy="${S}" r="3.2" fill="${u}" />
+      <svg class="mt-sparkline-svg" viewBox="0 0 ${c} ${f}" preserveAspectRatio="none" aria-label="${s("Price trend chart","\u4EF7\u683C\u8D8B\u52BF\u56FE")}">
+        <path d="${q}" fill="${d}" />
+        ${H}
+        <path d="${A}" fill="none" stroke="${P}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+        <circle cx="${T}" cy="${y}" r="3.2" fill="${P}" />
       </svg>
       <div class="mt-sparkline-legend">
-        <span>${l(e[0].t)} \xB7 \u4F4E ${$(Math.min(...e.map(f=>f.p)))}</span>
-        <span>${n.target_price?`\u76EE\u6807 ${$(n.target_price)} \xB7 `:""}\u9AD8 ${$(Math.max(...e.map(f=>f.p)))}</span>
+        <span>${l(e[0].t)} \xB7 ${s("Low","\u4F4E")} ${w(Math.min(...e.map(v=>v.p)))}</span>
+        <span>${n.target_price?`${s("Target","\u76EE\u6807")} ${w(n.target_price)} \xB7 `:""}${s("High","\u9AD8")} ${w(Math.max(...e.map(v=>v.p)))}</span>
       </div>
     </div>
-  `}function K(n){let e=n.days||[];if(e.length===0)return`
+  `}function et(n){let e=n.days||[];if(e.length===0)return`
       <div class="mt-empty">
         <div class="mt-empty-icon">\u{1F9ED}</div>
-        <div class="mt-empty-title">\u8FD8\u6CA1\u6709\u6309\u5929\u884C\u7A0B</div>
-        <div class="mt-empty-desc">\u76F4\u63A5\u544A\u8BC9\u4F60\u7684 Personal Agent \u60F3\u53BB\u54EA\u91CC\u73A9\u51E0\u5929\uFF0C\u5B83\u4F1A\u81EA\u52A8\u628A\u6309\u5929\u653B\u7565\u4E0E\u52FE\u9009\u6E05\u5355\u540C\u6B65\u5230\u8FD9\u91CC\u3002</div>
+        <div class="mt-empty-title">${s("No daily plans yet","\u8FD8\u6CA1\u6709\u6309\u5929\u884C\u7A0B")}</div>
+        <div class="mt-empty-desc">${s("Tell your Personal Agent where you're heading and for how many days\u2014your day-by-day checklist will sync here automatically.","\u76F4\u63A5\u544A\u8BC9\u4F60\u7684 Personal Agent \u60F3\u53BB\u54EA\u91CC\u73A9\u51E0\u5929\uFF0C\u5B83\u4F1A\u81EA\u52A8\u628A\u6309\u5929\u653B\u7565\u4E0E\u52FE\u9009\u6E05\u5355\u540C\u6B65\u5230\u8FD9\u91CC\u3002")}</div>
       </div>
-    `;let t=e.find(p=>p.id===P)||e[0],i=e.map(p=>`
-        <button class="${["mt-day-chip",p.id===t.id?"active":"",p.is_completed?"done":""].filter(Boolean).join(" ")}" data-action="select-day" data-day-id="${p.id}">
-          <div class="mt-day-chip-num">Day ${p.day_number}${p.is_completed?" \u2713":""}</div>
-          <div class="mt-day-chip-title">${l(p.title)}</div>
+    `;let t=e.find(m=>m.id===N)||e[0],i=e.map(m=>`
+        <button class="${["mt-day-chip",m.id===t.id?"active":"",m.is_completed?"done":""].filter(Boolean).join(" ")}" data-action="select-day" data-day-id="${m.id}">
+          <div class="mt-day-chip-num">Day ${m.day_number}${m.is_completed?" \u2713":""}</div>
+          <div class="mt-day-chip-title">${l(m.title)}</div>
         </button>
-      `).join(""),s=!v||!!b?.serverTools,a=!v||!!b?.openLinks,c=t.tasks.length>0?`
+      `).join(""),r=!b||!!h?.serverTools,o=!b||!!h?.openLinks,p=t.tasks.length>0?`
         <div class="mt-task-list">
-          ${t.tasks.map(p=>`
+          ${t.tasks.map(m=>`
             <button
-              class="mt-task-item ${p.checked?"done":""}"
+              class="mt-task-item ${m.checked?"done":""}"
               data-action="toggle-task"
               data-day-id="${t.id}"
-              data-line="${p.line_index}"
-              ${s?"":"disabled"}
+              data-line="${m.line_index}"
+              ${r?"":"disabled"}
             >
-              <span class="mt-task-box">${p.checked?"\u2713":""}</span>
-              <span class="mt-task-text">${l(p.text)}</span>
+              <span class="mt-task-box">${m.checked?"\u2713":""}</span>
+              <span class="mt-task-text">${l(m.text)}</span>
             </button>
           `).join("")}
         </div>
-      `:"",r=Z(t.content_md||t.excerpt||""),o=r?`<div class="mt-notes">${r}</div>`:"",g=t.map_url&&a?`<button class="mt-btn sm" data-action="open-link" data-url="${l(t.map_url)}">\u{1F4CD} \u6253\u5F00\u5730\u56FE</button>`:"";return`
+      `:"",a=K(t.content_md||t.excerpt||""),c=a?`<div class="mt-notes">${a}</div>`:"",f=t.map_url&&o?`<button class="mt-btn sm" data-action="open-link" data-url="${l(t.map_url)}">${s("\u{1F4CD} Open Map","\u{1F4CD} \u6253\u5F00\u5730\u56FE")}</button>`:"";return`
     <div class="mt-day-strip">${i}</div>
     <div class="mt-card">
       <div class="mt-day-header">
@@ -61,196 +61,196 @@
           ${t.date_str?`<div class="mt-day-date">${l(t.date_str)}</div>`:""}
         </div>
         <div class="mt-day-actions">
-          ${g}
+          ${f}
           <button
             class="mt-btn sm ${t.is_completed?"":"green"}"
             data-action="toggle-day-complete"
             data-day-id="${t.id}"
-            ${s?"":"disabled"}
+            ${r?"":"disabled"}
           >
-            ${t.is_completed?"\u21A9 \u6062\u590D\u8FDB\u884C\u4E2D":"\u2713 \u6807\u4E3A\u5DF2\u5B8C\u6210"}
+            ${t.is_completed?s("\u21A9 Reopen Day","\u21A9 \u6062\u590D\u8FDB\u884C\u4E2D"):s("\u2713 Mark Done","\u2713 \u6807\u4E3A\u5DF2\u5B8C\u6210")}
           </button>
         </div>
       </div>
-      ${c}
-      ${o||(c?"":'<div class="mt-watch-sub">\u5F53\u5929\u6682\u65E0\u8BE6\u7EC6\u7B14\u8BB0\u3002</div>')}
+      ${p}
+      ${c||(p?"":`<div class="mt-watch-sub">${s("No detailed notes for this day yet.","\u5F53\u5929\u6682\u65E0\u8BE6\u7EC6\u7B14\u8BB0\u3002")}</div>`)}
     </div>
-  `}function tt(n){let e=n.watches||[];if(e.length===0)return`
+  `}function nt(n){let e=n.watches||[];if(e.length===0)return`
       <div class="mt-empty">
         <div class="mt-empty-icon">\u{1F4E1}</div>
-        <div class="mt-empty-title">\u6682\u65E0\u4EF7\u683C / \u653E\u4F4D\u76D1\u63A7</div>
-        <div class="mt-empty-desc">\u5728\u5BF9\u8BDD\u4E2D\u544A\u8BC9\u6211\u4F60\u60F3\u76EF\u7684\u9152\u5E97\u3001\u673A\u7968\u6216\u9884\u7EA6\u653E\u4F4D\uFF0C\u6211\u4F1A\u81EA\u52A8\u5E2E\u4F60\u591A\u5E73\u53F0\u540C\u6B65\u6BD4\u4EF7\u5E76\u5728\u964D\u4EF7\u65F6\u63D0\u9192\u3002</div>
+        <div class="mt-empty-title">${s("No price or slot watches yet","\u6682\u65E0\u4EF7\u683C / \u653E\u4F4D\u76D1\u63A7")}</div>
+        <div class="mt-empty-desc">${s("Ask your Personal Agent to track hotels, flights, or reservation drops\u2014multi-platform quotes and drop alerts will appear here.","\u5728\u5BF9\u8BDD\u4E2D\u544A\u8BC9\u6211\u4F60\u60F3\u76EF\u7684\u9152\u5E97\u3001\u673A\u7968\u6216\u9884\u7EA6\u653E\u4F4D\uFF0C\u6211\u4F1A\u81EA\u52A8\u5E2E\u4F60\u591A\u5E73\u53F0\u540C\u6B65\u6BD4\u4EF7\u5E76\u5728\u964D\u4EF7\u65F6\u63D0\u9192\u3002")}</div>
       </div>
-    `;let t=!v||!!b?.serverTools,i=!v||!!b?.openLinks,s=!!b?.message,a=d?.highlight_watch_id;return`<div class="mt-watch-grid">${e.map(r=>{let o=r.category==="flight"?"\u2708\uFE0F":r.category==="hotel"?"\u{1F3E8}":"\u{1F39F}\uFE0F",g=r.watch_mode==="availability",p=U===r.id,M=[r.check_in,r.check_out].filter(Boolean).join(" \u2192 "),T="";if(g){let h=r.is_available?"green":"amber",f=r.is_available?"\u5DF2\u653E\u4F4D":r.last_state_text||"\u76D1\u63A7\u4E2D";T=`<div class="mt-price-box"><span class="mt-pill ${h}">${l(f)}</span></div>`}else{let h=r.trend_dir==="down"&&r.trend_pct?`\u2193 ${r.trend_pct}%`:r.trend_dir==="up"&&r.trend_pct?`\u2191 ${r.trend_pct}%`:r.lowest_price?`\u53F2\u4F4E ${$(r.lowest_price)}`:"\u5F85\u9996\u6B21\u67E5\u4EF7";T=`
+    `;let t=!b||!!h?.serverTools,i=!b||!!h?.openLinks,r=!!h?.message,o=u?.highlight_watch_id;return`<div class="mt-watch-grid">${e.map(a=>{let c=a.category==="flight"?"\u2708\uFE0F":a.category==="hotel"?"\u{1F3E8}":"\u{1F39F}\uFE0F",f=a.watch_mode==="availability",m=O===a.id,$=[a.check_in,a.check_out].filter(Boolean).join(" \u2192 "),R="";if(f){let d=a.is_available?"green":"amber",v=a.is_available?s("Available","\u5DF2\u653E\u4F4D"):a.last_state_text||s("Watching","\u76D1\u63A7\u4E2D");R=`<div class="mt-price-box"><span class="mt-pill ${d}">${l(v)}</span></div>`}else{let d=a.trend_dir==="down"&&a.trend_pct?`\u2193 ${a.trend_pct}%`:a.trend_dir==="up"&&a.trend_pct?`\u2191 ${a.trend_pct}%`:a.lowest_price?`${s("All-time low","\u53F2\u4F4E")} ${w(a.lowest_price)}`:s("Pending check","\u5F85\u9996\u6B21\u67E5\u4EF7");R=`
           <div class="mt-price-box">
-            <div class="mt-price-val">${r.last_price!==null&&r.last_price!==void 0?`${l(r.currency)} ${$(r.last_price)}`:"\u5F85\u67E5\u4EF7"}</div>
-            <div class="mt-price-meta ${l(r.trend_dir||"flat")}">${l(h)}</div>
+            <div class="mt-price-val">${a.last_price!==null&&a.last_price!==void 0?`${l(a.currency)} ${w(a.last_price)}`:s("Pending","\u5F85\u67E5\u4EF7")}</div>
+            <div class="mt-price-meta ${l(a.trend_dir||"flat")}">${l(d)}</div>
           </div>
-        `}let I=(r.platform_quotes||[]).filter(h=>h.price!==null&&h.price!==void 0),L=I.length>0?`
+        `}let A=(a.platform_quotes||[]).filter(d=>d.price!==null&&d.price!==void 0),q=A.length>0?`
             <div class="mt-quotes-row">
-              ${I.map(h=>{let f=h.is_lowest?"best":"",j=h.booking_url||h.url,W=j&&i?`data-action="open-link" data-url="${l(j)}"`:"";return`<button class="mt-quote-chip ${f}" ${W} ${W?"":"disabled"}>
-                    <span>${l(h.platform||h.platform_code||"OTA")}</span>
-                    <strong>${l(h.currency||r.currency)} ${$(h.price)}</strong>
+              ${A.map(d=>{let v=d.is_lowest?"best":"",L=d.booking_url||d.url,V=L&&i?`data-action="open-link" data-url="${l(L)}"`:"";return`<button class="mt-quote-chip ${v}" ${V} ${V?"":"disabled"}>
+                    <span>${l(d.platform||d.platform_code||"OTA")}</span>
+                    <strong>${l(d.currency||a.currency)} ${w(d.price)}</strong>
                   </button>`}).join("")}
             </div>
-          `:"",A=r.last_error?`<div class="mt-pill rose" style="margin-bottom:8px;width:100%;border-radius:8px;">\u26A0\uFE0F ${l(r.last_error)}</div>`:"",R=r.booking_url||r.last_platform_url,_=R&&i?`<button class="mt-btn sm" data-action="open-link" data-url="${l(R)}">\u2197 \u53BB\u9884\u8BA2\u9875</button>`:"",u=s&&!g&&(r.status==="paused_verification"||r.status==="error"||r.status==="sold_out")?`<button class="mt-btn sm" data-action="host-verify-watch" data-watch-id="${r.id}" data-watch-name="${l(r.name)}">\u2728 \u4E91\u6D4F\u89C8\u5668\u6838\u9A8C</button>`:"";return`
-        <div class="mt-card ${a===r.id?"highlighted":""}">
+          `:"",H=a.last_error?`<div class="mt-pill rose" style="margin-bottom:8px;width:100%;border-radius:8px;">\u26A0\uFE0F ${l(a.last_error)}</div>`:"",E=a.booking_url||a.last_platform_url,T=E&&i?`<button class="mt-btn sm" data-action="open-link" data-url="${l(E)}">${s("\u2197 Book","\u2197 \u53BB\u9884\u8BA2\u9875")}</button>`:"",P=r&&(a.status==="paused_verification"||a.status==="error"||a.status==="sold_out")?`<button class="mt-btn sm" data-action="host-verify-watch" data-watch-id="${a.id}" data-watch-mode="${l(a.watch_mode||"price")}" data-watch-name="${l(a.name)}">${s("\u2728 Cloud Verify","\u2728 \u4E91\u6D4F\u89C8\u5668\u6838\u9A8C")}</button>`:"";return`
+        <div class="mt-card ${o===a.id?"highlighted":""}">
           <div class="mt-watch-top">
             <div style="min-width:0">
-              <div class="mt-watch-name">${o} ${l(r.name)}</div>
-              <div class="mt-watch-sub">${l(M||r.last_platform||"\u591A\u5E73\u53F0\u76D1\u63A7")}${r.target_price?` \xB7 \u76EE\u6807 \u2264 ${l(r.currency)} ${$(r.target_price)}`:""}</div>
+              <div class="mt-watch-name">${c} ${l(a.name)}</div>
+              <div class="mt-watch-sub">${l($||a.last_platform||s("Multi-platform monitor","\u591A\u5E73\u53F0\u76D1\u63A7"))}${a.target_price?` \xB7 ${s("Target","\u76EE\u6807")} \u2264 ${l(a.currency)} ${w(a.target_price)}`:""}</div>
             </div>
-            ${T}
+            ${R}
           </div>
-          ${g?"":G(r)}
-          ${L}
-          ${A}
+          ${f?"":tt(a)}
+          ${q}
+          ${H}
           <div class="mt-watch-foot">
-            <span class="mt-watch-sub">${l(r.last_platform?`\u6700\u4F4E\u6765\u6E90\uFF1A${r.last_platform}`:"\u542B\u7A0E\u603B\u4EF7\u8FFD\u8E2A")}</span>
+            <span class="mt-watch-sub">${l(a.last_platform?`${s("Lowest","\u6700\u4F4E\u6765\u6E90")}: ${a.last_platform}`:s("All-in tax-included tracking","\u542B\u7A0E\u603B\u4EF7\u8FFD\u8E2A"))}</span>
             <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
-              ${u}
-              ${_}
+              ${P}
+              ${T}
               <button
                 class="mt-btn sm primary"
                 data-action="check-watch"
-                data-watch-id="${r.id}"
-                ${!t||p?"disabled":""}
+                data-watch-id="${a.id}"
+                ${!t||m?"disabled":""}
               >
-                ${p?"\u67E5\u4EF7\u4E2D\u2026":"\u21BB \u7ACB\u5373\u67E5\u4EF7"}
+                ${m?s("Checking\u2026","\u67E5\u4EF7\u4E2D\u2026"):s("\u21BB Check Now","\u21BB \u7ACB\u5373\u67E5\u4EF7")}
               </button>
             </div>
           </div>
         </div>
-      `}).join("")}</div>`}function et(n){let e=!v||!!b?.serverTools,t=!!b?.message,i=Object.entries(n.totals_by_currency||{}),s=i.length>0?i.map(([o,g])=>{let p=n.booked_by_currency?.[o]||0;return`
+      `}).join("")}</div>`}function it(n){let e=!b||!!h?.serverTools,t=!!h?.message,i=Object.entries(n.totals_by_currency||{}),r=i.length>0?i.map(([c,f])=>{let m=n.booked_by_currency?.[c]||0;return`
               <div class="mt-kpi">
-                <div class="mt-kpi-label">${l(o)} \u7D2F\u8BA1\u6D88\u8D39</div>
-                <div class="mt-kpi-val">${l(o)} ${$(g)}</div>
-                <div class="mt-kpi-sub">\u5DF2\u4ED8 ${$(p)} \xB7 \u5F85\u4ED8 ${$(Math.max(0,g-p))}</div>
+                <div class="mt-kpi-label">${l(c)} ${s("Total Spend","\u7D2F\u8BA1\u6D88\u8D39")}</div>
+                <div class="mt-kpi-val">${l(c)} ${w(f)}</div>
+                <div class="mt-kpi-sub">${s("Paid","\u5DF2\u4ED8")} ${w(m)} \xB7 ${s("Unpaid","\u5F85\u4ED8")} ${w(Math.max(0,f-m))}</div>
               </div>
             `}).join(""):`
         <div class="mt-kpi">
-          <div class="mt-kpi-label">${l(n.base_currency)} \u8D26\u672C\u603B\u8BA1</div>
+          <div class="mt-kpi-label">${l(n.base_currency)} ${s("Ledger Total","\u8D26\u672C\u603B\u8BA1")}</div>
           <div class="mt-kpi-val">${l(n.base_currency)} 0</div>
-          <div class="mt-kpi-sub">\u6309\u539F\u5E01\u79CD\u72EC\u7ACB\u8BB0\u8D26\uFF0C\u4E0D\u5F3A\u884C\u6298\u7B97</div>
+          <div class="mt-kpi-sub">${s("Tracked in original currencies\u2014no fake FX conversion","\u6309\u539F\u5E01\u79CD\u72EC\u7ACB\u8BB0\u8D26\uFF0C\u4E0D\u5F3A\u884C\u6298\u7B97")}</div>
         </div>
-      `,a=n.settlements.length>0?`
-        <div class="mt-section-title">AA \u6E05\u7B97\u5EFA\u8BAE\uFF08\u5206\u5E01\u79CD\uFF09</div>
+      `,o=n.settlements.length>0?`
+        <div class="mt-section-title">${s("Group Split Settlements (By Currency)","AA \u6E05\u7B97\u5EFA\u8BAE\uFF08\u5206\u5E01\u79CD\uFF09")}</div>
         <div class="mt-settlement-list">
-          ${n.settlements.map(o=>`<span class="mt-pill green">${l(o.from)} \u2192 ${l(o.to)}\uFF1A<strong>${l(o.currency)} ${$(o.amount)}</strong></span>`).join("")}
+          ${n.settlements.map(c=>`<span class="mt-pill green">${l(c.from)} \u2192 ${l(c.to)}: <strong>${l(c.currency)} ${w(c.amount)}</strong></span>`).join("")}
         </div>
-      `:"",c=n.pending_receipts.length>0?`
-        <div class="mt-section-title">\u5F85\u786E\u8BA4\u5C0F\u7968\uFF08${n.pending_receipts.length}\uFF09</div>
-        ${n.pending_receipts.map(o=>{let g=z===o.id,p=n.local_currency||n.base_currency||"CNY",M=o.thumb_data_uri?`<img class="mt-receipt-thumb" src="${l(o.thumb_data_uri)}" alt="${l(o.original_filename)}" />`:'<div class="mt-receipt-thumb" style="display:flex;align-items:center;justify-content:center;font-size:22px">\u{1F9FE}</div>',T=t?`<button type="button" class="mt-btn sm" data-action="ask-ocr" data-receipt-id="${o.id}">\u2728 \u8BA9 Agent \u8BC6\u56FE</button>`:"";return`
-              <form class="mt-receipt-card" data-form="confirm-receipt" data-receipt-id="${o.id}">
-                ${M}
+      `:"",p=n.pending_receipts.length>0?`
+        <div class="mt-section-title">${s(`Pending Receipts (${n.pending_receipts.length})`,`\u5F85\u786E\u8BA4\u5C0F\u7968\uFF08${n.pending_receipts.length}\uFF09`)}</div>
+        ${n.pending_receipts.map(c=>{let f=z===c.id,m=n.local_currency||n.base_currency||"USD",$=c.thumb_data_uri?`<img class="mt-receipt-thumb" src="${l(c.thumb_data_uri)}" alt="${l(c.original_filename)}" />`:'<div class="mt-receipt-thumb" style="display:flex;align-items:center;justify-content:center;font-size:22px">\u{1F9FE}</div>',R=t?`<button type="button" class="mt-btn sm" data-action="ask-ocr" data-receipt-id="${c.id}">${s("\u2728 Ask Agent OCR","\u2728 \u8BA9 Agent \u8BC6\u56FE")}</button>`:"";return`
+              <form class="mt-receipt-card" data-form="confirm-receipt" data-receipt-id="${c.id}">
+                ${$}
                 <div class="mt-receipt-form">
                   <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
-                    <strong style="font-size:13px">${l(o.original_filename)}</strong>
-                    <span class="mt-watch-sub">${l(o.uploaded_by)} \xB7 ${l(o.created_at)}</span>
+                    <strong style="font-size:13px">${l(c.original_filename)}</strong>
+                    <span class="mt-watch-sub">${l(c.uploaded_by)} \xB7 ${l(c.created_at)}</span>
                   </div>
-                  ${o.note?`<div class="mt-watch-sub">\u5907\u6CE8\uFF1A${l(o.note)}</div>`:""}
+                  ${c.note?`<div class="mt-watch-sub">${s("Note","\u5907\u6CE8")}: ${l(c.note)}</div>`:""}
                   <div class="mt-input-row">
-                    <input class="mt-input grow" name="title" placeholder="\u5546\u6237 / \u9879\u76EE\u540D" value="${l(o.note||"")}" required />
-                    <input class="mt-input num" name="amount" type="number" step="0.01" min="0.01" placeholder="\u91D1\u989D" required />
-                    <input class="mt-input curr" name="currency" value="${l(p)}" maxlength="3" required />
+                    <input class="mt-input grow" name="title" placeholder="${s("Merchant / item","\u5546\u6237 / \u9879\u76EE\u540D")}" value="${l(c.note||"")}" required />
+                    <input class="mt-input num" name="amount" type="number" step="0.01" min="0.01" placeholder="${s("Amount","\u91D1\u989D")}" required />
+                    <input class="mt-input curr" name="currency" value="${l(m)}" maxlength="3" required />
                   </div>
                   <div style="display:flex;justify-content:flex-end;gap:6px">
-                    ${T}
-                    <button type="submit" class="mt-btn sm primary" ${!e||g?"disabled":""}>
-                      ${g?"\u5165\u8D26\u4E2D\u2026":"\u786E\u8BA4\u5165\u8D26"}
+                    ${R}
+                    <button type="submit" class="mt-btn sm primary" ${!e||f?"disabled":""}>
+                      ${f?s("Saving\u2026","\u5165\u8D26\u4E2D\u2026"):s("Log Expense","\u786E\u8BA4\u5165\u8D26")}
                     </button>
                   </div>
                 </div>
               </form>
             `}).join("")}
-      `:"",r=n.expenses.length>0?`
-        <div class="mt-section-title">\u8FD1\u671F\u660E\u7EC6\uFF08${n.expenses.length}\uFF09</div>
+      `:"",a=n.expenses.length>0?`
+        <div class="mt-section-title">${s(`Recent Expenses (${n.expenses.length})`,`\u8FD1\u671F\u660E\u7EC6\uFF08${n.expenses.length}\uFF09`)}</div>
         <div class="mt-card" style="padding:2px 12px">
-          ${n.expenses.map(o=>`
+          ${n.expenses.map(c=>`
             <div class="mt-expense-row">
               <div style="min-width:0">
-                <div class="mt-expense-title">${l(o.title)}</div>
-                <div class="mt-expense-meta">${l(o.paid_by)} \u4ED8\u6B3E \xB7 ${l(o.split_between.join(" / "))}${o.is_booked?" \xB7 \u5DF2\u4ED8":""}</div>
+                <div class="mt-expense-title">${l(c.title)}</div>
+                <div class="mt-expense-meta">${s(`Paid by ${l(c.paid_by)}`,`${l(c.paid_by)} \u4ED8\u6B3E`)} \xB7 ${l(c.split_between.join(" / "))}${c.is_booked?s(" \xB7 Paid"," \xB7 \u5DF2\u4ED8"):""}</div>
               </div>
-              <div class="mt-expense-amt">${l(o.currency)} ${$(o.amount)}</div>
+              <div class="mt-expense-amt">${l(c.currency)} ${w(c.amount)}</div>
             </div>
           `).join("")}
         </div>
-      `:'<div class="mt-card"><div class="mt-watch-sub" style="text-align:center;padding:10px 0">\u6682\u65E0\u6D88\u8D39\u8BB0\u5F55\uFF0C\u53EF\u4EE5\u76F4\u63A5\u5BF9 Agent \u8BF4\u201C\u8BB0\u4E00\u7B14\u5348\u9910 3200 JPY\u201D\u6216\u4E0A\u4F20\u5C0F\u7968\u3002</div></div>';return`
-    <div class="mt-kpi-grid">${s}</div>
+      `:`<div class="mt-card"><div class="mt-watch-sub" style="text-align:center;padding:10px 0">${s('No expenses yet\u2014tell your Agent "log lunch 28 EUR" or upload a receipt.',"\u6682\u65E0\u6D88\u8D39\u8BB0\u5F55\uFF0C\u53EF\u4EE5\u76F4\u63A5\u5BF9 Agent \u8BF4\u201C\u8BB0\u4E00\u7B14\u5348\u9910 3200 JPY\u201D\u6216\u4E0A\u4F20\u5C0F\u7968\u3002")}</div></div>`;return`
+    <div class="mt-kpi-grid">${r}</div>
+    ${o}
+    ${p}
     ${a}
-    ${c}
-    ${r}
-  `}function k(){if(!d){H.innerHTML=`
+  `}function x(){if(!u){I.innerHTML=`
       <div class="mt-loading">
         <div class="mt-spinner"></div>
-        <div class="mt-loading-text">\u6B63\u5728\u8FDE\u63A5 MiniTrip \u5DE5\u4F5C\u53F0\u2026</div>
+        <div class="mt-loading-text">${s("Connecting to MiniTrip workspace\u2026","\u6B63\u5728\u8FDE\u63A5 MiniTrip \u5DE5\u4F5C\u53F0\u2026")}</div>
       </div>
-    `;return}let n=N==="fullscreen",e=!n&&!!(d.surface_hint&&d.surface_hint.startsWith("inline_"));H.className=`mt-shell ${n?"is-fullscreen":e?"is-inline":""}`;let t=d.active_trip,i=!v||!!b?.serverTools,s=!v||!!b?.openLinks,a=!!b?.message,r=v&&(n||Q.includes("fullscreen"))?`<button class="mt-btn sm" data-action="toggle-display-mode" title="${n?"\u6536\u8D77\u56DE\u804A\u5929\u6D41":"\u5C55\u5F00\u5168\u5C4F\u89C6\u56FE"}">${n?"\u2199 \u6536\u8D77":"\u26F6 \u5168\u5C4F"}</button>`:"";if(!t){let u=a?'<button class="mt-btn primary" data-action="starter-prompt">\u2728 \u5E2E\u6211\u89C4\u5212\u4E00\u8D9F\u65B0\u65C5\u884C</button>':"";H.innerHTML=`
+    `;return}let n=D==="fullscreen",e=!n&&!!(u.surface_hint&&u.surface_hint.startsWith("inline_"));I.className=`mt-shell ${n?"is-fullscreen":e?"is-inline":""}`;let t=u.active_trip,i=!b||!!h?.serverTools,r=!b||!!h?.openLinks,o=!!h?.message,a=b&&(n||Z.includes("fullscreen"))?`<button class="mt-btn sm" data-action="toggle-display-mode" title="${n?s("Collapse to chat","\u6536\u8D77\u56DE\u804A\u5929\u6D41"):s("Expand fullscreen","\u5C55\u5F00\u5168\u5C4F\u89C6\u56FE")}">${n?s("\u2199 Collapse","\u2199 \u6536\u8D77"):s("\u26F6 Fullscreen","\u26F6 \u5168\u5C4F")}</button>`:"";if(!t){let d=o?`<button class="mt-btn primary" data-action="starter-prompt">${s("\u2728 Plan a New Trip","\u2728 \u5E2E\u6211\u89C4\u5212\u4E00\u8D9F\u65B0\u65C5\u884C")}</button>`:"";I.innerHTML=`
       <div class="mt-header">
         <div class="mt-brand-group">
           <div class="mt-logo">MT</div>
-          <strong>MiniTrip \xB7 Personal Agent \u65C5\u884C\u7EC4\u4EF6</strong>
+          <strong>${s("MiniTrip \xB7 Personal Agent Travel Workspace","MiniTrip \xB7 Personal Agent \u65C5\u884C\u7EC4\u4EF6")}</strong>
         </div>
       </div>
       <div class="mt-empty">
         <div class="mt-empty-icon">\u{1F9F3}</div>
-        <div class="mt-empty-title">\u8FD8\u6CA1\u6709\u4EFB\u4F55\u884C\u7A0B</div>
-        <div class="mt-empty-desc">\u76F4\u63A5\u548C\u4F60\u7684 Personal Agent \u804A\u76EE\u7684\u5730\u3001\u9884\u7B97\u4E0E\u5929\u6570\uFF0C\u884C\u7A0B\u3001\u591A\u5E73\u53F0\u9152\u5E97/\u673A\u7968\u6BD4\u4EF7\u76D1\u63A7\u3001\u5206\u5E01\u79CD\u8D26\u672C\u90FD\u4F1A\u5B9E\u65F6\u5448\u73B0\u5728\u8FD9\u4E2A\u5C0F\u7A0B\u5E8F\u9762\u677F\u91CC\u3002</div>
-        ${u}
+        <div class="mt-empty-title">${s("No trips yet","\u8FD8\u6CA1\u6709\u4EFB\u4F55\u884C\u7A0B")}</div>
+        <div class="mt-empty-desc">${s("Chat with your Personal Agent about destination, dates, and budget\u2014your itinerary, price monitors, and multi-currency ledger will appear here once confirmed.","\u76F4\u63A5\u548C\u4F60\u7684 Personal Agent \u804A\u76EE\u7684\u5730\u3001\u9884\u7B97\u4E0E\u5929\u6570\uFF0C\u884C\u7A0B\u3001\u591A\u5E73\u53F0\u9152\u5E97/\u673A\u7968\u6BD4\u4EF7\u76D1\u63A7\u3001\u5206\u5E01\u79CD\u8D26\u672C\u90FD\u4F1A\u5B9E\u65F6\u5448\u73B0\u5728\u8FD9\u4E2A\u5C0F\u7A0B\u5E8F\u9762\u677F\u91CC\u3002")}</div>
+        ${d}
       </div>
-    `;return}let o=(d.trips||[]).map(u=>`<option value="${u.id}" ${u.id===t.id?"selected":""}>${l(u.title)}${u.destination?` \xB7 ${l(u.destination)}`:""}</option>`).join(""),p=[{id:"itinerary",label:"\u884C\u7A0B",count:t.days.length,enabled:F("itinerary")},{id:"monitor",label:"\u76D1\u63A7",count:t.watches.length,enabled:F("monitor")},{id:"ledger",label:"\u8D26\u672C",count:t.pending_receipts.length>0?t.pending_receipts.length:t.expenses.length,enabled:F("ledger")}].filter(u=>u.enabled);p.length>0&&!p.some(u=>u.id===C)&&(C=p[0].id);let M=p.map(u=>`
-      <button class="mt-tab ${C===u.id?"active":""}" data-action="switch-tab" data-tab="${u.id}">
-        <span>${u.label}</span>
-        ${u.count?`<span class="mt-tab-badge">${u.count}</span>`:""}
+    `;return}let c=(u.trips||[]).map(d=>`<option value="${d.id}" ${d.id===t.id?"selected":""}>${l(d.title)}${d.destination?` \xB7 ${l(d.destination)}`:""}</option>`).join(""),f=(d,v,L)=>u?.bricks?.bricks?.[d]?.label||s(v,L),$=[{id:"itinerary",label:f("itinerary","Itinerary","\u884C\u7A0B"),count:t.days.length,enabled:W("itinerary")},{id:"monitor",label:f("monitor","Monitor","\u76D1\u63A7"),count:t.watches.length,enabled:W("monitor")},{id:"ledger",label:f("ledger","Ledger","\u8D26\u672C"),count:t.pending_receipts.length>0?t.pending_receipts.length:t.expenses.length,enabled:W("ledger")}].filter(d=>d.enabled);$.length>0&&!$.some(d=>d.id===C)&&(C=$[0].id);let R=$.map(d=>`
+      <button class="mt-tab ${C===d.id?"active":""}" data-action="switch-tab" data-tab="${d.id}">
+        <span>${l(d.label)}</span>
+        ${d.count?`<span class="mt-tab-badge">${d.count}</span>`:""}
       </button>
-    `).join(""),T=t.start_date||t.end_date?`<span class="mt-pill">\u{1F4C5} ${l([t.start_date,t.end_date].filter(Boolean).join(" ~ "))}</span>`:"",I=t.fx_display?`<span class="mt-pill accent">\u{1F4B1} ${l(t.fx_display)}</span>`:"",L=t.map_url&&s?`<button class="mt-btn sm" data-action="open-link" data-url="${l(t.map_url)}">\u{1F5FA}\uFE0F \u884C\u7A0B\u603B\u56FE</button>`:"",A=s&&(t.offline_pwa_url||i)?'<button class="mt-btn sm" data-action="open-offline-pwa">\u{1F4F1} \u79BB\u7EBF\u5927\u5C4F\u7248</button>':"",R="";C==="itinerary"?R=K(t):C==="monitor"?R=tt(t):R=et(t);let _=d.update_info,S="";if(_?.has_update&&_.update_level==="required"){let u=a?`<button class="mt-btn primary sm" data-action="request-upgrade" data-ver="${l(_.latest_version||"")}">\u26A1 \u4E00\u952E\u65E0\u635F\u5347\u7EA7</button>`:"";S=`
+    `).join(""),A=t.start_date||t.end_date?`<span class="mt-pill">\u{1F4C5} ${l([t.start_date,t.end_date].filter(Boolean).join(" ~ "))}</span>`:"",q=t.fx_display?`<span class="mt-pill accent">\u{1F4B1} ${l(t.fx_display)}</span>`:"",H=t.map_url&&r?`<button class="mt-btn sm" data-action="open-link" data-url="${l(t.map_url)}">${s("\u{1F5FA}\uFE0F Trip Map","\u{1F5FA}\uFE0F \u884C\u7A0B\u603B\u56FE")}</button>`:"",E=r&&(t.offline_pwa_url||i)?`<button class="mt-btn sm" data-action="open-offline-pwa">${s("\u{1F4F1} Offline Pocket","\u{1F4F1} \u79BB\u7EBF\u5927\u5C4F\u7248")}</button>`:"",T="";C==="itinerary"?T=et(t):C==="monitor"?T=nt(t):T=it(t);let y=u.update_info,P="";if(y?.has_update&&y.update_level==="required"){let d=o?`<button class="mt-btn primary sm" data-action="request-upgrade" data-ver="${l(y.latest_version||"")}">${s("\u26A1 Upgrade Now","\u26A1 \u4E00\u952E\u65E0\u635F\u5347\u7EA7")}</button>`:"";P=`
       <div style="margin:8px 0;padding:10px 12px;border-radius:12px;border:1px solid #E5B89B;background:#FDF2EB;color:#8C3D18;font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
         <div>
-          <strong>\u26A0\uFE0F MiniTrip \u91CD\u8981\u66F4\u65B0 v${l(_.latest_version||"")}</strong>
-          <div style="font-size:11px;opacity:0.9;margin-top:2px;">${l(_.summary||"\u5EFA\u8BAE\u7ACB\u5373\u66F4\u65B0\u4EE5\u83B7\u53D6\u6700\u65B0\u6BD4\u4EF7\u4E0E\u9884\u8BA2\u652F\u6301")}\uFF08\u884C\u7A0B\u4E0E\u8D26\u672C\u6570\u636E\u5B8C\u5168\u4FDD\u7559\uFF09</div>
+          <strong>\u26A0\uFE0F ${s(`MiniTrip Required Update v${l(y.latest_version||"")}`,`MiniTrip \u91CD\u8981\u66F4\u65B0 v${l(y.latest_version||"")}`)}</strong>
+          <div style="font-size:11px;opacity:0.9;margin-top:2px;">${l(y.summary||s("Recommended update with latest pricing & booking fixes","\u5EFA\u8BAE\u7ACB\u5373\u66F4\u65B0\u4EE5\u83B7\u53D6\u6700\u65B0\u6BD4\u4EF7\u4E0E\u9884\u8BA2\u652F\u6301"))}${s(" (all trip & ledger data preserved)","\uFF08\u884C\u7A0B\u4E0E\u8D26\u672C\u6570\u636E\u5B8C\u5168\u4FDD\u7559\uFF09")}</div>
         </div>
-        ${u}
+        ${d}
       </div>
-    `}else if(_?.has_update&&_.update_level==="optional"&&J!==(_.latest_version||"")){let u=a?`<button class="mt-btn sm" data-action="request-upgrade" data-ver="${l(_.latest_version||"")}">\u5347\u7EA7</button>`:"";S=`
+    `}else if(y?.has_update&&y.update_level==="optional"&&X!==(y.latest_version||"")){let d=o?`<button class="mt-btn sm" data-action="request-upgrade" data-ver="${l(y.latest_version||"")}">${s("Upgrade","\u5347\u7EA7")}</button>`:"";P=`
       <div style="margin:8px 0;padding:7px 10px;border-radius:10px;border:1px solid #E8DFD1;background:#FAF6F0;color:#6B5F54;font-size:11px;display:flex;align-items:center;justify-content:space-between;gap:8px;">
-        <span>\u2728 \u53D1\u73B0\u65B0\u7248\u672C <strong>v${l(_.latest_version||"")}</strong>${_.summary?`\uFF08${l(_.summary)}\uFF09`:""}</span>
+        <span>\u2728 ${s("Update available","\u53D1\u73B0\u65B0\u7248\u672C")} <strong>v${l(y.latest_version||"")}</strong>${y.summary?` (${l(y.summary)})`:""}</span>
         <span style="display:inline-flex;align-items:center;gap:6px;">
-          ${u}
-          <button class="mt-btn sm" data-action="dismiss-update" data-ver="${l(_.latest_version||"")}" aria-label="\u5173\u95ED">\u2715</button>
+          ${d}
+          <button class="mt-btn sm" data-action="dismiss-update" data-ver="${l(y.latest_version||"")}" aria-label="${s("Dismiss","\u5173\u95ED")}">\u2715</button>
         </span>
       </div>
-    `}H.innerHTML=`
+    `}I.innerHTML=`
     <div class="mt-header">
       <div class="mt-brand-group">
         <div class="mt-logo">MT</div>
-        <select class="mt-trip-select" data-action="switch-trip" ${i?"":"disabled"} aria-label="\u5207\u6362\u884C\u7A0B">
-          ${o}
+        <select class="mt-trip-select" data-action="switch-trip" ${i?"":"disabled"} aria-label="${s("Switch trip","\u5207\u6362\u884C\u7A0B")}">
+          ${c}
         </select>
       </div>
       <div class="mt-header-controls">
-        <div class="mt-tabs" role="tablist">${M}</div>
-        ${r}
+        <div class="mt-tabs" role="tablist">${R}</div>
+        ${a}
       </div>
     </div>
 
-    ${S}
+    ${P}
 
     <div class="mt-meta-row">
-      ${T}
-      <span class="mt-pill">\u{1F465} ${l(t.members.join("\u3001"))}</span>
-      ${I}
-      ${L}
       ${A}
+      <span class="mt-pill">\u{1F465} ${l(t.members.join(U()?"\u3001":", "))}</span>
+      ${q}
+      ${H}
+      ${E}
     </div>
 
-    ${R}
+    ${T}
 
     <div class="mt-footer">
-      <span>MiniTrip MCP App \xB7 \u4EA4\u4E92\u72B6\u6001\u5B9E\u65F6\u5199\u5165 SQLite</span>
-      <span>\u652F\u6301\u5168\u5C4F\u5C55\u5F00\u4E0E\u96F6\u670D\u52A1\u5668\u79BB\u7EBF PWA</span>
+      <span>${s("MiniTrip MCP App \xB7 Live sync to local SQLite","MiniTrip MCP App \xB7 \u4EA4\u4E92\u72B6\u6001\u5B9E\u65F6\u5199\u5165 SQLite")}</span>
+      <span>${s("Fullscreen & Zero-Server Offline PWA Ready","\u652F\u6301\u5168\u5C4F\u5C55\u5F00\u4E0E\u96F6\u670D\u52A1\u5668\u79BB\u7EBF PWA")}</span>
     </div>
-  `}async function E(n,e){if(!v)return m("\u5F53\u524D\u4E3A\u9759\u6001\u9884\u89C8\u6A21\u5F0F\uFF0C\u8FDE\u63A5 MCP Host \u540E\u53EF\u5B9E\u65F6\u5199\u5165\u3002"),null;try{let t=await y.callServerTool({name:n,arguments:e});if(t.isError)return m("\u64CD\u4F5C\u8FD4\u56DE\u5F02\u5E38\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002"),null;let i=t.structuredContent;return i&&typeof i=="object"?i:null}catch(t){return m(`\u8C03\u7528\u5931\u8D25\uFF1A${t instanceof Error?t.message:String(t)}`),null}}H.addEventListener("click",async n=>{let e=n.target?.closest("[data-action]");if(!e)return;let t=e.dataset.action;if(t==="toggle-display-mode"&&v){let i=N==="fullscreen"?"inline":"fullscreen";try{N=(await y.requestDisplayMode({mode:i})).mode,k()}catch(s){m(`\u5207\u6362\u5168\u5C4F\u5931\u8D25\uFF1A${s instanceof Error?s.message:String(s)}`)}return}if(t==="switch-tab"){let i=e.dataset.tab;if(i==="itinerary"||i==="monitor"||i==="ledger"){C=i,k();let s=d?.active_trip;if(i==="ledger"&&s&&v&&b?.serverTools&&s.pending_receipts.length>0&&s.pending_receipts.every(a=>!a.thumb_data_uri)){let a=await E("app_load_workspace",{trip_id:s.id,view:"ledger"});a&&w(a,!0)}}return}if(t==="select-day"){let i=Number(e.dataset.dayId);Number.isFinite(i)&&(P=i,k());return}if(t==="open-offline-pwa"&&d?.active_trip){let i=d.active_trip.id,s=d.active_trip.offline_pwa_url||"";if(!s&&v&&b?.serverTools){m("\u6B63\u5728\u751F\u6210\u96F6\u670D\u52A1\u5668\u79BB\u7EBF\u94FE\u63A5\u2026");try{let a=await y.callServerTool({name:"app_get_offline_link",arguments:{trip_id:i}}),c=a.structuredContent;if(a.isError||c?.error){m(`\u751F\u6210\u79BB\u7EBF\u94FE\u63A5\u5931\u8D25\uFF1A${c?.error||"\u670D\u52A1\u7AEF\u8FD4\u56DE\u5F02\u5E38"}`);return}c?.offline_url&&q(c.offline_url)&&(s=c.offline_url,d?.active_trip?.id===i&&(d.active_trip.offline_pwa_url=s))}catch(a){m(`\u751F\u6210\u79BB\u7EBF\u94FE\u63A5\u5931\u8D25\uFF1A${a instanceof Error?a.message:String(a)}`);return}}if(!s||!q(s)){m("\u6682\u65E0\u6CD5\u751F\u6210\u79BB\u7EBF\u94FE\u63A5\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002");return}if(v&&b?.openLinks)try{(await y.openLink({url:s})).isError&&m("\u5BBF\u4E3B\u62E6\u622A\u4E86\u5916\u94FE\u8DF3\u8F6C\u3002")}catch(a){m(`\u6253\u5F00\u79BB\u7EBF\u94FE\u63A5\u5931\u8D25\uFF1A${a instanceof Error?a.message:String(a)}`)}else v?m(`\u8BF7\u624B\u52A8\u8BBF\u95EE\uFF1A${s}`):window.open(s,"_blank","noopener,noreferrer");return}if(t==="open-link"){let i=e.dataset.url;if(!i||!q(i)){m("\u5DF2\u62E6\u622A\u4E0D\u5B89\u5168\u7684\u975E http/https \u94FE\u63A5\u3002");return}if(v&&b?.openLinks)try{(await y.openLink({url:i})).isError&&m("\u5BBF\u4E3B\u62E6\u622A\u4E86\u5916\u94FE\u8DF3\u8F6C\u3002")}catch(s){m(`\u6253\u5F00\u94FE\u63A5\u5931\u8D25\uFF1A${s instanceof Error?s.message:String(s)}`)}else v?m(`\u8BF7\u624B\u52A8\u8BBF\u95EE\uFF1A${i}`):window.open(i,"_blank","noopener,noreferrer");return}if(t==="toggle-task"&&d?.active_trip){let i=Number(e.dataset.dayId),s=Number(e.dataset.line),c=d.active_trip.days.find(o=>o.id===i)?.tasks.find(o=>o.line_index===s);c&&(c.checked=!c.checked,k());let r=await E("app_toggle_task",{trip_id:d.active_trip.id,day_id:i,line_index:s});r&&w(r,!0);return}if(t==="toggle-day-complete"&&d?.active_trip){let i=Number(e.dataset.dayId),s=await E("app_toggle_day_complete",{trip_id:d.active_trip.id,day_id:i});s&&(w(s,!0),m("\u65E5\u7A0B\u5B8C\u6210\u72B6\u6001\u5DF2\u540C\u6B65"));return}if(t==="check-watch"&&d?.active_trip){let i=Number(e.dataset.watchId);U=i,k();try{let s=await E("app_check_watch",{watch_id:i,trip_id:d.active_trip.id});s&&(w(s,!0),m("\u5DF2\u5237\u65B0\u591A\u5E73\u53F0\u5B9E\u65F6\u62A5\u4EF7"))}finally{U=null,k()}return}if(t==="host-verify-watch"&&d?.active_trip&&v&&b?.message){let i=e.dataset.watchId,s=e.dataset.watchName||`\u76D1\u63A7 #${i}`;try{await y.sendMessage({role:"user",content:[{type:"text",text:`\u8BF7\u8C03\u7528 watch(action="verification_brief", watch_id=${i}) \u83B7\u53D6\u300C${s}\u300D\u7684\u7CBE\u51C6\u7B5B\u9009\u53E3\u5F84\u4E0E\u76EE\u6807\u94FE\u63A5\uFF0C\u7528\u4F60\u7684\u4E91\u7AEF\u767B\u5F55\u6D4F\u89C8\u5668\u6838\u9A8C\u771F\u5B9E\u542B\u7A0E\u603B\u4EF7\u540E\uFF0C\u901A\u8FC7 watch(action="record_verified_quote", watch_id=${i}, ...) \u5199\u56DE MiniTrip\u3002`}]}),m("\u5DF2\u901A\u77E5 Personal Agent \u63A5\u529B\u6838\u9A8C")}catch(a){m(`\u901A\u77E5 Agent \u5931\u8D25\uFF1A${a instanceof Error?a.message:String(a)}`)}return}if(t==="ask-ocr"&&d?.active_trip&&v&&b?.message){let i=e.dataset.receiptId;try{await y.sendMessage({role:"user",content:[{type:"text",text:`\u8BF7\u8C03\u7528 ledger(action="get_receipt", trip_id=${d.active_trip.id}, data={"receipt_id": ${i}}) \u8BFB\u53D6\u884C\u7A0B #${d.active_trip.id} \u91CC\u5F85\u786E\u8BA4\u7684\u5C0F\u7968 #${i} \u56FE\u50CF\uFF0C\u8BC6\u522B\u5546\u6237\u4E0E\u539F\u5E01\u79CD\u91D1\u989D\u5E76\u5E2E\u6211\u5165\u8D26\u3002`}]}),m("\u5DF2\u53D1\u9001\u7ED9 Personal Agent \u8BC6\u56FE")}catch(s){m(`\u53D1\u9001\u8BC6\u56FE\u8BF7\u6C42\u5931\u8D25\uFF1A${s instanceof Error?s.message:String(s)}`)}return}if(t==="starter-prompt"&&v&&b?.message){try{await y.sendMessage({role:"user",content:[{type:"text",text:"\u5E2E\u6211\u89C4\u5212\u4E00\u8D9F 5 \u5929\u65C5\u884C\uFF0C\u6309\u5929\u5199\u5165 MiniTrip \u5E76\u9644\u4E0A\u5730\u56FE\u4E0E\u6BD4\u4EF7\u76D1\u63A7\u3002"}]})}catch(i){m(`\u53D1\u9001\u8BF7\u6C42\u5931\u8D25\uFF1A${i instanceof Error?i.message:String(i)}`)}return}if(t==="dismiss-update"){J=e.dataset.ver||"",k();return}if(t==="request-upgrade"&&v&&b?.message){let i=e.dataset.ver?` v${e.dataset.ver}`:"";try{await y.sendMessage({role:"user",content:[{type:"text",text:`\u8BF7\u5E2E\u6211\u65E0\u635F\u66F4\u65B0 MiniTrip \u5230\u6700\u65B0\u7248\u672C${i}\u5E76\u91CD\u542F\u670D\u52A1\uFF08\u4FDD\u7559 data/ \u4E0E .env\uFF09\u3002`}]}),m("\u5DF2\u901A\u77E5 Personal Agent \u6267\u884C\u65E0\u635F\u5347\u7EA7")}catch(s){m(`\u53D1\u9001\u5347\u7EA7\u8BF7\u6C42\u5931\u8D25\uFF1A${s instanceof Error?s.message:String(s)}`)}}});H.addEventListener("change",async n=>{let e=n.target;if(!e||e.dataset.action!=="switch-trip")return;let t=Number(e.value);if(!Number.isFinite(t))return;let i=await E("app_load_workspace",{trip_id:t,view:C});i&&w(i,!0)});H.addEventListener("submit",async n=>{let e=n.target;if(!e||e.dataset.form!=="confirm-receipt"||!d?.active_trip)return;n.preventDefault();let t=Number(e.dataset.receiptId),i=new FormData(e),s=String(i.get("title")||"").trim(),a=Number(i.get("amount")),c=String(i.get("currency")||"CNY").trim().toUpperCase();if(!s||!Number.isFinite(a)||a<=0){m("\u8BF7\u586B\u5199\u5B8C\u6574\u9879\u76EE\u540D\u4E0E\u6709\u6548\u91D1\u989D");return}z=t,k();try{let r=await E("app_confirm_receipt",{trip_id:d.active_trip.id,receipt_id:t,title:s,amount:a,currency:c,paid_by:d.active_trip.members[0]||"\u6211",split_between:d.active_trip.members});r&&(w(r,!0),m(`\u5DF2\u5165\u8D26\uFF1A${s} (${c} ${$(a)})`))}finally{z=null,k()}});y.ontoolinput=n=>{let e=n?.arguments||{};typeof e.view=="string"&&(C=X(e.view))};y.ontoolresult=n=>{let e=n?.structuredContent;e&&typeof e=="object"&&"trips"in e&&w(e,!1)};y.onhostcontextchanged=n=>{Y(n)};async function nt(){let n=window;if(window.parent===window){if(n.__MINITRIP_PREVIEW_SNAPSHOT__){w(n.__MINITRIP_PREVIEW_SNAPSHOT__,!1);return}w({trips:[],active_trip:null,view:"itinerary",surface_hint:"workspace"},!1);return}try{await y.connect(),v=!0,b=y.getHostCapabilities(),Y(y.getHostContext()),window.setTimeout(async()=>{if(!d&&b?.serverTools){let e=await E("app_load_workspace",{view:C});e&&w(e,!1)}},600)}catch(e){console.warn("MiniTrip MCP App connect fallback:",e),d||w({trips:[],active_trip:null,view:"itinerary",surface_hint:"workspace"},!1)}}nt();})();
+  `}async function S(n,e){if(!b)return g(s("Static preview mode\u2014connect an MCP host for live writes.","\u5F53\u524D\u4E3A\u9759\u6001\u9884\u89C8\u6A21\u5F0F\uFF0C\u8FDE\u63A5 MCP Host \u540E\u53EF\u5B9E\u65F6\u5199\u5165\u3002")),null;try{let t=await _.callServerTool({name:n,arguments:e});if(t.isError)return g(s("Action returned an error. Please retry.","\u64CD\u4F5C\u8FD4\u56DE\u5F02\u5E38\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002")),null;let i=t.structuredContent;return i&&typeof i=="object"?i:null}catch(t){return g(`${s("Call failed","\u8C03\u7528\u5931\u8D25")}: ${t instanceof Error?t.message:String(t)}`),null}}I.addEventListener("click",async n=>{let e=n.target?.closest("[data-action]");if(!e)return;let t=e.dataset.action;if(t==="toggle-display-mode"&&b){let i=D==="fullscreen"?"inline":"fullscreen";try{D=(await _.requestDisplayMode({mode:i})).mode,x()}catch(r){g(`${s("Display mode switch failed","\u5207\u6362\u5168\u5C4F\u5931\u8D25")}: ${r instanceof Error?r.message:String(r)}`)}return}if(t==="switch-tab"){let i=e.dataset.tab;if(i==="itinerary"||i==="monitor"||i==="ledger"){C=i,x();let r=u?.active_trip;if(i==="ledger"&&r&&b&&h?.serverTools&&r.pending_receipts.length>0&&r.pending_receipts.every(o=>!o.thumb_data_uri)){let o=await S("app_load_workspace",{trip_id:r.id,view:"ledger"});o&&M(o,!0)}}return}if(t==="select-day"){let i=Number(e.dataset.dayId);Number.isFinite(i)&&(N=i,x());return}if(t==="open-offline-pwa"&&u?.active_trip){let i=u.active_trip.id,r=u.active_trip.offline_pwa_url||"";if(!r&&b&&h?.serverTools){g(s("Generating zero-server offline link\u2026","\u6B63\u5728\u751F\u6210\u96F6\u670D\u52A1\u5668\u79BB\u7EBF\u94FE\u63A5\u2026"));try{let o=await _.callServerTool({name:"app_get_offline_link",arguments:{trip_id:i}}),p=o.structuredContent;if(o.isError||p?.error){g(`${s("Offline link failed","\u751F\u6210\u79BB\u7EBF\u94FE\u63A5\u5931\u8D25")}: ${p?.error||s("Server error","\u670D\u52A1\u7AEF\u8FD4\u56DE\u5F02\u5E38")}`);return}p?.offline_url&&F(p.offline_url)&&(r=p.offline_url,u?.active_trip?.id===i&&(u.active_trip.offline_pwa_url=r))}catch(o){g(`${s("Offline link failed","\u751F\u6210\u79BB\u7EBF\u94FE\u63A5\u5931\u8D25")}: ${o instanceof Error?o.message:String(o)}`);return}}if(!r||!F(r)){g(s("Unable to generate offline link right now.","\u6682\u65E0\u6CD5\u751F\u6210\u79BB\u7EBF\u94FE\u63A5\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002"));return}if(b&&h?.openLinks)try{(await _.openLink({url:r})).isError&&g(s("Host blocked external link navigation.","\u5BBF\u4E3B\u62E6\u622A\u4E86\u5916\u94FE\u8DF3\u8F6C\u3002"))}catch(o){g(`${s("Failed to open offline link","\u6253\u5F00\u79BB\u7EBF\u94FE\u63A5\u5931\u8D25")}: ${o instanceof Error?o.message:String(o)}`)}else b?g(`${s("Open manually","\u8BF7\u624B\u52A8\u8BBF\u95EE")}: ${r}`):window.open(r,"_blank","noopener,noreferrer");return}if(t==="open-link"){let i=e.dataset.url;if(!i||!F(i)){g(s("Blocked unsafe non-http(s) URL.","\u5DF2\u62E6\u622A\u4E0D\u5B89\u5168\u7684\u975E http/https \u94FE\u63A5\u3002"));return}if(b&&h?.openLinks)try{(await _.openLink({url:i})).isError&&g(s("Host blocked external link navigation.","\u5BBF\u4E3B\u62E6\u622A\u4E86\u5916\u94FE\u8DF3\u8F6C\u3002"))}catch(r){g(`${s("Failed to open link","\u6253\u5F00\u94FE\u63A5\u5931\u8D25")}: ${r instanceof Error?r.message:String(r)}`)}else b?g(`${s("Open manually","\u8BF7\u624B\u52A8\u8BBF\u95EE")}: ${i}`):window.open(i,"_blank","noopener,noreferrer");return}if(t==="toggle-task"&&u?.active_trip){let i=Number(e.dataset.dayId),r=Number(e.dataset.line),p=u.active_trip.days.find(c=>c.id===i)?.tasks.find(c=>c.line_index===r);p&&(p.checked=!p.checked,x());let a=await S("app_toggle_task",{trip_id:u.active_trip.id,day_id:i,line_index:r});a&&M(a,!0);return}if(t==="toggle-day-complete"&&u?.active_trip){let i=Number(e.dataset.dayId),r=await S("app_toggle_day_complete",{trip_id:u.active_trip.id,day_id:i});r&&(M(r,!0),g(s("Day status synced","\u65E5\u7A0B\u5B8C\u6210\u72B6\u6001\u5DF2\u540C\u6B65")));return}if(t==="check-watch"&&u?.active_trip){let i=Number(e.dataset.watchId);O=i,x();try{let r=await S("app_check_watch",{watch_id:i,trip_id:u.active_trip.id});r&&(M(r,!0),g(s("Live quotes refreshed","\u5DF2\u5237\u65B0\u591A\u5E73\u53F0\u5B9E\u65F6\u62A5\u4EF7")))}finally{O=null,x()}return}if(t==="host-verify-watch"&&u?.active_trip&&b&&h?.message){let i=e.dataset.watchId,r=e.dataset.watchName||`Watch #${i}`,p=e.dataset.watchMode==="availability"?s(`Please call watch(action="verification_brief", watch_id=${i}) to inspect "${r}", verify live availability in your read-only cloud browser, and write back via watch(action="record_verified_quote", watch_id=${i}, data={"is_available": true|false, "state_text": "..."}).`,`\u8BF7\u8C03\u7528 watch(action="verification_brief", watch_id=${i}) \u83B7\u53D6\u300C${r}\u300D\u7684\u6838\u9A8C\u94FE\u63A5\uFF0C\u7528\u4F60\u7684\u53EA\u8BFB\u4E91\u6D4F\u89C8\u5668\u6838\u9A8C\u5B9E\u65F6\u653E\u4F4D\u72B6\u6001\u540E\uFF0C\u901A\u8FC7 watch(action="record_verified_quote", watch_id=${i}, data={"is_available": true|false, "state_text": "..."}) \u5199\u56DE MiniTrip\u3002`):s(`Please call watch(action="verification_brief", watch_id=${i}) to get exact filters and URLs for "${r}", verify the true tax-included total in your read-only cloud browser, and write back via watch(action="record_verified_quote", watch_id=${i}, ...).`,`\u8BF7\u8C03\u7528 watch(action="verification_brief", watch_id=${i}) \u83B7\u53D6\u300C${r}\u300D\u7684\u7CBE\u51C6\u7B5B\u9009\u53E3\u5F84\u4E0E\u76EE\u6807\u94FE\u63A5\uFF0C\u7528\u4F60\u7684\u4E91\u7AEF\u767B\u5F55\u6D4F\u89C8\u5668\u6838\u9A8C\u771F\u5B9E\u542B\u7A0E\u603B\u4EF7\u540E\uFF0C\u901A\u8FC7 watch(action="record_verified_quote", watch_id=${i}, ...) \u5199\u56DE MiniTrip\u3002`);try{await _.sendMessage({role:"user",content:[{type:"text",text:p}]}),g(s("Sent verification request to Agent","\u5DF2\u901A\u77E5 Personal Agent \u63A5\u529B\u6838\u9A8C"))}catch(a){g(`${s("Failed to notify Agent","\u901A\u77E5 Agent \u5931\u8D25")}: ${a instanceof Error?a.message:String(a)}`)}return}if(t==="ask-ocr"&&u?.active_trip&&b&&h?.message){let i=e.dataset.receiptId,r=s(`Please call ledger(action="get_receipt", trip_id=${u.active_trip.id}, data={"receipt_id": ${i}}) to read pending receipt #${i} for trip #${u.active_trip.id}, extract merchant, amount, and original currency, and log the expense.`,`\u8BF7\u8C03\u7528 ledger(action="get_receipt", trip_id=${u.active_trip.id}, data={"receipt_id": ${i}}) \u8BFB\u53D6\u884C\u7A0B #${u.active_trip.id} \u91CC\u5F85\u786E\u8BA4\u7684\u5C0F\u7968 #${i} \u56FE\u50CF\uFF0C\u8BC6\u522B\u5546\u6237\u4E0E\u539F\u5E01\u79CD\u91D1\u989D\u5E76\u5E2E\u6211\u5165\u8D26\u3002`);try{await _.sendMessage({role:"user",content:[{type:"text",text:r}]}),g(s("Sent receipt to Personal Agent for OCR","\u5DF2\u53D1\u9001\u7ED9 Personal Agent \u8BC6\u56FE"))}catch(o){g(`${s("OCR request failed","\u53D1\u9001\u8BC6\u56FE\u8BF7\u6C42\u5931\u8D25")}: ${o instanceof Error?o.message:String(o)}`)}return}if(t==="starter-prompt"&&b&&h?.message){try{await _.sendMessage({role:"user",content:[{type:"text",text:s("Help me plan a 5-day trip in chat first, then load the confirmed itinerary into MiniTrip with maps and price monitors.","\u5148\u5728\u804A\u5929\u91CC\u5E2E\u6211\u89C4\u5212\u4E00\u8D9F 5 \u5929\u65C5\u884C\uFF0C\u786E\u8BA4\u540E\u518D\u5199\u5165 MiniTrip \u5E76\u9644\u4E0A\u5730\u56FE\u4E0E\u6BD4\u4EF7\u76D1\u63A7\u3002")}]})}catch(i){g(`${s("Request failed","\u53D1\u9001\u8BF7\u6C42\u5931\u8D25")}: ${i instanceof Error?i.message:String(i)}`)}return}if(t==="dismiss-update"){X=e.dataset.ver||"",x();return}if(t==="request-upgrade"&&b&&h?.message){let i=e.dataset.ver?` v${e.dataset.ver}`:"";try{await _.sendMessage({role:"user",content:[{type:"text",text:s(`Please run a lossless MiniTrip upgrade to the latest version${i} (keep data/ and .env untouched).`,`\u8BF7\u5E2E\u6211\u65E0\u635F\u66F4\u65B0 MiniTrip \u5230\u6700\u65B0\u7248\u672C${i}\u5E76\u91CD\u542F\u670D\u52A1\uFF08\u4FDD\u7559 data/ \u4E0E .env\uFF09\u3002`)}]}),g(s("Sent lossless upgrade request to Agent","\u5DF2\u901A\u77E5 Personal Agent \u6267\u884C\u65E0\u635F\u5347\u7EA7"))}catch(r){g(`${s("Upgrade request failed","\u53D1\u9001\u5347\u7EA7\u8BF7\u6C42\u5931\u8D25")}: ${r instanceof Error?r.message:String(r)}`)}}});I.addEventListener("change",async n=>{let e=n.target;if(!e||e.dataset.action!=="switch-trip")return;let t=Number(e.value);if(!Number.isFinite(t))return;let i=await S("app_load_workspace",{trip_id:t,view:C});i&&M(i,!0)});I.addEventListener("submit",async n=>{let e=n.target;if(!e||e.dataset.form!=="confirm-receipt"||!u?.active_trip)return;n.preventDefault();let t=Number(e.dataset.receiptId),i=new FormData(e),r=String(i.get("title")||"").trim(),o=Number(i.get("amount")),p=String(i.get("currency")||(U()?"CNY":"USD")).trim().toUpperCase();if(!r||!Number.isFinite(o)||o<=0){g(s("Please enter a merchant name and valid amount.","\u8BF7\u586B\u5199\u5B8C\u6574\u9879\u76EE\u540D\u4E0E\u6709\u6548\u91D1\u989D"));return}z=t,x();try{let a=await S("app_confirm_receipt",{trip_id:u.active_trip.id,receipt_id:t,title:r,amount:o,currency:p,paid_by:u.active_trip.members[0]||(U()?"\u6211":"Me"),split_between:u.active_trip.members});a&&(M(a,!0),g(`${s("Logged","\u5DF2\u5165\u8D26")}: ${r} (${p} ${w(o)})`))}finally{z=null,x()}});_.ontoolinput=n=>{let e=n?.arguments||{};typeof e.view=="string"&&(C=Y(e.view))};_.ontoolresult=n=>{let e=n?.structuredContent;e&&typeof e=="object"&&"trips"in e&&M(e,!1)};_.onhostcontextchanged=n=>{G(n)};async function st(){let n=window;if(window.parent===window){if(n.__MINITRIP_PREVIEW_SNAPSHOT__){M(n.__MINITRIP_PREVIEW_SNAPSHOT__,!1);return}M({trips:[],active_trip:null,view:"itinerary",surface_hint:"workspace"},!1);return}try{await _.connect(),b=!0,h=_.getHostCapabilities(),G(_.getHostContext()),window.setTimeout(async()=>{if(!u&&h?.serverTools){let e=await S("app_load_workspace",{view:C});e&&M(e,!1)}},600)}catch(e){console.warn("MiniTrip MCP App connect fallback:",e),u||M({trips:[],active_trip:null,view:"itinerary",surface_hint:"workspace"},!1)}}st();})();
 </script>
 </body>
 </html>

@@ -6,7 +6,7 @@ const basePath = (process.env.NEXT_PUBLIC_BASE_PATH || "").replace(/\/$/, "");
 
 export const metadata: Metadata = {
   title: "MiniTrip",
-  description: "行程、地图、价格监控与分摊账本",
+  description: "Itinerary, maps, multi-platform price monitor & multi-currency AA ledger",
   manifest: `${basePath}/manifest.json`,
   appleWebApp: {
     capable: true,
@@ -35,7 +35,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="zh-CN">
+    <html lang="en">
       <body className="min-h-screen bg-[#FBF8F3] text-[#2C2621] antialiased selection:bg-[#C96A3B]/20 selection:text-[#9A4720]">
         <ServiceWorkerRegistrar />
         {children}
