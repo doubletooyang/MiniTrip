@@ -16,7 +16,7 @@ Instead of forcing travelers to keep a laptop running or rent a VPS, MiniTrip ke
 | :--- | :--- |
 | **Zero-Server & Low-Memory (< 100–140 MB)** | Ready with just `uv sync` inside any Agent VM—no 800 MB Chromium binary, no resident web server, and **zero pre-seeded demo/sandbox trips**. Schedule `minitrip watch poll-due` via the host Agent's native cron for proactive drop/slot push alerts via 5 built-in native mobile channels (Bark, WeCom, Telegram, ServerChan, WxPusher). |
 | **Accuracy-First 3-Tier Price Monitor** | **Strict all-in tax-included totals** (unified multi-guest/multi-room totals, strict room keywords, breakfast, free cancellation, and `sold_out` alerts without blind fallback; flights explicitly flag any `unverified_filters` and strictly rank fully-verified quotes first).<br>**L1 Protocol Fast-Path**: SSRF-safe HTTP/2 direct + `fli` flight search + structured Google Hotels parsing.<br>**L2 Lightweight Cookie Jar & On-Demand Render**: Stores member cookies in `data/ota_cookies.json` (zero Chromium needed), supports `REMOTE_CDP_URL`, blocks images/fonts/trackers, captures structured Ctrip/Agoda/Trip.com XHR JSON, and tears down to 0 MB immediately.<br>**L3 Host Cloud-Browser Verification**: On CAPTCHA, member-only rates, or zero-Chromium Cloud VMs, exposes `verification_brief` so your host Agent verifies the true tax-included price or slot status in its own logged-in browser and writes back via `record_verified_quote` (strictly validated). |
-| **Fullscreen MCP App + Static Offline Pocket PWA** | **In-Agent Mini-Program (`ui://minitrip/app.html`, 44 KB)**: Single-file MCP Apps JSON-RPC 2.0 component with **`requestDisplayMode` fullscreen expand/collapse**, check-to-sink itinerary tasks, multi-OTA SVG sparklines, cloud-verify triggers, and remote receipt OCR via standard MCP `ImageContent`.<br>**Zero-Backend Offline Pocket PWA**: `trip(action="offline_link")` compresses the trip into a compact `#s=v2...` URL fragment (plus zero-Token `.html` pocket card & `.minitrip.json` export, **never touches any server**) and caches it into **IndexedDB** on first tap—browse itineraries, check off tasks, log **160+ currency expenses with live AA splits**, queue compressed receipt photo Blobs, and export native `.ics` calendar files in airplane mode, then copy/share `minitrip_sync_v1` back to your Agent idempotently. |
+| **Fullscreen MCP App + Static Offline Pocket PWA** | **In-Agent Mini-Program (`ui://minitrip/app.html`, 44 KB)**: Single-file MCP Apps JSON-RPC 2.0 component with **`requestDisplayMode` fullscreen expand/collapse**, check-to-sink itinerary tasks, multi-OTA SVG sparklines, cloud-verify triggers, and remote receipt OCR via standard MCP `ImageContent`.<br>**Zero-Backend Offline Pocket PWA**: `trip(action="offline_link")` compresses the trip into a compact `#s=v1...` URL fragment (plus zero-Token `.html` pocket card & `.minitrip.json` export, **never touches any server**) and caches it into **IndexedDB** on first tap—browse itineraries, check off tasks, log **160+ currency expenses with live AA splits**, queue compressed receipt photo Blobs, and export native `.ics` calendar files in airplane mode, then copy/share `minitrip_sync_v1` back to your Agent idempotently. |
 | **Ultra-Lean Agent Surface** | Default **Compact MCP exposes at most 7 high-semantic tools** (dynamically pruned via `bricks.json`, ~80% fewer tokens), plus a zero-context-overhead `minitrip` JSON CLI. |
 
 ---
@@ -28,10 +28,10 @@ Send this repository to your mobile or desktop Personal Agent (Meta Muse, OpenAI
 > “Download and set up `doubletooyang/MiniTrip` from GitHub for me.”
 
 Your Agent handles the full loop automatically:
-1. **Zero-Friction Setup**: Reads [`SKILL.md`](./SKILL.md), installs cleanly without bloating memory, and proactively kicks off trip planning in your language;
-2. **Chat-First Planning → One-Click Sync**: Refines your route in chat first, then syncs checkable daily itineraries, map links, and pre-trip booking links (tickets, eSIM, airport transfers);
+1. **Silent Setup → Chat First**: Reads [`SKILL.md`](./SKILL.md), installs quietly without popping up a blank UI or seeding demo trips, and starts planning your itinerary directly in chat;
+2. **Chat-First Planning → Populate & Reveal**: Refines your route in chat first, then writes your real checkable daily itinerary into MiniTrip and reveals it for the first time alongside map links and pre-trip booking cards (tickets, eSIM, airport transfers);
 3. **Accurate Monitoring & Proactive Alerts**: Watches hotels, flights, and scarce restaurant/ticket slots with zero blind guessing, escalating member rates or CAPTCHAs cleanly to L3 host-browser verification;
-4. **Offline Travel Kit**: Hands you a zero-server `#s=v2...` pocket PWA link / `.html` pocket card and `.ics` calendar before departure—and idempotently merges your offline edits & expenses when you're back online.
+4. **Offline Travel Kit**: Hands you a zero-server `#s=v1...` pocket PWA link / `.html` pocket card and `.ics` calendar before departure—and idempotently merges your offline edits & expenses when you're back online.
 
 ---
 
@@ -70,7 +70,7 @@ docker compose up -d --build
 ---
 
 ## Privacy & Compliance
-- All itineraries, ledgers, receipt photos, and optional cookies remain locally in `data/` (git-ignored). Zero-server `#s=v2...` / `#s=v1...` links decode strictly inside the user's mobile browser and never traverse a third-party backend.
+- All itineraries, ledgers, receipt photos, and optional cookies remain locally in `data/` (git-ignored). Zero-server `#s=v1...` links decode strictly inside the user's mobile browser and never traverse a third-party backend.
 - Monitoring uses polite intervals with jitter, pauses automatically on human verification / CAPTCHA, **never bypasses anti-bot checks**, and **never asks for plaintext passwords**.
 
 ## License

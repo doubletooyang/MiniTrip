@@ -1845,10 +1845,7 @@ def _register_app_only_tools(server: _BaseMCPServer) -> None:
             res = build_offline_pwa_link(trip_id=trip_id, emit_html_card=emit_html_card, cache_only_fx=True)
         except ValueError as exc:
             res = {"error": str(exc)}
-        return CallToolResult(
-            content=[TextContent(type="text", text=json.dumps(res, ensure_ascii=False))],
-            structuredContent=res,
-        )
+        return _ui_result(json.dumps(res, ensure_ascii=False), res)
 
 
 def _register_compact_tools(server: _BaseMCPServer, bricks_cfg: dict[str, Any]) -> list[str]:
@@ -1865,7 +1862,7 @@ def _register_compact_tools(server: _BaseMCPServer, bricks_cfg: dict[str, Any]) 
 
     @server.tool(name="open_minitrip", title="MiniTrip", meta=PANE_UI_META)
     def _open_minitrip(trip_id: int | None = None, view: str = "itinerary") -> CallToolResult:
-        """Open MiniTrip interactive mini-program inside the Personal Agent (side pane / full-page / inline). All args optional."""
+        """Open MiniTrip interactive mini-program inside the Personal Agent (side pane / full-page / inline). Do NOT call immediately after install before the user has chatted and confirmed their first itinerary; show MiniTrip only after a real trip has been written (or when the user explicitly asks to open an existing trip)."""
         snap = build_workspace_snapshot(trip_id=trip_id, view=view, surface_hint="workspace")
         active = snap.get("active_trip")
         summary = (
@@ -2035,7 +2032,7 @@ def _register_compact_tools(server: _BaseMCPServer, bricks_cfg: dict[str, Any]) 
         else:
             raw = json.dumps({"error": f"Unknown action or missing trip_id: {action}"}, ensure_ascii=False)
 
-        if act in ("offline_link", "export_snapshot", "export_offline_bundle", "export_ics", "export_md", "export_share"):
+        if act in ("list", "offline_link", "export_snapshot", "export_offline_bundle", "export_ics", "export_md", "export_share"):
             return CallToolResult(content=[TextContent(type="text", text=raw)])
 
         snap = build_workspace_snapshot(
@@ -2480,12 +2477,12 @@ def build_mcp_server(
         instructions=(
             "MiniTrip 是零服务器优先的 Personal Agent 旅行外骨骼（支持全屏 MCP App `ui://minitrip/app.html` + `#s=v1...` 离线口袋 PWA）。"
             "请先阅读 resource `minitrip://style-guide` 遵循五条铁律与六阶段工作流："
-            "装完仅用只读接口验活，严禁擅自往真实数据库预填任何示例/沙盒/测试行程，立刻主动破冰聊攻略；"
-            "用户确认后再按通用 Markdown 复选框规范排入 MiniTrip（每日日程务必使用 `- [ ]` 复选框）；"
-            "对机场快线/门票/eSIM 等恒价低波动产品不挂长期监控，改为一次性跨平台比价选出客观最低价并调 `watch(action='booking_link')` 推送早订卡片；"
-            "高波动酒店/机票按 1 句提问挂监控，遇会员价或验证码走 L3 `verification_brief` → 只读云浏览器核验（严禁代下单付款）→ `record_verified_quote` 回写；"
-            "出发前发 `trip(action='offline_link')` + `export_ics`，收到离线同步文本走 `apply_offline_sync` 幂等合并；"
-            "检测到 `update_required=true` 时主动提议无损升级（保留 `data/` 与 `.env`）。"
+            "1) 装完仅用无 UI 的只读接口静默验活（`bricks(action='get')`、CLI `minitrip bricks get` 或本地 `/api/health`），严禁预填任何示例/沙盒/测试行程，也**严禁在装完后立刻调用 `open_minitrip` 或弹出空白 MiniTrip 网页/小程序/离线链接**；"
+            "2) 先在纯聊天里主动破冰并陪用户聊透真实攻略，用户确认后再调用 `trip(action='create')` + `itinerary(action='upsert_day')`（每日可执行日程务必使用 `- [ ]` 复选框）一次性写入并首次展示装满真实攻略的 MiniTrip；"
+            "3) 对机场快线/门票/eSIM 等恒价低波动产品不挂长期监控，改为一次性跨平台比价选出客观最低价并调 `watch(action='booking_link')` 推送早订卡片；"
+            "4) 高波动酒店/机票按 1 句提问挂监控，遇会员价或验证码走 L3 `verification_brief` → 只读云浏览器核验（严禁代下单付款）→ `record_verified_quote` 回写；"
+            "5) 出发前发 `trip(action='offline_link')` + `export_ics`，收到离线同步文本走 `apply_offline_sync` 幂等合并；"
+            "6) 检测到 `update_required=true` 时主动提议无损升级（保留 `data/` 与 `.env`）。"
         ),
     )
 

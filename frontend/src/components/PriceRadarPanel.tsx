@@ -682,8 +682,8 @@ export default function PriceRadarPanel({
                 required
                 placeholder={
                   newWatch.watch_mode === "availability"
-                    ? "名称（如 银座寿司 TableCheck 放位）"
-                    : "标的（如 新宿东急 Stay / PVG -> NRT）"
+                    ? "名称（如 热门餐厅或限量门票预约放位）"
+                    : "标的（如 酒店全名 / 出发机场 -> 到达机场）"
                 }
                 value={newWatch.name}
                 onChange={(e) => setNewWatch({ ...newWatch, name: e.target.value })}

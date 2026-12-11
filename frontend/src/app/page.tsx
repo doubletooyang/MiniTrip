@@ -2320,13 +2320,13 @@ export default function MiniTripWorkspace() {
             <h3 className="text-base font-bold text-[#2C2621]">新建行程</h3>
             <input
               required
-              placeholder="行程标题（如 2027 关西 10 日）"
+              placeholder="行程标题（如 5 日自由行）"
               value={newTripForm.title}
               onChange={(e) => setNewTripForm({ ...newTripForm, title: e.target.value })}
               className="w-full rounded-xl border border-[#DFD4C5] bg-[#FBF8F3] px-3 py-2 text-sm"
             />
             <input
-              placeholder="目的地（如 大阪 / 京都 / 奈良）"
+              placeholder="目的地（城市 / 国家）"
               value={newTripForm.destination}
               onChange={(e) => setNewTripForm({ ...newTripForm, destination: e.target.value })}
               className="w-full rounded-xl border border-[#DFD4C5] bg-[#FBF8F3] px-3 py-2 text-sm"
