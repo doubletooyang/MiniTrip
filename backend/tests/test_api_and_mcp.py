@@ -1135,30 +1135,30 @@ def test_two_tier_version_update_checker_and_mcp_prompting(client: TestClient, c
     )
 
     cur = get_current_version()
-    assert cur == "0.7.0"
+    assert cur == "0.8.0"
 
     # 1. Same version -> update_level="none"
-    same = evaluate_manifest_against_current("0.7.0", {"latest_version": "0.7.0", "min_required_version": "0.7.0", "update_level": "required"})
+    same = evaluate_manifest_against_current("0.8.0", {"latest_version": "0.8.0", "min_required_version": "0.8.0", "update_level": "required"})
     assert same["has_update"] is False and same["update_required"] is False and same["update_level"] == "none"
 
     # 2. Minor optional update -> optional, NOT required
     opt = evaluate_manifest_against_current(
-        "0.7.0",
-        {"latest_version": "0.7.1", "min_required_version": "0.7.0", "update_level": "optional", "summary": "Minor layout polish"},
+        "0.8.0",
+        {"latest_version": "0.8.1", "min_required_version": "0.8.0", "update_level": "optional", "summary": "Minor layout polish"},
     )
     assert opt["has_update"] is True and opt["update_required"] is False and opt["update_level"] == "optional"
     assert opt["summary"] == "Minor layout polish"
 
-    # 3. Major required update via `update_level="required"` OR `current < min_required_version` (including 0.6.1 -> 0.7.0!)
+    # 3. Major required update via `update_level="required"` OR `current < min_required_version` (including 0.7.0 -> 0.8.0!)
     req_by_flag = evaluate_manifest_against_current(
-        "0.6.1",
-        {"latest_version": "0.7.0", "min_required_version": "0.6.0", "update_level": "required", "summary": "English-first lightweight v0.7.0"},
+        "0.7.0",
+        {"latest_version": "0.8.0", "min_required_version": "0.6.0", "update_level": "required", "summary": "Dual-track monitoring v0.8.0"},
     )
     assert req_by_flag["has_update"] is True and req_by_flag["update_required"] is True and req_by_flag["update_level"] == "required"
 
     req_by_min = evaluate_manifest_against_current(
-        "0.6.1",
-        {"latest_version": "0.7.0", "min_required_version": "0.7.0", "update_level": "optional", "summary": "Core upgrade"},
+        "0.7.0",
+        {"latest_version": "0.8.0", "min_required_version": "0.8.0", "update_level": "optional", "summary": "Core upgrade"},
     )
     assert req_by_min["has_update"] is True and req_by_min["update_required"] is True and req_by_min["update_level"] == "required"
 
@@ -1174,8 +1174,8 @@ def test_two_tier_version_update_checker_and_mcp_prompting(client: TestClient, c
 
         # 5. Required update -> `/api/version`, CLI `minitrip version`, and `open_minitrip` emit high-priority notice
         fake_req = {
-            "latest_version": "0.8.0",
-            "min_required_version": "0.8.0",
+            "latest_version": "0.9.0",
+            "min_required_version": "0.9.0",
             "update_level": "required",
             "summary": "New provider upgrade",
         }
@@ -1191,12 +1191,12 @@ def test_two_tier_version_update_checker_and_mcp_prompting(client: TestClient, c
 
             assert cli.main(["version"]) == 0
             cli_ver = json.loads(capsys.readouterr().out)
-            assert cli_ver["update_level"] == "required" and cli_ver["latest_version"] == "0.8.0"
+            assert cli_ver["update_level"] == "required" and cli_ver["latest_version"] == "0.9.0"
 
         # 6. Optional update -> quiet in `open_minitrip` text (no nagging), still visible in `structured_content.update_info`
         fake_opt = {
-            "latest_version": "0.7.1",
-            "min_required_version": "0.7.0",
+            "latest_version": "0.8.1",
+            "min_required_version": "0.8.0",
             "update_level": "optional",
             "summary": "Icon polish",
         }
@@ -2805,3 +2805,609 @@ def test_l3_availability_verified_quote_dispatches_notification(client: TestClie
         assert mock_send.call_count == 1
         sent_urls = mock_send.call_args.args[0]
         assert "bark://testkey@api.day.app" in sent_urls
+
+
+def test_region_detection_and_platform_preferences(client: TestClient):
+    from app.services.bricks import (
+        DEFAULT_PLATFORM_PREFS,
+        detect_travel_region,
+        get_platform_prefs,
+        resolve_preferred_platforms,
+        save_bricks_config,
+    )
+
+    assert detect_travel_region(name="上海和平饭店", destination="上海") == "domestic"
+    assert detect_travel_region(city_or_route="SHA -> PEK", destination="北京") == "domestic"
+    assert detect_travel_region(name="Chengdu Taikoo Li") == "domestic"
+    # Watch-specific domestic stop inside a multi-city international trip still routes domestic
+    assert detect_travel_region(name="上海和平饭店", city_or_route="上海外滩", title="上海与东京双城游") == "domestic"
+    assert detect_travel_region(city_or_route="PVG -> NRT", destination="Tokyo") == "intl"
+    assert detect_travel_region(name="Hong Kong Island Shangri-La", destination="香港") == "intl"
+    assert detect_travel_region(name="Park Hyatt Tokyo", destination="东京") == "intl"
+    assert detect_travel_region(name="Zurich Hotel", destination="瑞士") == "intl"
+
+    # Default platform routing respects domestic vs international split and 1-2 platform cap
+    assert resolve_preferred_platforms(category="hotel", region="domestic") == ["ctrip"]
+    assert resolve_preferred_platforms(category="flight", region="domestic") == ["ctrip"]
+    assert resolve_preferred_platforms(category="hotel", region="intl") == ["trip", "booking"]
+    assert resolve_preferred_platforms(category="flight", region="intl") == ["google_flights", "trip"]
+
+    orig_prefs = get_platform_prefs()
+    try:
+        save_bricks_config(
+            {
+                "bricks": {
+                    "monitor": {
+                        "platform_prefs": {
+                            "configured": True,
+                            "domestic_hotel": ["ctrip", "fliggy", "meituan"],
+                            "intl_hotel": ["booking", "hotel_official"],
+                            "loyalty_notes": "携程黑钻 + Booking Genius L3",
+                        }
+                    }
+                }
+            }
+        )
+        updated = get_platform_prefs()
+        assert updated["configured"] is True
+        assert updated["loyalty_notes"] == "携程黑钻 + Booking Genius L3"
+        # Cap defaults to max 2 platforms even if 3 were stored
+        assert resolve_preferred_platforms(category="hotel", region="domestic") == ["ctrip", "fliggy"]
+        assert resolve_preferred_platforms(category="hotel", region="intl") == ["booking", "hotel_official"]
+    finally:
+        save_bricks_config({"bricks": {"monitor": {"platform_prefs": dict(orig_prefs or DEFAULT_PLATFORM_PREFS)}}})
+
+
+def test_agent_browser_first_watch_lifecycle_and_strict_evidence_contract(client: TestClient):
+    t = client.post(
+        "/api/trips",
+        json={"title": "上海与东京混合查价测试", "destination": "上海", "base_currency": "CNY"},
+    ).json()
+    tid = t["id"]
+    try:
+        # 1. Domestic hotel defaults to agent_browser + domestic + ctrip + pre-compiled brief
+        dom_res = json.loads(
+            mcp_server.add_price_watch(
+                trip_id=tid,
+                name="上海和平饭店",
+                category="hotel",
+                city_or_route="上海外滩",
+                check_in="2027-08-01",
+                check_out="2027-08-03",
+                currency="CNY",
+                adults=2,
+                rooms=1,
+                breakfast=True,
+                free_cancellation=True,
+            )
+        )
+        assert dom_res["execution_mode"] == "agent_browser"
+        assert dom_res["region"] == "domestic"
+        assert dom_res["platforms"] == ["ctrip"]
+        assert dom_res["platform_prefs_configured"] is False
+        brief = dom_res["verification_brief"]
+        assert brief["nights"] == 2
+        assert brief["playbook_ref"] == "references/browser_price_playbook.md"
+        assert len(brief["urls"]) == 1
+        assert brief["urls"][0]["platform_code"] == "ctrip"
+        assert brief["urls"][0]["is_canonical_detail"] is False
+        assert "2027-08-01" in brief["urls"][0]["url"]
+
+        dom_wid = dom_res["id"]
+
+        # 2. International flight auto-routes to intl + google_flights + trip
+        intl_res = json.loads(
+            mcp_server.add_price_watch(
+                trip_id=tid,
+                name="上海飞东京直飞",
+                category="flight",
+                city_or_route="PVG -> NRT",
+                check_in="2027-08-05",
+                currency="CNY",
+                max_stops=0,
+            )
+        )
+        assert intl_res["execution_mode"] == "agent_browser"
+        assert intl_res["region"] == "intl"
+        assert intl_res["platforms"] == ["google_flights", "trip"]
+        target_codes = [x["platform_code"] for x in intl_res["verification_brief"]["urls"]]
+        assert target_codes == ["google_flights", "trip"]
+
+        # 3. check_now defaults to agent_browser_required instead of running brittle scrapers
+        chk = json.loads(asyncio.run(mcp_server.check_price_watch_now(dom_wid)))
+        assert chk["status"] == "agent_browser_required"
+        assert chk["execution_mode"] == "agent_browser"
+        assert chk["verification_brief"]["watch_id"] == dom_wid
+
+        # 4. Compact MCP due_verification_batch & agent-first poll_due return pre-compiled briefs
+        srv, _ = mcp_server.build_mcp_server("compact")
+        batch_call = asyncio.run(
+            srv.call_tool("watch", {"action": "due_verification_batch", "trip_id": tid, "data": {"force": True}})
+        )
+        batch = json.loads(batch_call.content[0].text)
+        assert batch["schema"] == "minitrip.agent_verify_batch.v1"
+        assert batch["due_count"] == 2
+        assert len(batch["watches"]) == 2
+
+        poll_call = asyncio.run(
+            srv.call_tool("watch", {"action": "poll_due", "trip_id": tid, "data": {"force": True}})
+        )
+        polled = json.loads(poll_call.content[0].text)
+        assert polled["agent_verification_count"] == 2
+        assert len(polled["agent_verification_queue"]) == 2
+
+        # 5. Strict evidence contract rejects nightly price / wrong nights
+        bad_nights = json.loads(
+            asyncio.run(
+                mcp_server.record_watch_verified_quote(
+                    watch_id=dom_wid,
+                    platform_code="ctrip",
+                    price=2100.0,
+                    currency="CNY",
+                    nights=1,
+                    is_full_stay_total=True,
+                    tax_included=True,
+                    has_breakfast=True,
+                    free_cancellation=True,
+                    source_url="https://hotels.ctrip.com/hotels/detail/?hotelId=436187",
+                )
+            )
+        )
+        assert "error" in bad_nights
+        assert "晚" in bad_nights["error"] or "nights" in bad_nights["error"].lower()
+
+        bad_nightly = json.loads(
+            asyncio.run(
+                mcp_server.record_watch_verified_quote(
+                    watch_id=dom_wid,
+                    platform_code="ctrip",
+                    price=2100.0,
+                    currency="CNY",
+                    nights=2,
+                    is_full_stay_total=False,
+                    tax_included=True,
+                    has_breakfast=True,
+                    free_cancellation=True,
+                    source_url="https://hotels.ctrip.com/hotels/detail/?hotelId=436187",
+                )
+            )
+        )
+        assert "error" in bad_nightly
+        assert "全住期" in bad_nightly["error"] or "总价" in bad_nightly["error"] or "total" in bad_nightly["error"].lower()
+
+        # 6. Valid full-stay write-back caches canonical detail URL for 1-step repeat sweeps
+        ok_quote = json.loads(
+            asyncio.run(
+                mcp_server.record_watch_verified_quote(
+                    watch_id=dom_wid,
+                    platform_code="ctrip",
+                    price=4200.0,
+                    currency="CNY",
+                    nights=2,
+                    is_full_stay_total=True,
+                    tax_included=True,
+                    room_name="费尔蒙大床房（含双早）",
+                    has_breakfast=True,
+                    free_cancellation=True,
+                    member_tier="黑钻",
+                    tax_text="含税及服务费总价",
+                    source_url="https://hotels.ctrip.com/hotels/detail/?hotelId=436187&inDate=2027-08-01&outDate=2027-08-03",
+                    notify=False,
+                )
+            )
+        )
+        assert ok_quote["status"] == "ok"
+        assert ok_quote["price"] == 4200.0
+        assert ok_quote["member_tier"] == "黑钻"
+        assert ok_quote["canonical_url_cached"] is True
+
+        # Next verification_brief jumps directly to cached canonical detail URL
+        next_brief = json.loads(mcp_server.get_watch_verification_brief(dom_wid))
+        ctrip_target = next_brief["urls"][0]
+        assert ctrip_target["is_canonical_detail"] is True
+        assert "hotels.ctrip.com/hotels/detail/" in ctrip_target["url"]
+        assert "hotelId=436187" in ctrip_target["url"]
+
+        # 7. Phone App Screenshot capture works without source_url and records source_type + member_tier
+        app_quote = json.loads(
+            asyncio.run(
+                mcp_server.record_watch_verified_quote(
+                    watch_id=dom_wid,
+                    platform_code="fliggy",
+                    price=3980.0,
+                    currency="CNY",
+                    nights=2,
+                    is_full_stay_total=True,
+                    tax_included=True,
+                    room_name="费尔蒙大床房（含双早）",
+                    has_breakfast=True,
+                    free_cancellation=True,
+                    member_tier="88VIP",
+                    source_type="app_screenshot",
+                    tax_text="App 截图实付含税总价",
+                    notify=False,
+                )
+            )
+        )
+        assert app_quote["status"] == "ok"
+        assert app_quote["source_type"] == "app_screenshot"
+        assert app_quote["price"] == 3980.0
+
+        watches_list = client.get(f"/api/trips/{tid}/watches").json()
+        w_row = next(w for w in watches_list if w["id"] == dom_wid)
+        fliggy_q = next(q for q in (w_row.get("platform_quotes") or []) if q["platform_code"] == "fliggy")
+        assert fliggy_q["member_tier"] == "88VIP"
+        assert fliggy_q["source_type"] == "app_screenshot"
+    finally:
+        client.delete(f"/api/trips/{tid}")
+
+
+def test_entry_level_model_cognitive_offloading_stack(client: TestClient):
+    """Tests the 3-pillar cognitive-offloading stack for entry-level models:
+    1) Pre-filtered deep links (Google Flights nonstop/airline/one-way/curr, Booking nflt, keyword dedup)
+    2) Read-only in-browser DOM Price Distiller attached once per brief / once per batch
+    3) Backend math verifier (base + tax == price), multi-night nightly-rate radar, and >30% double-check gate
+    """
+    t = client.post(
+        "/api/trips",
+        json={"title": "莫斯科与巴厘岛实测架构", "destination": "Bali", "base_currency": "CNY"},
+    ).json()
+    tid = t["id"]
+    try:
+        # 1. Flight watch: MU592 Moscow SVO -> Shanghai PVG (pre-filters nonstop + China Eastern + one way + curr)
+        flt = json.loads(
+            mcp_server.add_price_watch(
+                trip_id=tid,
+                name="东航 MU592 莫斯科飞上海",
+                category="flight",
+                city_or_route="SVO -> PVG",
+                check_in="2027-02-03",
+                currency="CNY",
+                max_stops=0,
+            )
+        )
+        flt_brief = flt["verification_brief"]
+        gf_url = next(u["url"] for u in flt_brief["urls"] if u["platform_code"] == "google_flights")
+        assert "/travel/flights/booking?tfs=" in gf_url
+        assert "curr=CNY" in gf_url
+        assert "MU592" in flt_brief["target_keywords"]
+        assert "distill_script" in flt_brief and "getComputedStyle" in flt_brief["distill_script"]
+        assert "REWARD_NOISE_RE" in flt_brief["distill_script"]
+        assert "TOTAL_LINE_RE" in flt_brief["distill_script"]
+        assert "inheritRoomTitle" in flt_brief["distill_script"]
+        assert "summary_lines" in flt_brief["distill_script"]
+
+        # General flight without specific flight number compiles to `/travel/flights/search?tfs=...`
+        flt_gen = json.loads(
+            mcp_server.add_price_watch(
+                trip_id=tid,
+                name="莫斯科飞上海直飞",
+                category="flight",
+                city_or_route="SVO -> PVG",
+                check_in="2027-02-03",
+                currency="CNY",
+                max_stops=0,
+                airlines=["MU"],
+            )
+        )
+        gf_gen_url = next(
+            u["url"] for u in flt_gen["verification_brief"]["urls"] if u["platform_code"] == "google_flights"
+        )
+        assert "/travel/flights/search?tfs=" in gf_gen_url and "curr=CNY" in gf_gen_url
+
+        # 2. Hotel watch: Bali Renaissance 4 nights (clean Booking search without nflt demotion + Trip zh-CN locale + keyword dedup)
+        htl = json.loads(
+            mcp_server.add_price_watch(
+                trip_id=tid,
+                name="巴厘岛万丽酒店",
+                category="hotel",
+                city_or_route="巴厘岛",
+                check_in="2027-02-27",
+                check_out="2027-03-03",
+                currency="CNY",
+                adults=2,
+                rooms=1,
+                breakfast=True,
+                free_cancellation=True,
+            )
+        )
+        htl_wid = htl["id"]
+        htl_brief = htl["verification_brief"]
+        assert htl_brief["nights"] == 4
+        bk_url = next(u["url"] for u in htl_brief["urls"] if u["platform_code"] == "booking")
+        trip_url = next(u["url"] for u in htl_brief["urls"] if u["platform_code"] == "trip")
+        assert "nflt=" not in bk_url
+        assert "locale=zh-CN" in trip_url
+        # Keyword should NOT duplicate "巴厘岛 巴厘岛万丽酒店"
+        assert "%E5%B7%B4%E5%8E%98%E5%B2%9B+%E5%B7%B4%E5%8E%98%E5%B2%9B" not in bk_url
+
+        # Batch sweep attaches distill_script ONCE at top-level, not duplicated per watch
+        batch = json.loads(mcp_server.get_due_verification_batch(trip_id=tid, force=True))
+        assert "distill_script" in batch
+        assert all("distill_script" not in w for w in batch["watches"])
+
+        # 3. Decomposed math verifier rejects missing tax / arithmetic mismatch
+        bad_math = json.loads(
+            asyncio.run(
+                mcp_server.record_watch_verified_quote(
+                    watch_id=htl_wid,
+                    platform_code="booking",
+                    price=5200.0,
+                    base_price=5200.0,
+                    tax_and_fees=1092.0,
+                    currency="CNY",
+                    nights=4,
+                    is_full_stay_total=True,
+                    tax_included=True,
+                    has_breakfast=True,
+                    free_cancellation=True,
+                    source_url="https://www.booking.com/hotel/id/renaissance-bali-uluwatu-resort-amp-spa.html",
+                )
+            )
+        )
+        assert "error" in bad_math and "验算" in bad_math["error"]
+
+        # Valid math-verified baseline quote (4 nights = 6292 CNY)
+        ok_base = json.loads(
+            asyncio.run(
+                mcp_server.record_watch_verified_quote(
+                    watch_id=htl_wid,
+                    platform_code="booking",
+                    price=6292.0,
+                    base_price=5200.0,
+                    tax_and_fees=1092.0,
+                    currency="CNY",
+                    nights=4,
+                    is_full_stay_total=True,
+                    tax_included=True,
+                    room_name="Deluxe King Room (Breakfast Included)",
+                    has_breakfast=True,
+                    free_cancellation=True,
+                    evidence_snippet="4 nights, 2 adults: CNY 5,200 + CNY 1,092 taxes = CNY 6,292",
+                    source_url="https://www.booking.com/hotel/id/renaissance-bali-uluwatu-resort-amp-spa.html",
+                    notify=False,
+                )
+            )
+        )
+        assert ok_base["status"] == "ok"
+        assert ok_base["math_verified"] is True
+
+        # 4. Nightly-rate trap radar intercepts quoting ~1/4 of 4-night stay (1580 ≈ 6292/4)
+        nightly_trap = json.loads(
+            asyncio.run(
+                mcp_server.record_watch_verified_quote(
+                    watch_id=htl_wid,
+                    platform_code="booking",
+                    price=1580.0,
+                    currency="CNY",
+                    nights=4,
+                    is_full_stay_total=True,
+                    tax_included=True,
+                    has_breakfast=True,
+                    free_cancellation=True,
+                    source_url="https://www.booking.com/hotel/id/renaissance-bali-uluwatu-resort-amp-spa.html",
+                    notify=True,
+                )
+            )
+        )
+        assert nightly_trap["status"] == "needs_double_check"
+        assert nightly_trap["reason_code"] == "suspected_nightly_rate"
+        assert nightly_trap["alert_triggered"] is False
+
+        # Verify DB was NOT corrupted by the intercepted quote
+        watches_after_trap = client.get(f"/api/trips/{tid}/watches").json()
+        w_htl = next(w for w in watches_after_trap if w["id"] == htl_wid)
+        assert w_htl["last_price"] == 6292.0
+
+        # 5. Sudden >30% drop triggers double-check gate; retrying with confirmed_double_check=True succeeds
+        drop_gate = json.loads(
+            asyncio.run(
+                mcp_server.record_watch_verified_quote(
+                    watch_id=htl_wid,
+                    platform_code="trip",
+                    price=4100.0,
+                    currency="CNY",
+                    nights=4,
+                    is_full_stay_total=True,
+                    tax_included=True,
+                    has_breakfast=True,
+                    free_cancellation=True,
+                    source_url="https://www.trip.com/hotels/bali-hotel-detail-123456/",
+                    notify=False,
+                )
+            )
+        )
+        assert drop_gate["status"] == "needs_double_check"
+        assert drop_gate["reason_code"] == "sudden_drop_over_30pct"
+
+        confirmed_drop = json.loads(
+            asyncio.run(
+                mcp_server.record_watch_verified_quote(
+                    watch_id=htl_wid,
+                    platform_code="trip",
+                    price=4100.0,
+                    base_price=3400.0,
+                    tax_and_fees=700.0,
+                    currency="CNY",
+                    nights=4,
+                    is_full_stay_total=True,
+                    tax_included=True,
+                    has_breakfast=True,
+                    free_cancellation=True,
+                    confirmed_double_check=True,
+                    evidence_snippet="Trip.com Flash Sale 4 nights total incl. tax CNY 4,100",
+                    source_url="https://www.trip.com/hotels/bali-hotel-detail-123456/",
+                    notify=False,
+                )
+            )
+        )
+        assert confirmed_drop["status"] == "ok"
+        assert confirmed_drop["confirmed_double_check"] is True
+        assert confirmed_drop["math_verified"] is True
+        assert confirmed_drop["price"] == 4100.0
+    finally:
+        client.delete(f"/api/trips/{tid}")
+
+
+def test_self_healing_extraction_cache_and_passive_ota_json_parser(client: TestClient):
+    """Tests Stagehand-style self-healing extraction_hints cache + Chrome DevTools passive XHR JSON parser."""
+    t = client.post(
+        "/api/trips",
+        json={"title": "自愈缓存与被动JSON解析测试", "destination": "Bali", "base_currency": "CNY"},
+    ).json()
+    tid = t["id"]
+    try:
+        # 1. Hotel watch: save card_selector & room_anchor -> auto-injected into next verification_brief
+        htl = json.loads(
+            mcp_server.add_price_watch(
+                trip_id=tid,
+                name="巴厘岛万丽酒店",
+                category="hotel",
+                city_or_route="Bali",
+                check_in="2027-02-27",
+                check_out="2027-03-03",
+                currency="CNY",
+                adults=2,
+                rooms=1,
+                breakfast=True,
+                free_cancellation=True,
+                platforms=["trip"],
+            )
+        )
+        htl_wid = htl["id"]
+        assert "runtime_hints" in htl["verification_brief"]
+
+        rec = json.loads(
+            asyncio.run(
+                mcp_server.record_watch_verified_quote(
+                    watch_id=htl_wid,
+                    platform_code="trip",
+                    price=3608.0,
+                    base_price=2984.0,
+                    tax_and_fees=624.0,
+                    currency="CNY",
+                    nights=4,
+                    is_full_stay_total=True,
+                    tax_included=True,
+                    room_name="Deluxe King Garden View Room With Balcony",
+                    has_breakfast=True,
+                    free_cancellation=True,
+                    card_selector="div.room-card:nth-of-type(1)",
+                    evidence_snippet="Total price: CNY 3,608 (1 room x 4 nights incl. taxes & fees)",
+                    source_url="https://www.trip.com/hotels/detail/?hotelId=10506934&checkIn=2027-02-27&checkOut=2027-03-03",
+                    notify=False,
+                )
+            )
+        )
+        assert rec["status"] == "ok"
+        assert rec["extraction_cache_saved"] is True
+        assert rec["verification_confidence"] == "high"
+
+        next_brief = json.loads(mcp_server.get_watch_verification_brief(htl_wid))
+        assert next_brief["extraction_hints"]["trip"]["card_selector"] == "div.room-card:nth-of-type(1)"
+        assert next_brief["extraction_hints"]["trip"]["room_anchor"] == "Deluxe King Garden View Room With Balcony"
+        assert "div.room-card:nth-of-type(1)" in next_brief["distill_script"]
+
+        # 2. Passive XHR JSON parser for hotels (filters out room-only rate and auto-records tax-included match!)
+        hotel_xhr = {
+            "roomInfoList": [
+                {
+                    "roomName": "Deluxe King Room Only",
+                    "basePrice": 2500,
+                    "taxAndFees": 500,
+                    "currency": "CNY",
+                    "hasBreakfast": False,
+                    "freeCancellation": True,
+                },
+                {
+                    "roomName": "Deluxe King Garden View Room With Balcony",
+                    "basePrice": 2920,
+                    "taxAndFees": 610,
+                    "currency": "CNY",
+                    "hasBreakfast": True,
+                    "freeCancellation": True,
+                },
+            ]
+        }
+        srv, _ = mcp_server.build_mcp_server("compact")
+        pj_call = asyncio.run(
+            srv.call_tool(
+                "watch",
+                {
+                    "action": "parse_ota_json",
+                    "watch_id": htl_wid,
+                    "data": {
+                        "payload": hotel_xhr,
+                        "platform_code": "trip",
+                        "source_url": "https://www.trip.com/hotels/detail/?hotelId=10506934",
+                        "auto_record": True,
+                        "notify": False,
+                    },
+                },
+            )
+        )
+        pj = json.loads(pj_call.content[0].text)
+        assert pj["status"] == "ok"
+        assert pj["best_quote"]["price"] == 3530.0
+        assert pj["best_quote"]["base_price"] == 2920.0
+        assert pj["best_quote"]["tax_and_fees"] == 610.0
+        assert pj["recorded"]["status"] == "ok"
+        assert pj["recorded"]["math_verified"] is True
+        assert pj["recorded"]["source_type"] == "network_json"
+        assert pj["recorded"]["verification_confidence"] == "high"
+
+        # 3. Passive XHR JSON parser for flights strictly matches exact flight number (MU592, ignoring cheaper MU248!)
+        flt = json.loads(
+            mcp_server.add_price_watch(
+                trip_id=tid,
+                name="东航 MU592 莫斯科飞上海",
+                category="flight",
+                city_or_route="SVO -> PVG",
+                check_in="2027-02-03",
+                currency="CNY",
+                max_stops=0,
+            )
+        )
+        flt_wid = flt["id"]
+        flight_xhr = {
+            "flights": [
+                {
+                    "airlineCode": "MU",
+                    "airlineName": "China Eastern Airlines",
+                    "flightNo": "MU248",
+                    "stops": 0,
+                    "basePrice": 1800,
+                    "tax": 750,
+                    "totalPrice": 2550,
+                    "currency": "CNY",
+                },
+                {
+                    "airlineCode": "MU",
+                    "airlineName": "China Eastern Airlines",
+                    "flightNo": "MU592",
+                    "stops": 0,
+                    "basePrice": 1950,
+                    "tax": 760,
+                    "totalPrice": 2710,
+                    "currency": "CNY",
+                },
+            ]
+        }
+        flt_pj = json.loads(
+            asyncio.run(
+                mcp_server.parse_ota_json_for_watch(
+                    watch_id=flt_wid,
+                    payload=flight_xhr,
+                    platform_code="trip",
+                    source_url="https://www.trip.com/flights/showfarefirst?dcity=svo&acity=pvg&midpolicyid=1:MOW-SHA:MU592",
+                    auto_record=True,
+                )
+            )
+        )
+        assert flt_pj["status"] == "ok"
+        assert flt_pj["best_quote"]["price"] == 2710.0
+        assert "MU592" in flt_pj["best_quote"]["room_name"]
+        assert flt_pj["recorded"]["status"] == "ok"
+        assert flt_pj["recorded"]["math_verified"] is True
+    finally:
+        client.delete(f"/api/trips/{tid}")

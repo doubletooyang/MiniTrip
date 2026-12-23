@@ -8,7 +8,7 @@ from bs4 import BeautifulSoup
 
 from app.config import settings
 from app.models import PriceWatch
-from app.providers.base import BasePriceProvider, ProviderResult, VerificationRequiredError
+from app.providers.base import BasePriceProvider, NoMatchingInventoryError, ProviderResult, VerificationRequiredError
 from app.services.browser_session import (
     detect_verification_page,
     render_urls_in_ephemeral_browser,
@@ -105,7 +105,57 @@ def _is_sold_out_jsonld_offer(offer: dict) -> bool:
     return any(tok in avail for tok in ("outofstock", "soldout", "discontinued", "out_of_stock", "sold_out"))
 
 
-def _extract_jsonld_price(soup: BeautifulSoup) -> tuple[float | None, str | None]:
+# Schema.org node types that genuinely carry a sellable price (preferred over e.g. Organization/WebPage/BreadcrumbList).
+_JSONLD_PRICED_TYPES = {
+    "product", "individualproduct", "productmodel", "offer", "aggregateoffer", "hotel", "hotelroom", "room",
+    "lodgingbusiness", "resort", "motel", "hostel", "bedandbreakfast", "vacationrental", "event", "touristtrip",
+    "trip", "touristattraction", "flight", "traintrip", "bustrip", "service", "ticket",
+}
+_JSONLD_OFFER_TYPES = {"offer", "aggregateoffer"}
+
+
+def _jsonld_types(node: dict) -> set[str]:
+    raw = node.get("@type")
+    items = raw if isinstance(raw, list) else [raw]
+    # "http://schema.org/Product" / "schema:Product" -> "product"
+    return {re.split(r"[/:#]", str(t))[-1].strip().lower() for t in items if t}
+
+
+def _jsonld_offer_price(offer: dict) -> float | None:
+    raw_price = offer.get("price")
+    if raw_price in (None, ""):
+        raw_price = offer.get("lowPrice")
+    if raw_price in (None, "") and isinstance(offer.get("priceSpecification"), dict):
+        raw_price = offer["priceSpecification"].get("price")
+    if raw_price in (None, "") or isinstance(raw_price, bool):
+        return None
+    try:
+        val = float(str(raw_price).replace(",", "").strip())
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
+def _jsonld_node_offers(node: dict) -> list[tuple[dict, str | None]]:
+    """Collect `(offer_dict, inherited_currency)` from a node's `offers` (dict / list / AggregateOffer.offers),
+    plus the node itself when it is an Offer/AggregateOffer carrying a price.
+    """
+    out: list[tuple[dict, str | None]] = []
+    offers_raw = node.get("offers")
+    if isinstance(offers_raw, list):
+        out.extend((x, None) for x in offers_raw if isinstance(x, dict))
+    elif isinstance(offers_raw, dict):
+        parent_currency = str(offers_raw.get("priceCurrency") or "") or None
+        if isinstance(offers_raw.get("offers"), list):
+            out.extend((x, parent_currency) for x in offers_raw["offers"] if isinstance(x, dict))
+        out.append((offers_raw, parent_currency))
+    if _jsonld_types(node) & _JSONLD_OFFER_TYPES and _jsonld_offer_price(node) is not None:
+        out.append((node, None))
+    return out
+
+
+def _collect_jsonld_nodes(soup: BeautifulSoup) -> list[dict]:
+    nodes: list[dict] = []
     for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
         raw = script.string or ""
         if not raw.strip():
@@ -114,51 +164,55 @@ def _extract_jsonld_price(soup: BeautifulSoup) -> tuple[float | None, str | None
             data = json.loads(raw)
         except Exception:
             continue
-        raw_items = data if isinstance(data, list) else [data]
-        candidates: list[dict] = []
-        for obj in raw_items:
+        for obj in data if isinstance(data, list) else [data]:
             if not isinstance(obj, dict):
                 continue
-            candidates.append(obj)
+            nodes.append(obj)
             if isinstance(obj.get("@graph"), list):
-                candidates.extend(x for x in obj["@graph"] if isinstance(x, dict))
-        for obj in candidates:
-            offers_raw = obj.get("offers")
-            offer_dicts: list[dict] = []
-            parent_currency: str | None = None
-            if isinstance(offers_raw, list):
-                offer_dicts.extend(x for x in offers_raw if isinstance(x, dict))
-            elif isinstance(offers_raw, dict):
-                parent_currency = str(offers_raw.get("priceCurrency") or "") or None
-                if isinstance(offers_raw.get("offers"), list):
-                    offer_dicts.extend(x for x in offers_raw["offers"] if isinstance(x, dict))
-                offer_dicts.append(offers_raw)
+                nodes.extend(x for x in obj["@graph"] if isinstance(x, dict))
+    return nodes
 
-            valid_offers: list[tuple[float, str | None]] = []
-            for offer in offer_dicts:
+
+def _price_range_amount(price_range: str) -> tuple[float | None, str | None]:
+    """Parse `priceRange` ONLY when it carries a real currency amount ("¥1,000-¥3,000" / "JPY 5000");
+    symbolic tiers like "$$$" or bare digits never yield a price.
+    """
+    amounts = _currency_amounts(price_range, _SNIPPET_CURRENCY_PATTERNS)
+    if not amounts:
+        return None, None
+    _, _, val, curr, _ = min(amounts, key=lambda a: (a[0], a[1]))
+    return val, (None if curr == "YEN_OR_CNY" else curr)
+
+
+def _extract_jsonld_offer(soup: BeautifulSoup) -> tuple[float | None, str | None, bool]:
+    """Return `(price, currency, all_sold_out)` from JSON-LD / OpenGraph metadata.
+    Price-bearing schema types (Product/Offer/Hotel/Event/TouristTrip...) win over arbitrary nodes; the lowest
+    InStock/unspecified offer is chosen. `all_sold_out=True` when priced offers exist but every one is sold out.
+    """
+    nodes = _collect_jsonld_nodes(soup)
+    preferred = [n for n in nodes if _jsonld_types(n) & _JSONLD_PRICED_TYPES]
+    others = [n for n in nodes if not (_jsonld_types(n) & _JSONLD_PRICED_TYPES)]
+    for group in (preferred, others):
+        valid: list[tuple[float, str | None]] = []
+        sold_out_seen = False
+        for node in group:
+            for offer, parent_currency in _jsonld_node_offers(node):
+                val = _jsonld_offer_price(offer)
                 if _is_sold_out_jsonld_offer(offer):
+                    sold_out_seen = True
                     continue
-                raw_price = offer.get("price") or offer.get("lowPrice")
-                if raw_price is None and isinstance(offer.get("priceSpecification"), dict):
-                    raw_price = offer["priceSpecification"].get("price")
-                currency = offer.get("priceCurrency") or parent_currency
-                if raw_price is not None:
-                    try:
-                        val = float(str(raw_price).replace(",", ""))
-                        if val > 0:
-                            valid_offers.append((val, str(currency or "") or None))
-                    except ValueError:
-                        pass
-            if valid_offers:
-                # Pick lowest available in-stock offer
-                best_val, best_curr = min(valid_offers, key=lambda x: x[0])
-                return best_val, best_curr
-
-            price_range = obj.get("priceRange")
-            if isinstance(price_range, str):
-                m = re.search(r"([0-9]{2,6}(?:,[0-9]{3})*)", price_range)
-                if m:
-                    return float(m.group(1).replace(",", "")), None
+                if val is not None:
+                    valid.append((val, str(offer.get("priceCurrency") or parent_currency or "") or None))
+        if valid:
+            best_val, best_curr = min(valid, key=lambda x: x[0])
+            return best_val, best_curr, False
+        if sold_out_seen:
+            return None, None, True
+        for node in group:
+            if isinstance(node.get("priceRange"), str):
+                pr_val, pr_curr = _price_range_amount(node["priceRange"])
+                if pr_val is not None:
+                    return pr_val, pr_curr, False
 
     meta_price = (
         soup.find("meta", attrs={"property": "product:price:amount"})
@@ -172,10 +226,16 @@ def _extract_jsonld_price(soup: BeautifulSoup) -> tuple[float | None, str | None
                     soup.find("meta", attrs={"property": "product:price:currency"})
                     or soup.find("meta", attrs={"itemprop": "priceCurrency"})
                 )
-                return val, str(meta_curr["content"]) if meta_curr and meta_curr.get("content") else None
+                return val, (str(meta_curr["content"]) if meta_curr and meta_curr.get("content") else None), False
         except ValueError:
             pass
-    return None, None
+    return None, None, False
+
+
+def _extract_jsonld_price(soup: BeautifulSoup) -> tuple[float | None, str | None]:
+    """Backward-compatible wrapper: `(price, currency)` (sold-out collapses to `(None, None)`)."""
+    price, curr, _ = _extract_jsonld_offer(soup)
+    return price, curr
 
 
 def _infer_platform_from_url(url: str) -> tuple[str, str]:
@@ -248,6 +308,69 @@ def _detect_currency_from_snippet(snippet: str, url: str, fallback_currency: str
     return (fallback_currency or "CNY").upper()
 
 
+def _snippet_currency(code: str | None, snippet: str, watch: PriceWatch) -> str:
+    """Currency of the chosen snippet amount, falling back to scanning the snippet / watch currency."""
+    if code == "YEN_OR_CNY":
+        return _resolve_yen_or_cny(watch.target_url or "", snippet, watch.currency)
+    if code:
+        return code
+    return _detect_currency_from_snippet(snippet, watch.target_url or "", watch.currency)
+
+
+# Context words marking an amount as NOT the live selling price (crossed-out/original/reward/discount amounts).
+_SKIP_BEFORE_RE = re.compile(
+    r"(?:\bwas|\bregular(?:\s+price)?|\blist\s+price|\boriginal(?:\s+price)?|\bsave|\bearn|\breward[s]?|"
+    r"原价|市场价|划线价|门市价|参考价|立省|立减|省|返现|积分|抵扣)\s*[:：]?\s*$",
+    re.IGNORECASE,
+)
+_SKIP_AFTER_RE = re.compile(
+    r"^\s*(?:off\b|points?\b|pts\b|积分|(?:返现|优惠券|抵用)(?!\s*(?:[¥￥$€£₽₩฿]|CNY|RMB|USD|EUR|GBP|JPY|HKD|\d)))",
+    re.IGNORECASE,
+)
+_BARE_AMOUNT_RE = re.compile(r"(?<![0-9.,])([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,7})(?:\.(\d{1,2}))?(?![0-9])")
+
+
+def _currency_amounts(
+    text: str, patterns: list[tuple[str, str]] | None = None
+) -> list[tuple[int, int, float, str, bool]]:
+    """All currency-anchored amounts in `text` as `(pattern_priority, position, value, currency, skipped)`;
+    `skipped=True` when adjacent context marks it as an original/strike-through/reward/discount amount.
+    """
+    out: list[tuple[int, int, float, str, bool]] = []
+    for priority, (pattern, curr) in enumerate(patterns or CURRENCY_PRICE_PATTERNS):
+        for m in re.finditer(pattern, text or ""):
+            whole, frac = m.group(1), m.group(2)
+            try:
+                val = float(whole.replace(",", "") + (f".{frac}" if frac else ""))
+            except (TypeError, ValueError):
+                continue
+            before = text[max(0, m.start() - 16) : m.start()]
+            after = text[m.end() : m.end() + 12]
+            skipped = bool(_SKIP_BEFORE_RE.search(before) or _SKIP_AFTER_RE.search(after))
+            out.append((priority, m.start(), val, curr, skipped))
+    return out
+
+
+def _parse_price_snippet(snippet: str) -> tuple[float | None, str | None]:
+    """Currency-anchored amount from a small snippet ("2 nights ¥1,200" -> (1200, "YEN_OR_CNY")); a bare
+    number is accepted only when it is the ONLY number in the snippet ("1,200" -> (1200, None),
+    "2 nights 1200" -> (None, None)).
+    """
+    anchored = [a for a in _currency_amounts(snippet, _SNIPPET_CURRENCY_PATTERNS) if a[2] > 0]
+    live = [a for a in anchored if not a[4]]
+    if live:
+        best = min(live, key=lambda a: (a[1], a[0]))
+        return best[2], best[3]
+    if anchored:
+        return None, None
+    bare = _BARE_AMOUNT_RE.findall(snippet or "")
+    if len(bare) != 1:
+        return None, None
+    whole, frac = bare[0]
+    val = float(whole.replace(",", "") + (f".{frac}" if frac else ""))
+    return (val if val > 0 else None), None
+
+
 def _extract_price_from_document(
     html: str,
     visible_text: str | None,
@@ -258,7 +381,7 @@ def _extract_price_from_document(
 ) -> ProviderResult | None:
     raw_soup = BeautifulSoup(html, "html.parser")
     # Extract JSON-LD before decomposing `<script>` tags
-    j_price, j_curr = _extract_jsonld_price(raw_soup)
+    j_price, j_curr, j_sold_out = _extract_jsonld_offer(raw_soup)
 
     # ALWAYS derive visible text from `clean_soup` after stripping `<script>`, `<style>`, `<noscript>`,
     # `<template>`, and strikethrough tags (`<del>`, `<s>`, `<strike>`) — even on the Playwright path —
@@ -278,10 +401,14 @@ def _extract_price_from_document(
             m = _safe_user_regex_search(pattern, text) or _safe_user_regex_search(pattern, html)
             if m:
                 raw_capture = m.group(1 if m.groups() else 0)
-                m_num = re.search(r"([0-9]{1,7}(?:,[0-9]{3})*(?:\.\d{1,2})?)", raw_capture)
-                if m_num:
-                    val = float(m_num.group(1).replace(",", ""))
-                    detected_curr = _detect_currency_from_snippet(m.group(0), watch.target_url or "", watch.currency)
+                val, snip_curr = _parse_price_snippet(raw_capture)
+                if val is None:
+                    # Explicit user regex: keep honoring the first number of the user's own capture.
+                    m_num = re.search(r"([0-9]{1,7}(?:,[0-9]{3})*(?:\.\d{1,2})?)", raw_capture)
+                    val = float(m_num.group(1).replace(",", "")) if m_num else None
+                    snip_curr = None
+                if val is not None:
+                    detected_curr = _snippet_currency(snip_curr, m.group(0), watch)
                     return ProviderResult(
                         price=val,
                         currency=detected_curr,
@@ -300,10 +427,9 @@ def _extract_price_from_document(
                 raise ValueError(f"无效的 CSS 选择器（{hint}）：{exc}") from exc
             if node:
                 node_text = node.get_text(" ", strip=True)
-                m = re.search(r"([0-9]{1,7}(?:,[0-9]{3})*(?:\.\d{1,2})?)", node_text)
-                if m:
-                    val = float(m.group(1).replace(",", ""))
-                    detected_curr = _detect_currency_from_snippet(node_text, watch.target_url or "", watch.currency)
+                val, snip_curr = _parse_price_snippet(node_text)
+                if val is not None:
+                    detected_curr = _snippet_currency(snip_curr, node_text, watch)
                     return ProviderResult(
                         price=val,
                         currency=detected_curr,
@@ -328,21 +454,16 @@ def _extract_price_from_document(
             typical_high=watch.typical_high,
             note=f"{plat_name} 结构化报价 ({source_tag})",
         )
+    if j_sold_out:
+        # Every JSON-LD offer is OutOfStock/SoldOut: report no inventory instead of scraping a stale page price.
+        raise NoMatchingInventoryError(f"{plat_name} 页面结构化数据显示全部报价已售罄/无货（{source_tag}）。")
 
-    # 3. Visible text currency patterns (supports 円/JPY/CNY/元/USD/EUR/GBP/HKD/SGD/TWD/KRW/THB)
-    for pattern, detected_curr in CURRENCY_PRICE_PATTERNS:
-        matches = re.findall(pattern, text)
-        nums: list[float] = []
-        for grp in matches:
-            whole, frac = grp if isinstance(grp, tuple) else (grp, "")
-            num_str = whole.replace(",", "") + (f".{frac}" if frac else "")
-            try:
-                v = float(num_str)
-                min_floor = 500 if detected_curr in ("JPY", "KRW") else 10
-                if v >= min_floor:
-                    nums.append(v)
-            except ValueError:
-                continue
+    # 3. Visible text currency patterns (supports 円/JPY/CNY/元/USD/EUR/GBP/HKD/SGD/TWD/KRW/THB).
+    # Pattern priority first, then page order; amounts next to "原价/was/save/积分/off" are skipped.
+    amounts = _currency_amounts(text)
+    for prio, (_pattern, detected_curr) in enumerate(CURRENCY_PRICE_PATTERNS):
+        min_floor = 500 if detected_curr in ("JPY", "KRW") else 10
+        nums = [a[2] for a in sorted(amounts, key=lambda a: a[1]) if a[0] == prio and not a[4] and a[2] >= min_floor]
         if nums:
             # First prominent fare on the page is typically the standard adult/base rate (avoids picking child/discount noise)
             chosen = nums[0]

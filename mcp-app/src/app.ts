@@ -48,6 +48,10 @@ interface QuoteItem {
   status?: string;
   note?: string;
   is_lowest?: boolean;
+  member_tier?: string;
+  source_type?: string;
+  math_verified?: boolean;
+  verification_confidence?: string;
 }
 
 interface WatchPoint {
@@ -181,6 +185,15 @@ interface UpdateInfo {
   summary?: string;
 }
 
+interface PlatformPrefs {
+  configured?: boolean;
+  domestic_hotel?: string[];
+  domestic_flight?: string[];
+  intl_hotel?: string[];
+  intl_flight?: string[];
+  loyalty_notes?: string;
+}
+
 interface WorkspaceSnapshot {
   state_rev?: string;
   view?: "itinerary" | "map" | "monitor" | "ledger" | string;
@@ -188,7 +201,16 @@ interface WorkspaceSnapshot {
   highlight_watch_id?: number | null;
   bricks?: {
     app?: { name?: string; title?: string; language?: string; default_currency?: string };
-    bricks?: Record<string, { enabled?: boolean; label?: string; default_provider?: string }>;
+    bricks?: Record<
+      string,
+      {
+        enabled?: boolean;
+        label?: string;
+        default_provider?: string;
+        mode?: string;
+        platform_prefs?: PlatformPrefs;
+      }
+    >;
   };
   update_info?: UpdateInfo;
   trips: TripSummary[];
@@ -328,7 +350,7 @@ toastHost.style.pointerEvents = "none";
 document.body.appendChild(toastHost);
 
 const app = new App(
-  { name: "MiniTrip", version: "0.7.0" },
+  { name: "MiniTrip", version: "0.8.0" },
   { availableDisplayModes: ["inline", "fullscreen"] },
 );
 
@@ -965,20 +987,99 @@ function renderSparkline(watch: WatchItem): string {
   `;
 }
 
+function formatPlatformName(code: string): string {
+  const mapZh: Record<string, string> = {
+    ctrip: "携程",
+    trip: "Trip.com",
+    booking: "Booking",
+    agoda: "Agoda",
+    fliggy: "飞猪",
+    qunar: "去哪儿",
+    tongcheng: "同程",
+    meituan: "美团",
+    expedia: "Expedia",
+    hotels: "Hotels.com",
+    skyscanner: "Skyscanner",
+    google_flights: "Google Flights",
+    train_12306: "12306",
+    airline_official: "航司官网",
+    hotel_official: "酒店官网",
+    official: "官网",
+  };
+  const mapEn: Record<string, string> = {
+    ctrip: "Ctrip",
+    trip: "Trip.com",
+    booking: "Booking",
+    agoda: "Agoda",
+    fliggy: "Fliggy",
+    qunar: "Qunar",
+    tongcheng: "Tongcheng",
+    meituan: "Meituan",
+    expedia: "Expedia",
+    hotels: "Hotels.com",
+    skyscanner: "Skyscanner",
+    google_flights: "Google Flights",
+    train_12306: "12306",
+    airline_official: "Airline Direct",
+    hotel_official: "Hotel Direct",
+    official: "Official",
+  };
+  const key = (code || "").trim().toLowerCase();
+  return (isZh() ? mapZh[key] : mapEn[key]) || code;
+}
+
+function renderMonitorPrefsBar(trip: ActiveTrip, canMsg: boolean): string {
+  const monCfg = snapshot?.bricks?.bricks?.monitor;
+  const prefs = monCfg?.platform_prefs;
+  const domH = (prefs?.domestic_hotel?.length ? prefs.domestic_hotel : ["ctrip"]).map(formatPlatformName).join("/");
+  const intlH = (prefs?.intl_hotel?.length ? prefs.intl_hotel : ["trip", "booking"]).map(formatPlatformName).join("/");
+  const loyalty = (prefs?.loyalty_notes || "").trim();
+  const hasWatches = (trip.watches || []).length > 0;
+
+  return `
+    <div class="mt-fx-strip" style="margin-bottom:10px;gap:8px">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0">
+        <span>
+          ${t("Preferred platforms: ", "查价偏好：")}
+          <strong style="color:var(--mt-text)">${t(`Domestic ${domH}`, `国内 ${domH}`)}</strong>
+          ·
+          <strong style="color:var(--mt-text)">${t(`Intl ${intlH}`, `国际 ${intlH}`)}</strong>
+        </span>
+        ${loyalty ? `<span class="mt-pill green" style="padding:1px 7px;font-size:10.5px">${esc(loyalty)}</span>` : ""}
+      </div>
+      ${
+        canMsg
+          ? `<div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+              ${
+                hasWatches
+                  ? `<button type="button" class="mt-btn sm" data-action="host-verify-all">${t("Verify All", "全部实时核验")}</button>`
+                  : ""
+              }
+              <button type="button" class="mt-btn sm" data-action="edit-platform-prefs">${t("Platforms", "调整偏好")}</button>
+            </div>`
+          : ""
+      }
+    </div>
+  `;
+}
+
 function renderMonitorTab(trip: ActiveTrip): string {
   const watches = trip.watches || [];
+  const canCall = !isConnected || Boolean(hostCaps?.serverTools);
+  const canLink = !isConnected || Boolean(hostCaps?.openLinks);
+  const canMsg = Boolean(hostCaps?.message);
+  const prefsBar = renderMonitorPrefsBar(trip, canMsg);
+
   if (watches.length === 0) {
     return `
+      ${prefsBar}
       <div class="mt-empty">
         <div class="mt-empty-title">${t("No price or slot watches yet", "暂无价格 / 放位监控")}</div>
-        <div class="mt-empty-desc">${t("Ask in chat to track hotels, flights, or timed reservations—multi-platform quotes and drop alerts will appear here.", "在对话中说出想关注的酒店、机票或预约放位，多平台比价与降价提醒会自动同步到这里。")}</div>
+        <div class="mt-empty-desc">${t("Ask in chat to track hotels, flights, or timed reservations—verified tax-included quotes and drop alerts will sync here automatically.", "在对话中说出想关注的酒店、机票或预约放位（也可直接发手机 App 报价截图），精准含税核验价与降价提醒会自动同步到这里。")}</div>
       </div>
     `;
   }
 
-  const canCall = !isConnected || Boolean(hostCaps?.serverTools);
-  const canLink = !isConnected || Boolean(hostCaps?.openLinks);
-  const canMsg = Boolean(hostCaps?.message);
   const hlId = snapshot?.highlight_watch_id;
 
   const cards = watches
@@ -986,6 +1087,20 @@ function renderMonitorTab(trip: ActiveTrip): string {
       const isAvail = w.watch_mode === "availability";
       const isChecking = busyWatchId === w.id;
       const dateStr = [w.check_in, w.check_out].filter(Boolean).join(" → ");
+      const extra = (w.extra_params || {}) as Record<string, unknown>;
+      const execMode = String(extra.execution_mode || (isAvail ? "script" : "agent_browser")).toLowerCase();
+      const isAgentFirst = !isAvail && execMode !== "script";
+      const regionTag =
+        extra.region === "domestic"
+          ? t("Domestic", "国内")
+          : extra.region === "intl"
+            ? t("Intl", "国际")
+            : "";
+      const memberTier = typeof extra.last_member_tier === "string" ? extra.last_member_tier.trim() : "";
+      const sourceType = typeof extra.last_source_type === "string" ? extra.last_source_type : "";
+      const prefPlats = Array.isArray(extra.platforms)
+        ? (extra.platforms as string[]).map((p) => formatPlatformName(String(p))).join(" / ")
+        : "";
 
       let priceBlock = "";
       if (isAvail) {
@@ -1000,10 +1115,10 @@ function renderMonitorTab(trip: ActiveTrip): string {
               ? `↑ ${w.trend_pct}%`
               : w.lowest_price
                 ? `${t("All-time low", "史低")} ${fmtNum(w.lowest_price)}`
-                : t("Pending check", "待首次查价");
+                : t("Pending check", "待首次核验");
         priceBlock = `
           <div class="mt-price-box">
-            <div class="mt-price-val">${w.last_price !== null && w.last_price !== undefined ? `${esc(w.currency)} ${fmtNum(w.last_price)}` : t("Pending", "待查价")}</div>
+            <div class="mt-price-val">${w.last_price !== null && w.last_price !== undefined ? `${esc(w.currency)} ${fmtNum(w.last_price)}` : t("Pending", "待核验")}</div>
             <div class="mt-price-meta ${esc(w.trend_dir || "flat")}">${esc(trendText)}</div>
           </div>
         `;
@@ -1019,8 +1134,10 @@ function renderMonitorTab(trip: ActiveTrip): string {
                   const bestCls = q.is_lowest ? "best" : "";
                   const clickHref = q.booking_url || q.url;
                   const clickAttr = clickHref && canLink ? `data-action="open-link" data-url="${esc(clickHref)}"` : "";
+                  const tierSuffix = q.member_tier ? ` · ${q.member_tier}` : "";
+                  const verifiedSuffix = q.math_verified ? (isZh() ? " · 含税核验" : " · Tax verified") : "";
                   return `<button type="button" class="mt-quote-chip ${bestCls}" ${clickAttr} ${clickAttr ? "" : "disabled"}>
-                    <span>${esc(q.platform || q.platform_code || "OTA")}</span>
+                    <span>${esc((q.platform || q.platform_code || "OTA") + tierSuffix + verifiedSuffix)}</span>
                     <strong>${esc(q.currency || w.currency)} ${fmtNum(q.price)}</strong>
                   </button>`;
                 })
@@ -1038,19 +1155,51 @@ function renderMonitorTab(trip: ActiveTrip): string {
         openUrl && canLink
           ? `<button type="button" class="mt-btn sm" data-action="open-link" data-url="${esc(openUrl)}">${t("Book", "去预订页")} ${ICONS.external}</button>`
           : "";
-      const needsHostVerify =
+
+      const badgesHtml = [
+        regionTag ? `<span class="mt-pill" style="padding:1px 7px;font-size:10.5px">${esc(regionTag)}</span>` : "",
+        memberTier ? `<span class="mt-pill green" style="padding:1px 7px;font-size:10.5px">${esc(memberTier)}</span>` : "",
+        sourceType === "app_screenshot"
+          ? `<span class="mt-pill amber" style="padding:1px 7px;font-size:10.5px">${t("App Screenshot", "手机截图")}</span>`
+          : "",
+      ]
+        .filter(Boolean)
+        .join("");
+
+      const primaryCheckBtn =
+        isAgentFirst && canMsg
+          ? `<button
+              type="button"
+              class="mt-btn sm primary"
+              data-action="host-verify-watch"
+              data-watch-id="${w.id}"
+              data-watch-mode="${esc(w.watch_mode || "price")}"
+              data-watch-name="${esc(w.name)}"
+            >${t("Check Now", "立即核验")}</button>`
+          : `<button
+              type="button"
+              class="mt-btn sm primary"
+              data-action="check-watch"
+              data-watch-id="${w.id}"
+              ${!canCall || isChecking ? "disabled" : ""}
+            >${isChecking ? t("Checking…", "查价中…") : t("Check Now", "立即查价")}</button>`;
+
+      const extraVerifyBtn =
+        !isAgentFirst &&
         canMsg &&
-        (w.status === "paused_verification" || w.status === "error" || w.status === "sold_out");
-      const hostVerifyBtn = needsHostVerify
-        ? `<button type="button" class="mt-btn sm" data-action="host-verify-watch" data-watch-id="${w.id}" data-watch-mode="${esc(w.watch_mode || "price")}" data-watch-name="${esc(w.name)}">${t("Verify Live", "实时核验")}</button>`
-        : "";
+        (w.status === "paused_verification" || w.status === "error" || w.status === "sold_out")
+          ? `<button type="button" class="mt-btn sm" data-action="host-verify-watch" data-watch-id="${w.id}" data-watch-mode="${esc(w.watch_mode || "price")}" data-watch-name="${esc(w.name)}">${t("Verify Live", "实时核验")}</button>`
+          : "";
 
       return `
         <div class="mt-card ${hlId === w.id ? "highlighted" : ""}">
           <div class="mt-watch-top">
             <div style="min-width:0">
-              <div class="mt-watch-name">${esc(w.name)}</div>
-              <div class="mt-watch-sub">${esc(dateStr || w.last_platform || t("Multi-platform monitor", "多平台比价监控"))}${w.target_price ? ` · ${t("Target", "目标")} ≤ ${esc(w.currency)} ${fmtNum(w.target_price)}` : ""}</div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <div class="mt-watch-name">${esc(w.name)}</div>
+                ${badgesHtml}
+              </div>
+              <div class="mt-watch-sub">${esc(dateStr || prefPlats || w.last_platform || t("Verified price monitor", "精准含税监控"))}${prefPlats && dateStr ? ` · ${esc(prefPlats)}` : ""}${w.target_price ? ` · ${t("Target", "目标")} ≤ ${esc(w.currency)} ${fmtNum(w.target_price)}` : ""}</div>
             </div>
             ${priceBlock}
           </div>
@@ -1058,19 +1207,11 @@ function renderMonitorTab(trip: ActiveTrip): string {
           ${quotesHtml}
           ${errHtml}
           <div class="mt-watch-foot">
-            <span class="mt-watch-sub">${esc(w.last_platform ? `${t("Lowest", "最低来源")}: ${w.last_platform}` : t("Tax-included total", "含税总价口径"))}</span>
+            <span class="mt-watch-sub">${esc(w.last_platform ? `${t("Verified", "最新来源")}: ${w.last_platform}` : t("Tax-included full-stay total", "含税整段总价口径"))}</span>
             <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
-              ${hostVerifyBtn}
+              ${extraVerifyBtn}
               ${openBtn}
-              <button
-                type="button"
-                class="mt-btn sm primary"
-                data-action="check-watch"
-                data-watch-id="${w.id}"
-                ${!canCall || isChecking ? "disabled" : ""}
-              >
-                ${isChecking ? t("Checking…", "查价中…") : t("Check Now", "立即查价")}
-              </button>
+              ${primaryCheckBtn}
             </div>
           </div>
         </div>
@@ -1078,7 +1219,7 @@ function renderMonitorTab(trip: ActiveTrip): string {
     })
     .join("");
 
-  return `<div class="mt-watch-grid">${cards}</div>`;
+  return `${prefsBar}<div class="mt-watch-grid">${cards}</div>`;
 }
 
 // ============================================================================
@@ -2565,8 +2706,13 @@ root.addEventListener("click", async (ev) => {
         trip_id: snapshot.active_trip.id,
       });
       if (next) {
+        const lastAct = (next.last_action || {}) as { status?: string };
         applySnapshot(next, true);
-        showToast(t("Quotes refreshed", "已刷新最新报价"));
+        if (lastAct.status === "agent_browser_required") {
+          showToast(t("Ask in chat to verify live in browser (or drop a screenshot).", "请在对话中让助手打开浏览器精准查价，或直接发送报价截图。"));
+        } else {
+          showToast(t("Quotes refreshed", "已刷新最新报价"));
+        }
       }
     } finally {
       busyWatchId = null;
@@ -2581,16 +2727,45 @@ root.addEventListener("click", async (ev) => {
     const isAvailMode = el.dataset.watchMode === "availability";
     const promptText = isAvailMode
       ? t(
-          `Please verify live availability for "${wName}" (watch_id=${wid}) via verification_brief and write back via record_verified_quote.`,
-          `请核验「${wName}」（watch_id=${wid}）的最新放位状态，并将结果写回 MiniTrip。`,
+          `Please verify live availability for "${wName}" (watch_id=${wid}) via watch(action="verification_brief", watch_id=${wid}) and write back via record_verified_quote.`,
+          `请核验「${wName}」（watch_id=${wid}）的最新放位状态：先调用 watch(action="verification_brief", watch_id=${wid}) 获取直达链接与条件，再用浏览器确认并写回 MiniTrip。`,
         )
       : t(
-          `Please verify the live tax-included total for "${wName}" (watch_id=${wid}) via verification_brief and write back via record_verified_quote.`,
-          `请核验「${wName}」（watch_id=${wid}）的最新含税总价，并将结果写回 MiniTrip。`,
+          `Please run a precision browser price check for "${wName}" (watch_id=${wid}): call watch(action="verification_brief", watch_id=${wid}) to get the pre-compiled deep link and checklist, read the tax-included full-stay total (including member rate) in the browser, and write back via watch(action="record_verified_quote", ...).`,
+          `请用浏览器精准核验「${wName}」（watch_id=${wid}）的最新含税总价：先调用 watch(action="verification_brief", watch_id=${wid}) 获取预编译直达链接与核验清单，在浏览器核对整段含税实付价与房型/行李口径后，通过 record_verified_quote 写回 MiniTrip。`,
         );
     try {
       await app.sendMessage({ role: "user", content: [{ type: "text", text: promptText }] });
-      showToast(t("Verification requested in chat", "已发送核验请求"));
+      showToast(t("Sent live check to chat—chart updates automatically", "已发往对话精准查价，完成后自动刷新"));
+    } catch (err) {
+      showToast(`${t("Request failed", "请求失败")}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return;
+  }
+
+  if (action === "host-verify-all" && snapshot?.active_trip && isConnected && hostCaps?.message) {
+    const tid = snapshot.active_trip.id;
+    const promptText = t(
+      `Please verify all active price watches for trip #${tid}: call watch(action="due_verification_batch", trip_id=${tid}, data={"force": true}), open each pre-compiled link in your browser to read the verified tax-included total, and record each result via record_verified_quote.`,
+      `请帮我批量精准核验行程 #${tid} 下的全部监控标的：调用 watch(action="due_verification_batch", trip_id=${tid}, data={"force": true}) 获取预编译直达链接清单，逐个在浏览器核对含税总价并写回 MiniTrip。`,
+    );
+    try {
+      await app.sendMessage({ role: "user", content: [{ type: "text", text: promptText }] });
+      showToast(t("Batch verification requested in chat", "已发起批量精准核验"));
+    } catch (err) {
+      showToast(`${t("Request failed", "请求失败")}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return;
+  }
+
+  if (action === "edit-platform-prefs" && isConnected && hostCaps?.message) {
+    const promptText = t(
+      `Let's update my MiniTrip preferred booking platforms (domestic vs international hotels/flights) and loyalty memberships, then save them via bricks(action="update").`,
+      `帮我调整 MiniTrip 的查价平台偏好（国内和国际常用的酒店/机票平台，以及我的会员等级备注），确认后用 bricks(action="update") 保存。`,
+    );
+    try {
+      await app.sendMessage({ role: "user", content: [{ type: "text", text: promptText }] });
+      showToast(t("Preference update opened in chat", "已在对话中发起平台偏好设置"));
     } catch (err) {
       showToast(`${t("Request failed", "请求失败")}: ${err instanceof Error ? err.message : String(err)}`);
     }

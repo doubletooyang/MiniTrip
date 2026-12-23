@@ -21,6 +21,25 @@
     "monitor": {
       "enabled": true,
       "label": "Monitor",
+      "mode": "agent_browser",
+      "platform_prefs": {
+        "configured": false,
+        "domestic_hotel": [
+          "ctrip"
+        ],
+        "domestic_flight": [
+          "ctrip"
+        ],
+        "intl_hotel": [
+          "trip",
+          "booking"
+        ],
+        "intl_flight": [
+          "google_flights",
+          "trip"
+        ],
+        "loyalty_notes": ""
+      },
       "enabled_providers": [
         "google_flights",
         "google_hotels",

@@ -1,7 +1,7 @@
 {
-  "latest_version": "0.7.0",
-  "min_required_version": "0.7.0",
+  "latest_version": "0.8.0",
+  "min_required_version": "0.8.0",
   "update_level": "required",
-  "summary": "English-first default (Agent-driven Chinese switch), zero-server offline pocket PWA (143KB first load + .html pocket card & .minitrip.json), 49KB native MCP App, accuracy-first multi-OTA & availability monitoring, Cloud-VM L3 hardening, and chat-before-reveal workflow.",
+  "summary": "Dual-track price monitoring (Agent-First browser + hardened scripted fallback), DOM Price Distiller v2, passive OTA XHR JSON extraction, per-card anomaly & currency-sanity anti-false-alert gates, Playwright/SSRF/retry hardening, and 236 passing tests.",
   "repo_url": "https://github.com/doubletooyang/MiniTrip"
 }

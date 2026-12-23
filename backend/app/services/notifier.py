@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import random
 import re
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -55,6 +58,161 @@ ALLOWED_APPRISE_SCHEMES: frozenset[str] = frozenset(
 _NATIVE_HTTPX_SCHEMES: frozenset[str] = frozenset(
     {"wecom", "wecombot", "schan", "serverchan", "wxpusher", "bark", "barks", "tgram"}
 )
+
+# --- Notification reliability: retry, dedupe window & optional quiet hours --------------------
+NOTIFY_MAX_RETRIES_ENV = "MINITRIP_NOTIFY_MAX_RETRIES"
+NOTIFY_DEDUPE_MINUTES_ENV = "MINITRIP_ALERT_DEDUPE_MINUTES"
+NOTIFY_QUIET_HOURS_ENV = "MINITRIP_QUIET_HOURS"  # e.g. "23:00-07:00" (local time); empty = off
+
+DEFAULT_NOTIFY_MAX_RETRIES = 2
+DEFAULT_NOTIFY_RETRY_BASE_DELAY = 0.5
+DEFAULT_ALERT_DEDUPE_MINUTES = 30
+_RETRYABLE_NOTIFY_STATUSES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+
+# In-process dedupe memory: (watch_id, severity, title) -> monotonic timestamp of last delivered push
+_RECENT_PUSHES: dict[tuple[int, str, str], float] = {}
+
+
+def reset_notifier_dedupe_cache() -> None:
+    _RECENT_PUSHES.clear()
+
+
+def _notify_max_retries() -> int:
+    raw = (os.environ.get(NOTIFY_MAX_RETRIES_ENV) or "").strip()
+    if not raw:
+        return DEFAULT_NOTIFY_MAX_RETRIES
+    try:
+        return max(0, min(4, int(raw)))
+    except ValueError:
+        return DEFAULT_NOTIFY_MAX_RETRIES
+
+
+def _alert_dedupe_minutes() -> float:
+    raw = (os.environ.get(NOTIFY_DEDUPE_MINUTES_ENV) or "").strip()
+    if not raw:
+        return float(DEFAULT_ALERT_DEDUPE_MINUTES)
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return float(DEFAULT_ALERT_DEDUPE_MINUTES)
+
+
+def _parse_quiet_hours(spec: str | None) -> tuple[int, int] | None:
+    """Parse `HH:MM-HH:MM` into `(start_minutes, end_minutes)` from midnight, or None when unset/invalid."""
+    raw = (spec or "").strip()
+    if not raw:
+        return None
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})\s*[-~至到]\s*(\d{1,2}):(\d{2})", raw)
+    if not m:
+        return None
+    h1, m1, h2, m2 = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+    if not (0 <= h1 <= 23 and 0 <= m1 <= 59 and 0 <= h2 <= 23 and 0 <= m2 <= 59):
+        return None
+    start, end = h1 * 60 + m1, h2 * 60 + m2
+    return None if start == end else (start, end)
+
+
+def _is_in_quiet_hours(now: datetime | None = None, spec: str | None = None) -> bool:
+    raw_spec = os.environ.get(NOTIFY_QUIET_HOURS_ENV) if spec is None else spec
+    window = _parse_quiet_hours(raw_spec)
+    if window is None:
+        return False
+    start, end = window
+    cur = now or datetime.now()
+    cur_min = cur.hour * 60 + cur.minute
+    if start < end:
+        return start <= cur_min < end
+    return cur_min >= start or cur_min < end  # overnight window e.g. 23:00-07:00
+
+
+def _is_quiet_hours_exempt(severity: str, title: str) -> bool:
+    """Bug-deal crashes and slot/availability alerts break through quiet hours."""
+    if severity in ("bug_deal", "availability"):
+        return True
+    return (title or "").startswith("🎉 [放位/预约提醒]")
+
+
+def _is_duplicate_recent_alert(
+    db: Session,
+    watch_id: int | None,
+    severity: str,
+    title: str,
+    *,
+    now_mono: float | None = None,
+    now_utc: datetime | None = None,
+) -> bool:
+    """Suppress identical `(watch_id, severity, title)` pushes already delivered within the dedupe window."""
+    if watch_id is None or severity == "info":
+        return False
+    window_min = _alert_dedupe_minutes()
+    if window_min <= 0:
+        return False
+    key = (int(watch_id), severity, title)
+    t_mono = time.monotonic() if now_mono is None else now_mono
+    prev_mono = _RECENT_PUSHES.get(key)
+    if prev_mono is not None and (t_mono - prev_mono) < window_min * 60.0:
+        return True
+    # Also check persisted AlertLog so restarts don't re-spam the same alert
+    cutoff = (now_utc or datetime.now(timezone.utc)) - timedelta(minutes=window_min)
+    try:
+        recent = db.scalar(
+            select(AlertLog)
+            .where(
+                AlertLog.watch_id == watch_id,
+                AlertLog.severity == severity,
+                AlertLog.title == title,
+                AlertLog.delivered.is_(True),
+            )
+            .order_by(AlertLog.created_at.desc())
+            .limit(1)
+        )
+        if recent is not None and recent.created_at is not None:
+            sent_dt = recent.created_at
+            if sent_dt.tzinfo is None:
+                sent_dt = sent_dt.replace(tzinfo=timezone.utc)
+            if sent_dt >= cutoff:
+                _RECENT_PUSHES[key] = t_mono
+                return True
+    except Exception as exc:
+        logger.debug("AlertLog dedupe lookup skipped: %s", exc)
+    return False
+
+
+def _record_delivered_push(watch_id: int | None, severity: str, title: str, *, now_mono: float | None = None) -> None:
+    if watch_id is None:
+        return
+    t_mono = time.monotonic() if now_mono is None else now_mono
+    _RECENT_PUSHES[(int(watch_id), severity, title)] = t_mono
+    if len(_RECENT_PUSHES) > 512:
+        cutoff = t_mono - max(60.0, _alert_dedupe_minutes() * 60.0)
+        for k, ts in list(_RECENT_PUSHES.items()):
+            if ts < cutoff:
+                _RECENT_PUSHES.pop(k, None)
+
+
+def _post_with_retry(client: httpx.Client, url: str, **kwargs: Any) -> httpx.Response:
+    """POST to a notification webhook with short exponential backoff on transient failures
+    (network errors, timeouts, HTTP 429/5xx). Never retries 4xx validation/auth errors."""
+    max_retries = _notify_max_retries()
+    attempt = 0
+    while True:
+        try:
+            resp = client.post(url, **kwargs)
+        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+            if attempt >= max_retries:
+                raise
+            delay = DEFAULT_NOTIFY_RETRY_BASE_DELAY * (2**attempt) + random.uniform(0, 0.15)
+            logger.info("Transient notify error (%s), retry %d/%d in %.2fs", exc, attempt + 1, max_retries, delay)
+            time.sleep(delay)
+            attempt += 1
+            continue
+        if resp.status_code in _RETRYABLE_NOTIFY_STATUSES and attempt < max_retries:
+            delay = DEFAULT_NOTIFY_RETRY_BASE_DELAY * (2**attempt) + random.uniform(0, 0.15)
+            logger.info("Notify HTTP %d, retry %d/%d in %.2fs", resp.status_code, attempt + 1, max_retries, delay)
+            time.sleep(delay)
+            attempt += 1
+            continue
+        return resp
 
 
 def validate_apprise_url(url: str) -> str:
@@ -140,7 +298,7 @@ def emit_agent_webhook(event_type: str, data: dict[str, Any]) -> bool:
     url = (settings.agent_webhook_url or "").strip()
     if not url:
         return False
-    headers = {"Content-Type": "application/json", "User-Agent": "MiniTrip-Event-Bridge/0.7.0"}
+    headers = {"Content-Type": "application/json", "User-Agent": "MiniTrip-Event-Bridge/0.8.0"}
     token = (settings.agent_webhook_token or "").strip()
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -163,7 +321,7 @@ async def emit_agent_webhook_async(event_type: str, data: dict[str, Any]) -> boo
     url = (settings.agent_webhook_url or "").strip()
     if not url:
         return False
-    headers = {"Content-Type": "application/json", "User-Agent": "MiniTrip-Event-Bridge/0.7.0"}
+    headers = {"Content-Type": "application/json", "User-Agent": "MiniTrip-Event-Bridge/0.8.0"}
     token = (settings.agent_webhook_token or "").strip()
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -319,7 +477,8 @@ def _send_native_httpx(safe_url: str, title: str, body: str) -> bool | None:
                 key = clean_rem.split("/", 1)[0].strip()
                 if not re.fullmatch(r"[A-Za-z0-9_-]{4,128}", key):
                     return False
-                resp = client.post(
+                resp = _post_with_retry(
+                    client,
                     "https://qyapi.weixin.qq.com/cgi-bin/webhook/send",
                     params={"key": key},
                     json={"msgtype": "markdown", "markdown": {"content": f"**{title}**\n{body}"}},
@@ -337,7 +496,7 @@ def _send_native_httpx(safe_url: str, title: str, body: str) -> bool | None:
                 else:
                     ep = f"https://sctapi.ftqq.com/{send_key}.send"
                 validate_outbound_url(ep, has_proxy=bool(proxy_url))
-                resp = client.post(ep, json={"title": title[:256], "desp": body})
+                resp = _post_with_retry(client, ep, json={"title": title[:256], "desp": body})
                 if not (200 <= resp.status_code < 300):
                     return False
                 data = resp.json() if resp.content else {}
@@ -352,7 +511,8 @@ def _send_native_httpx(safe_url: str, title: str, body: str) -> bool | None:
                     return False
                 if not all(re.fullmatch(r"[A-Za-z0-9_-]{2,128}", u) for u in uids):
                     return False
-                resp = client.post(
+                resp = _post_with_retry(
+                    client,
                     "https://wxpusher.zjiecode.com/api/send/message",
                     json={
                         "appToken": app_token,
@@ -402,7 +562,7 @@ def _send_native_httpx(safe_url: str, title: str, body: str) -> bool | None:
                 }
                 if auth_tuple is not None:
                     post_kwargs["auth"] = auth_tuple
-                resp = client.post(push_url, **post_kwargs)
+                resp = _post_with_retry(client, push_url, **post_kwargs)
                 return resp.status_code == 200 and int((resp.json() or {}).get("code", 200)) == 200
 
             if scheme == "tgram":
@@ -415,7 +575,8 @@ def _send_native_httpx(safe_url: str, title: str, body: str) -> bool | None:
                     return False
                 if not re.fullmatch(r"-?\d+|@[A-Za-z0-9_]{3,64}", chat_id):
                     return False
-                resp = client.post(
+                resp = _post_with_retry(
+                    client,
                     f"https://api.telegram.org/bot{raw_token}/sendMessage",
                     json={
                         "chat_id": chat_id,
@@ -471,10 +632,70 @@ def _send_via_apprise(urls: list[str], title: str, body: str) -> bool:
                 return any_ok
         if len(apobj) == 0:
             return any_ok
-        return bool(apobj.notify(title=title, body=body)) or any_ok
+        max_retries = _notify_max_retries()
+        for attempt in range(max_retries + 1):
+            if bool(apobj.notify(title=title, body=body)):
+                return True
+            if attempt < max_retries:
+                time.sleep(DEFAULT_NOTIFY_RETRY_BASE_DELAY * (2**attempt) + random.uniform(0, 0.15))
+        return any_ok
     except Exception as exc:
         logger.warning("Apprise notify failed: %s", exc)
         return any_ok
+
+
+def _dispatch_alert_sync(
+    db: Session,
+    severity: str,
+    title: str,
+    message: str,
+    watch_id: int | None = None,
+) -> tuple[AlertLog, bool, str | None]:
+    """Shared sync alert persistence + channel routing with dedupe window and optional quiet hours.
+    Returns `(log_entry, delivered, suppressed_reason)`.
+    """
+    suppressed_reason: str | None = None
+    delivered = False
+    channels_sent = "未配置推送渠道（仅站内记录）"
+
+    if _is_duplicate_recent_alert(db, watch_id, severity, title):
+        suppressed_reason = "dedupe_window"
+        channels_sent = "重复告警已去重静默（仅站内记录）"
+    elif _is_in_quiet_hours() and not _is_quiet_hours_exempt(severity, title):
+        suppressed_reason = "quiet_hours"
+        channels_sent = "免打扰时段已静默（仅站内记录）"
+    else:
+        channels = list(db.scalars(select(NotificationChannel).where(NotificationChannel.is_enabled.is_(True))))
+        matched: list[NotificationChannel] = []
+        for ch in channels:
+            if severity == "bug_deal" and ch.notify_on_bug_deal:
+                matched.append(ch)
+            elif severity in ("drop", "availability") and ch.notify_on_drop:
+                matched.append(ch)
+            elif severity == "verification" and ch.notify_on_verification:
+                matched.append(ch)
+            elif severity == "info":
+                matched.append(ch)
+
+        urls = [c.apprise_url for c in matched]
+        channel_names = ", ".join(c.name for c in matched)
+        delivered = _send_via_apprise(urls, title=title, body=message) if urls else False
+        channels_sent = channel_names or "未配置推送渠道（仅站内记录）"
+        if delivered:
+            _record_delivered_push(watch_id, severity, title)
+
+    log_entry = AlertLog(
+        watch_id=watch_id,
+        severity=severity,
+        title=title,
+        message=message,
+        channels_sent=channels_sent,
+        delivered=delivered,
+    )
+    db.add(log_entry)
+    db.commit()
+    db.refresh(log_entry)
+    return log_entry, delivered, suppressed_reason
 
 
 def dispatch_alert(
@@ -486,34 +707,9 @@ def dispatch_alert(
     extra_webhook_data: dict[str, Any] | None = None,
 ) -> AlertLog:
     """Sends notifications to all enabled channels matching the severity and persists AlertLog."""
-    channels = list(db.scalars(select(NotificationChannel).where(NotificationChannel.is_enabled.is_(True))))
-
-    matched: list[NotificationChannel] = []
-    for ch in channels:
-        if severity == "bug_deal" and ch.notify_on_bug_deal:
-            matched.append(ch)
-        elif severity in ("drop", "availability") and ch.notify_on_drop:
-            matched.append(ch)
-        elif severity == "verification" and ch.notify_on_verification:
-            matched.append(ch)
-        elif severity == "info":
-            matched.append(ch)
-
-    urls = [c.apprise_url for c in matched]
-    channel_names = ", ".join(c.name for c in matched)
-    delivered = _send_via_apprise(urls, title=title, body=message) if urls else False
-
-    log_entry = AlertLog(
-        watch_id=watch_id,
-        severity=severity,
-        title=title,
-        message=message,
-        channels_sent=channel_names or "未配置推送渠道（仅站内记录）",
-        delivered=delivered,
+    log_entry, delivered, suppressed_reason = _dispatch_alert_sync(
+        db, severity=severity, title=title, message=message, watch_id=watch_id
     )
-    db.add(log_entry)
-    db.commit()
-    db.refresh(log_entry)
     webhook_payload: dict[str, Any] = {
         "alert_id": log_entry.id,
         "watch_id": watch_id,
@@ -522,6 +718,8 @@ def dispatch_alert(
         "message": message,
         "delivered_to_channels": delivered,
     }
+    if suppressed_reason:
+        webhook_payload["suppressed_reason"] = suppressed_reason
     if extra_webhook_data:
         webhook_payload.update(extra_webhook_data)
     emit_agent_webhook(f"alert.{severity}", webhook_payload)
@@ -540,40 +738,14 @@ async def dispatch_alert_async(
     """
     from app.database import SessionLocal
 
-    def _run_sync() -> tuple[int, bool]:
+    def _run_sync() -> tuple[int, bool, str | None]:
         with SessionLocal() as local_db:
-            channels = list(
-                local_db.scalars(select(NotificationChannel).where(NotificationChannel.is_enabled.is_(True)))
+            log_entry, delivered, suppressed_reason = _dispatch_alert_sync(
+                local_db, severity=severity, title=title, message=message, watch_id=watch_id
             )
-            matched: list[NotificationChannel] = []
-            for ch in channels:
-                if severity == "bug_deal" and ch.notify_on_bug_deal:
-                    matched.append(ch)
-                elif severity in ("drop", "availability") and ch.notify_on_drop:
-                    matched.append(ch)
-                elif severity == "verification" and ch.notify_on_verification:
-                    matched.append(ch)
-                elif severity == "info":
-                    matched.append(ch)
+            return log_entry.id, delivered, suppressed_reason
 
-            urls = [c.apprise_url for c in matched]
-            channel_names = ", ".join(c.name for c in matched)
-            delivered = _send_via_apprise(urls, title=title, body=message) if urls else False
-
-            log_entry = AlertLog(
-                watch_id=watch_id,
-                severity=severity,
-                title=title,
-                message=message,
-                channels_sent=channel_names or "未配置推送渠道（仅站内记录）",
-                delivered=delivered,
-            )
-            local_db.add(log_entry)
-            local_db.commit()
-            local_db.refresh(log_entry)
-            return log_entry.id, delivered
-
-    alert_id, delivered = await asyncio.to_thread(_run_sync)
+    alert_id, delivered, suppressed_reason = await asyncio.to_thread(_run_sync)
     webhook_payload: dict[str, Any] = {
         "alert_id": alert_id,
         "watch_id": watch_id,
@@ -582,6 +754,8 @@ async def dispatch_alert_async(
         "message": message,
         "delivered_to_channels": delivered,
     }
+    if suppressed_reason:
+        webhook_payload["suppressed_reason"] = suppressed_reason
     if extra_webhook_data:
         webhook_payload.update(extra_webhook_data)
     await emit_agent_webhook_async(f"alert.{severity}", webhook_payload)

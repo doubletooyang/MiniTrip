@@ -53,11 +53,19 @@ const PLATFORM_STYLE: Record<string, { bg: string; fg: string; short: string; la
   booking: { bg: "#1E4E79", fg: "#FFFFFF", short: "B.", label: "Booking" },
   trip: { bg: "#3B6FB6", fg: "#FFFFFF", short: "T", label: "Trip.com" },
   agoda: { bg: "#C95B48", fg: "#FFFFFF", short: "a", label: "Agoda" },
-  ctrip: { bg: "#2B80A8", fg: "#FFFFFF", short: "C", label: "Ctrip" },
-  fliggy: { bg: "#E09F3E", fg: "#2C2621", short: "F", label: "Fliggy" },
+  ctrip: { bg: "#2B80A8", fg: "#FFFFFF", short: "C", label: "携程" },
+  fliggy: { bg: "#E09F3E", fg: "#2C2621", short: "F", label: "飞猪" },
+  qunar: { bg: "#00AFC7", fg: "#FFFFFF", short: "Q", label: "去哪儿" },
+  tongcheng: { bg: "#3D9A6B", fg: "#FFFFFF", short: "同", label: "同程" },
+  meituan: { bg: "#E8B931", fg: "#2C2621", short: "美", label: "美团" },
   google_flights: { bg: "#2F6F5E", fg: "#FFFFFF", short: "G", label: "Google Flights" },
+  expedia: { bg: "#243B6B", fg: "#FFFFFF", short: "E", label: "Expedia" },
+  hotels: { bg: "#B83B3B", fg: "#FFFFFF", short: "H", label: "Hotels.com" },
+  skyscanner: { bg: "#0770E3", fg: "#FFFFFF", short: "S", label: "Skyscanner" },
   klook: { bg: "#D97736", fg: "#FFFFFF", short: "K", label: "Klook" },
   train_12306: { bg: "#3C8063", fg: "#FFFFFF", short: "R", label: "12306" },
+  airline_official: { bg: "#4D5D75", fg: "#FFFFFF", short: "航", label: "航司官网" },
+  hotel_official: { bg: "#6B5644", fg: "#FFFFFF", short: "官", label: "酒店官网" },
   official: { bg: "#5C4D40", fg: "#FFFFFF", short: "O", label: "Official" },
 };
 
@@ -237,11 +245,20 @@ export default function PriceRadarPanel({
     setCheckFeedback(null);
     try {
       const res = await api.checkWatchNow(watchId);
-      setCheckFeedback(
-        `${res.status === "ok" ? "✅" : "⚠️"} ${res.message}${
-          res.status === "ok" && res.platform && !res.state_text ? `（${res.platform}）` : ""
-        }`
-      );
+      if (res.status === "agent_browser_required") {
+        setCheckFeedback(
+          t(
+            "🔍 Live browser verification mode: ask your assistant in chat to check this watch, or send an App price screenshot.",
+            "🔍 实时浏览核验模式：请在聊天里让助手查价，或直接发送手机 App 价格截图给助手录入。"
+          )
+        );
+      } else {
+        setCheckFeedback(
+          `${res.status === "ok" ? "✅" : "⚠️"} ${res.message}${
+            res.status === "ok" && res.platform && !res.state_text ? `（${res.platform}）` : ""
+          }`
+        );
+      }
       await onRefresh();
     } catch (err) {
       setCheckFeedback(`⚠️ ${t("Check failed", "查价失败")}: ${(err as Error).message}`);
@@ -541,6 +558,21 @@ export default function PriceRadarPanel({
                         {isOk && q.is_lowest && (
                           <span className="rounded bg-[#2F6F5E] px-1 py-0.2 text-[9px] font-bold text-white">
                             {t("Best", "最低")}
+                          </span>
+                        )}
+                        {isOk && q.member_tier && (
+                          <span className="rounded bg-[#EFE7DB] px-1 py-0.2 text-[9px] font-semibold text-[#5C4D40]">
+                            {q.member_tier}
+                          </span>
+                        )}
+                        {isOk && q.source_type === "app_screenshot" && (
+                          <span className="rounded bg-[#F3ECE1] px-1 py-0.2 text-[9px] font-semibold text-[#786D62]">
+                            {t("App", "App截图")}
+                          </span>
+                        )}
+                        {isOk && q.math_verified && (
+                          <span className="rounded bg-[#EBF5F0] px-1 py-0.2 text-[9px] font-semibold text-[#2F6F5E]">
+                            {t("Tax verified", "含税核验")}
                           </span>
                         )}
                       </>
@@ -903,6 +935,11 @@ export default function PriceRadarPanel({
                       {w.day_number && (
                         <span className="rounded-md bg-[#FBF8F3] border border-[#EFE7DB] px-1.5 py-0.5 text-[10px] font-semibold text-[#786D62]">
                           Day {w.day_number}
+                        </span>
+                      )}
+                      {!isAvailMode && (w.extra_params?.region === "domestic" || w.extra_params?.region === "intl") && (
+                        <span className="rounded-md bg-[#FBF8F3] border border-[#EFE7DB] px-1.5 py-0.5 text-[10px] font-semibold text-[#6B5F54]">
+                          {w.extra_params?.region === "domestic" ? t("Domestic", "国内") : t("Intl", "国际")}
                         </span>
                       )}
                       {hasBug && (

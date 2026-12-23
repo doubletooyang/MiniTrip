@@ -4,6 +4,7 @@ import argparse
 import base64
 import contextvars
 import json
+import logging
 import math
 import os
 import re
@@ -49,6 +50,7 @@ from app.mcp_schemas import (
     WatchAddAvailabilityArgs,
     WatchAddPriceArgs,
     WatchBookingLinkArgs,
+    WatchParseOtaJsonArgs,
     WatchPendingUpdatesArgs,
     WatchPollDueArgs,
     WatchRecordVerifiedQuoteArgs,
@@ -479,6 +481,8 @@ def _build_watch_extra_params(
     max_duration_minutes: int | None = None,
     sources: list[dict] | None = None,
     platforms: list[str] | None = None,
+    region: str | None = None,
+    execution_mode: str | None = None,
     active_until: str | None = None,
     extra_params: dict | None = None,
     apply_defaults: bool = False,
@@ -516,6 +520,8 @@ def _build_watch_extra_params(
         "max_duration_minutes": max_duration_minutes,
         "sources": sources,
         "platforms": [p.strip().lower() for p in platforms if str(p).strip()] if platforms is not None else None,
+        "region": region.strip().lower() if isinstance(region, str) and region.strip() else None,
+        "execution_mode": execution_mode.strip().lower() if isinstance(execution_mode, str) and execution_mode.strip() else None,
         "active_until": active_until.strip() if isinstance(active_until, str) and active_until.strip() else None,
     }
     for k, v in explicit_fields.items():
@@ -578,11 +584,21 @@ def add_price_watch(
     max_duration_minutes: int | None = None,
     sources: list[dict] | None = None,
     platforms: list[str] | None = None,
+    region: str | None = None,
+    execution_mode: str | None = None,
     active_until: str = "",
     extra_params: dict | None = None,
 ) -> str:
     init_db()
     from app.mcp_schemas import sanitize_watch_extra_params, validate_watch_sources
+    from app.services.bricks import (
+        detect_travel_region,
+        get_monitor_mode,
+        get_platform_prefs,
+        load_bricks_config,
+        resolve_preferred_platforms,
+    )
+    from app.services.scheduler import build_host_verification_request
 
     try:
         safe_target_price = _validate_positive_watch_float(target_price, "目标价")
@@ -625,13 +641,32 @@ def add_price_watch(
         max_duration_minutes=max_duration_minutes,
         sources=sources,
         platforms=platforms,
+        region=region,
+        execution_mode=execution_mode,
         active_until=active_until,
         extra_params=extra_params,
         apply_defaults=True,
     )
     with SessionLocal() as db:
-        if not db.get(Trip, trip_id):
+        trip_obj = db.get(Trip, trip_id)
+        if not trip_obj:
             return json.dumps({"error": f"Trip {trip_id} not found"}, ensure_ascii=False)
+        bricks_cfg = load_bricks_config()
+        prefs = get_platform_prefs(bricks_cfg)
+        resolved_region = merged_extra.get("region") or detect_travel_region(
+            destination=trip_obj.destination or "",
+            title=trip_obj.title or "",
+            city_or_route=city_or_route or "",
+            name=name or "",
+        )
+        merged_extra["region"] = resolved_region
+        merged_extra.setdefault("execution_mode", get_monitor_mode(bricks_cfg))
+        if not merged_extra.get("platforms"):
+            merged_extra["platforms"] = resolve_preferred_platforms(
+                category=category,
+                region=resolved_region,
+                bricks_cfg=bricks_cfg,
+            )
         watch = PriceWatch(
             trip_id=trip_id,
             day_number=day_number,
@@ -654,6 +689,7 @@ def add_price_watch(
         db.add(watch)
         db.commit()
         db.refresh(watch)
+        brief = build_host_verification_request(watch, trip=trip_obj)
         return json.dumps(
             {
                 "id": watch.id,
@@ -661,7 +697,12 @@ def add_price_watch(
                 "category": watch.category,
                 "provider": watch.provider,
                 "currency": watch.currency,
+                "region": resolved_region,
+                "execution_mode": merged_extra["execution_mode"],
+                "platforms": merged_extra["platforms"],
+                "platform_prefs_configured": bool(prefs.get("configured", False)),
                 "extra_params": watch.extra_params,
+                "verification_brief": brief,
             },
             ensure_ascii=False,
         )
@@ -702,6 +743,8 @@ def update_price_watch(
     max_duration_minutes: int | None = None,
     sources: list[dict] | None = None,
     platforms: list[str] | None = None,
+    region: str | None = None,
+    execution_mode: str | None = None,
     active_until: str | None = None,
     extra_params_patch: dict | None = None,
     clear_filter_keys: list[str] | None = None,
@@ -780,6 +823,8 @@ def update_price_watch(
             max_duration_minutes=max_duration_minutes,
             sources=sources,
             platforms=platforms,
+            region=region,
+            execution_mode=execution_mode,
             active_until=active_until,
             extra_params=extra_params_patch,
             apply_defaults=False,
@@ -882,14 +927,42 @@ def add_availability_watch(
         )
 
 
-async def check_price_watch_now(watch_id: int) -> str:
-    from app.services.scheduler import run_price_check
+async def check_price_watch_now(watch_id: int, *, use_script: bool = False) -> str:
+    from app.services.bricks import get_monitor_mode
+    from app.services.scheduler import build_host_verification_request, run_price_check
 
     init_db()
     with SessionLocal() as db:
         watch = db.get(PriceWatch, watch_id)
         if not watch:
             return json.dumps({"error": f"Watch {watch_id} not found"}, ensure_ascii=False)
+        exec_mode = str((watch.extra_params or {}).get("execution_mode") or "").strip().lower()
+        if exec_mode not in ("agent_browser", "hybrid", "script"):
+            exec_mode = "script" if watch.watch_mode == "availability" else get_monitor_mode()
+        if not use_script and watch.watch_mode == "price" and exec_mode == "agent_browser":
+            trip_obj = db.get(Trip, watch.trip_id)
+            brief = build_host_verification_request(watch, trip=trip_obj)
+            raw_url = (brief.get("urls") or [{}])[0].get("url") or watch.last_platform_url or watch.target_url
+            return json.dumps(
+                {
+                    "watch_id": watch.id,
+                    "status": "agent_browser_required",
+                    "execution_mode": "agent_browser",
+                    "price": watch.last_price,
+                    "currency": watch.currency,
+                    "platform": watch.last_platform,
+                    "platform_url": raw_url,
+                    "booking_url": build_booking_url(raw_url, watch.last_platform_code, source="agent"),
+                    "message": (
+                        "This watch uses Agent Precision Check mode (`agent_browser`). "
+                        "Open the pre-compiled URL in your real browser (or parse a user App screenshot) "
+                        "and write back via `watch(action='record_verified_quote', ...)`."
+                    ),
+                    "verification_brief": brief,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
         result = await run_price_check(db, watch)
         out = dict(result)
         raw_url = out.get("platform_url") or watch.last_platform_url or watch.target_url
@@ -908,15 +981,26 @@ async def record_watch_verified_quote(
     has_breakfast: bool | None = None,
     free_cancellation: bool | None = None,
     tax_included: bool = True,
+    nights: int | None = None,
+    is_full_stay_total: bool = True,
+    member_tier: str = "",
+    source_type: str = "agent_browser",
+    tax_text: str = "",
+    base_price: float | None = None,
+    tax_and_fees: float | None = None,
+    evidence_snippet: str = "",
+    card_selector: str = "",
+    card_fingerprint: str = "",
+    confirmed_double_check: bool = False,
     note: str = "",
     verified_by: str = "host_agent",
     notify: bool = False,
     is_available: bool | None = None,
     state_text: str = "",
 ) -> str:
-    """Persist a host-agent-verified price quote or availability state (e.g. Booking Genius /
-    Agoda VIP / Ctrip member rate or TableCheck slot read in Meta Muse / OpenAI Dots / Claude
-    Duet's cloud browser) with strict filter validation.
+    """Persist a host-agent-verified price quote or availability state (from Agent browser,
+    passive XHR JSON, or phone App screenshot OCR) under strict accuracy, math-check,
+    self-healing cache & double-check invariants.
     """
     from app.services.scheduler import record_verified_quote
 
@@ -938,6 +1022,17 @@ async def record_watch_verified_quote(
                 has_breakfast=has_breakfast,
                 free_cancellation=free_cancellation,
                 tax_included=tax_included,
+                nights=nights,
+                is_full_stay_total=is_full_stay_total,
+                member_tier=member_tier,
+                source_type=source_type,
+                tax_text=tax_text,
+                base_price=base_price,
+                tax_and_fees=tax_and_fees,
+                evidence_snippet=evidence_snippet,
+                card_selector=card_selector,
+                card_fingerprint=card_fingerprint,
+                confirmed_double_check=confirmed_double_check,
                 note=note,
                 verified_by=verified_by,
                 notify=notify,
@@ -949,9 +1044,85 @@ async def record_watch_verified_quote(
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
 
 
+logger = logging.getLogger("minitrip.mcp")
+
+
+async def parse_ota_json_for_watch(
+    watch_id: int,
+    payload: str | dict[str, Any] | list[Any],
+    platform_code: str = "",
+    source_url: str = "",
+    auto_record: bool = False,
+    notify: bool = False,
+) -> str:
+    """Deterministically extract exact hotel/flight quotes from a passive browser XHR JSON
+    response (e.g. Chrome DevTools MCP `get_network_request`) with zero LLM arithmetic or
+    font-obfuscation errors. Optionally persists the top quote when `auto_record=True`.
+    """
+    from app.services.ota_json_extractor import extract_quotes_from_ota_json
+    from app.services.scheduler import record_verified_quote
+
+    init_db()
+    with SessionLocal() as db:
+        watch = db.get(PriceWatch, watch_id)
+        if not watch:
+            return json.dumps({"error": f"Watch {watch_id} not found"}, ensure_ascii=False)
+        try:
+            parsed = extract_quotes_from_ota_json(payload, watch, platform_code=platform_code)
+            bq = parsed.get("best_quote")
+            if auto_record and bq:
+                # `best_quote` is only set when tax-included / full-stay (or all-passenger) totals are
+                # proven by the payload; re-check defensively and never coerce unknown flags to True.
+                if bq.get("tax_included") is not True or bq.get("is_full_stay_total") is not True:
+                    parsed["recorded"] = {
+                        "status": "skipped",
+                        "reason": "best_quote 缺少含税/整段总价证据，未自动入库",
+                    }
+                else:
+                    rec = await record_verified_quote(
+                        db,
+                        watch,
+                        price=bq["price"],
+                        base_price=bq.get("base_price"),
+                        tax_and_fees=bq.get("tax_and_fees"),
+                        currency=bq.get("currency") or watch.currency,
+                        platform_code=parsed.get("platform_code") or platform_code,
+                        source_url=source_url or watch.last_platform_url or watch.target_url,
+                        room_name=bq.get("room_name") or "",
+                        has_breakfast=bq.get("has_breakfast"),
+                        free_cancellation=bq.get("free_cancellation"),
+                        tax_included=True,
+                        nights=bq.get("nights"),
+                        is_full_stay_total=True,
+                        source_type="network_json",
+                        tax_text=bq.get("tax_text") or "",
+                        evidence_snippet=bq.get("evidence_snippet") or "",
+                        notify=notify,
+                    )
+                    parsed["recorded"] = rec
+            elif auto_record:
+                parsed["recorded"] = {
+                    "status": "skipped",
+                    "reason": (
+                        "候选报价缺少含税/整段总价/多人合计等关键证据，需在页面确认后手动 record_verified_quote"
+                        if parsed.get("status") == "needs_confirmation"
+                        else "JSON 中没有符合全部筛选条件的报价"
+                    ),
+                }
+            return json.dumps(parsed, ensure_ascii=False, indent=2)
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+        except Exception as exc:  # malformed OTA payload shapes must never crash the MCP tool
+            logger.warning("parse_ota_json failed for watch #%s: %s", watch_id, exc, exc_info=True)
+            return json.dumps(
+                {"error": f"解析 OTA JSON 失败（{type(exc).__name__}）：{exc}"},
+                ensure_ascii=False,
+            )
+
+
 def get_watch_verification_brief(watch_id: int) -> str:
-    """Return exact dated OTA URLs + strict filter checklist so a cloud Personal Agent can verify
-    member pricing in its own logged-in VM browser and write back via `record_verified_quote`.
+    """Return pre-compiled dated OTA URLs, per-platform distill cues & strict filter checklist
+    for fast, low-token Agent Browser price verification.
     """
     from app.services.scheduler import build_host_verification_request
 
@@ -960,7 +1131,16 @@ def get_watch_verification_brief(watch_id: int) -> str:
         watch = db.get(PriceWatch, watch_id)
         if not watch:
             return json.dumps({"error": f"Watch {watch_id} not found"}, ensure_ascii=False)
-        return json.dumps(build_host_verification_request(watch), ensure_ascii=False, indent=2)
+        trip_obj = db.get(Trip, watch.trip_id)
+        return json.dumps(build_host_verification_request(watch, trip=trip_obj), ensure_ascii=False, indent=2)
+
+
+def get_due_verification_batch(trip_id: int | None = None, force: bool = False) -> str:
+    """Return all due active watches as pre-compiled Agent Browser verification plans."""
+    from app.services.scheduler import build_due_verification_batch
+
+    init_db()
+    return json.dumps(build_due_verification_batch(trip_id=trip_id, force=force), ensure_ascii=False, indent=2)
 
 
 def generate_booking_link(url: str, platform: str = "", source: str = "agent") -> str:
@@ -2255,7 +2435,7 @@ def _register_compact_tools(server: _BaseMCPServer, bricks_cfg: dict[str, Any]) 
             watch_id: int | None = None,
             data: dict[str, Any] | None = None,
         ) -> CallToolResult:
-            """Multi-OTA hotel/flight/slot monitor, host-browser verification & booking deep-links. action: add_price | update | add_availability | check_now | summary | pending_updates | poll_due | booking_link | record_verified_quote | verification_brief. Pass fields & hidden filters in `data` (name, category, check_in, check_out, currency, target_price, sources, platforms, adults, children, rooms, breakfast, free_cancellation, room_keyword, price_mode, seat, max_stops, exclude_basic_economy, checked_bags, airlines, active_until, clear_filter_keys, force, url, platform, price, room_name, has_breakfast, tax_included, verified_by, notify)."""
+            """Agent-First hotel/flight/slot monitor, pre-compiled deep-link verification, passive XHR JSON extraction & booking links. action: add_price | update | add_availability | verification_brief | due_verification_batch | parse_ota_json | record_verified_quote | check_now | summary | pending_updates | poll_due | booking_link. Pass fields & filters in `data` (name, category, region, execution_mode, check_in, check_out, currency, target_price, sources, platforms, adults, children, rooms, breakfast, free_cancellation, room_keyword, price_mode, seat, max_stops, exclude_basic_economy, checked_bags, airlines, active_until, clear_filter_keys, force, use_script, url, platform, price, base_price, tax_and_fees, nights, is_full_stay_total, room_name, has_breakfast, tax_included, member_tier, source_type, tax_text, evidence_snippet, card_selector, card_fingerprint, confirmed_double_check, payload, auto_record, verified_by, notify)."""
             d = data if isinstance(data, dict) else {}
             act = (action or "summary").strip().lower()
             raw_tid = trip_id if trip_id is not None else d.get("trip_id")
@@ -2293,7 +2473,7 @@ def _register_compact_tools(server: _BaseMCPServer, bricks_cfg: dict[str, Any]) 
                 else:
                     raw = add_availability_watch(trip_id=tid, **args.model_dump())
             elif act in ("check_now", "check") and wid:
-                raw = await check_price_watch_now(wid)
+                raw = await check_price_watch_now(wid, use_script=bool(d.get("use_script")))
                 if not tid:
                     with SessionLocal() as db:
                         w = db.get(PriceWatch, wid)
@@ -2306,6 +2486,12 @@ def _register_compact_tools(server: _BaseMCPServer, bricks_cfg: dict[str, Any]) 
                     raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
                 else:
                     raw = get_pending_price_updates(mark_read=args.mark_read)
+            elif act in ("due_verification_batch", "due_batch"):
+                args, err = _validate_mcp_args(WatchPollDueArgs, d)
+                if err or args is None:
+                    raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+                else:
+                    raw = get_due_verification_batch(trip_id=tid, force=args.force)
             elif act == "poll_due":
                 args, err = _validate_mcp_args(WatchPollDueArgs, d)
                 if err or args is None:
@@ -2316,6 +2502,7 @@ def _register_compact_tools(server: _BaseMCPServer, bricks_cfg: dict[str, Any]) 
                     batch = await poll_due_watches_once(
                         trip_id=tid,
                         force=args.force,
+                        agent_first=not args.use_script,
                     )
                     raw = json.dumps(batch, ensure_ascii=False, indent=2)
             elif act == "booking_link":
@@ -2344,6 +2531,17 @@ def _register_compact_tools(server: _BaseMCPServer, bricks_cfg: dict[str, Any]) 
                         has_breakfast=args.has_breakfast,
                         free_cancellation=args.free_cancellation,
                         tax_included=args.tax_included,
+                        nights=args.nights,
+                        is_full_stay_total=args.is_full_stay_total,
+                        member_tier=args.member_tier,
+                        source_type=args.source_type,
+                        tax_text=args.tax_text,
+                        base_price=args.base_price,
+                        tax_and_fees=args.tax_and_fees,
+                        evidence_snippet=args.evidence_snippet,
+                        card_selector=args.card_selector,
+                        card_fingerprint=args.card_fingerprint,
+                        confirmed_double_check=args.confirmed_double_check,
                         note=args.note,
                         verified_by=args.verified_by,
                         notify=args.notify,
@@ -2360,10 +2558,33 @@ def _register_compact_tools(server: _BaseMCPServer, bricks_cfg: dict[str, Any]) 
                     with SessionLocal() as db:
                         w = db.get(PriceWatch, wid)
                         tid = w.trip_id if w else None
+            elif act in ("parse_ota_json", "parse_json") and wid:
+                args, err = _validate_mcp_args(WatchParseOtaJsonArgs, d)
+                if err or args is None:
+                    raw = err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+                else:
+                    raw = await parse_ota_json_for_watch(
+                        watch_id=wid,
+                        payload=args.payload,
+                        platform_code=args.platform_code,
+                        source_url=args.resolved_source_url,
+                        auto_record=args.auto_record,
+                        notify=args.notify,
+                    )
             else:
                 raw = json.dumps({"error": f"Unknown watch action or missing id: {action}"}, ensure_ascii=False)
 
-            if act in ("poll_due", "pending_updates", "verification_brief", "verify_brief", "booking_link"):
+            if act in (
+                "poll_due",
+                "due_verification_batch",
+                "due_batch",
+                "pending_updates",
+                "verification_brief",
+                "verify_brief",
+                "parse_ota_json",
+                "parse_json",
+                "booking_link",
+            ):
                 # Pure headless/background watch actions skip building the full workspace UI snapshot
                 # to eliminate wasted DB queries & response tokens on mobile/cloud agents.
                 return CallToolResult(content=[TextContent(type="text", text=raw)])

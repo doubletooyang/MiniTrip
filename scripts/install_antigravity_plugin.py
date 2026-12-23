@@ -49,12 +49,18 @@ def main() -> int:
 
     # Case 1: Repo was cloned directly into ~/.gemini/config/plugins/minitrip
     if repo_root.resolve() == plugin_dir:
-        # Ensure skills/minitrip/SKILL.md matches root SKILL.md
+        # Ensure skills/minitrip/SKILL.md and references match repo root
         skill_dst = plugin_dir / "skills" / "minitrip" / "SKILL.md"
         skill_src = repo_root / "SKILL.md"
         if skill_src.is_file():
             skill_dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(skill_src, skill_dst)
+        refs_src = repo_root / "references"
+        if refs_src.is_dir():
+            refs_dst = plugin_dir / "skills" / "minitrip" / "references"
+            refs_dst.mkdir(parents=True, exist_ok=True)
+            for ref_file in refs_src.glob("*.md"):
+                shutil.copy2(ref_file, refs_dst / ref_file.name)
         print(f"MiniTrip is already installed directly at {plugin_dir} (using ${{PLUGIN_ROOT}}).")
     else:
         # Case 2: Repo lives in a separate folder; deploy thin plugin wrapper pointing to repo/backend
@@ -72,6 +78,15 @@ def main() -> int:
             skill_src = repo_root / "SKILL.md"
         if skill_src.is_file():
             shutil.copy2(skill_src, plugin_dir / "skills" / "minitrip" / "SKILL.md")
+
+        refs_src = repo_root / "skills" / "minitrip" / "references"
+        if not refs_src.is_dir():
+            refs_src = repo_root / "references"
+        if refs_src.is_dir():
+            refs_dst = plugin_dir / "skills" / "minitrip" / "references"
+            refs_dst.mkdir(parents=True, exist_ok=True)
+            for ref_file in refs_src.glob("*.md"):
+                shutil.copy2(ref_file, refs_dst / ref_file.name)
 
         mcp_cfg = {
             "mcpServers": {

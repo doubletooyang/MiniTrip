@@ -5,8 +5,10 @@ import logging
 import os
 import re
 import sys
+import time
 from datetime import date
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 
@@ -24,6 +26,10 @@ from app.services.fx_live import get_live_rate, get_live_rate_async
 logger = logging.getLogger(__name__)
 
 _MONTH_ABBR = ("", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+# In-process Amadeus OAuth2 token cache: (base_host, client_id) -> (access_token, expires_at_monotonic)
+_AMADEUS_TOKEN_CACHE: dict[tuple[str, str], tuple[str, float]] = {}
+_AMADEUS_TOKEN_SAFETY_MARGIN = 60.0
 
 # Common IATA -> English/Chinese airline names shown on Trip.com sidebar for airline filtering
 _AIRLINE_NAME_HINTS: dict[str, tuple[str, ...]] = {
@@ -54,6 +60,29 @@ _AIRLINE_NAME_HINTS: dict[str, tuple[str, ...]] = {
 
 _TRIP_PRICE_RE = re.compile(
     r"(?:(CNY|RMB|USD|US\$|JPY|HKD|HK\$|SGD|S\$|EUR|€|GBP|£|TWD|NT\$|KRW|THB|AUD|CAD|¥|￥)\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{3,7})(?:\.(\d{1,2}))?)"
+)
+
+# 3-letter tokens that commonly appear in route/name text but are NOT the intended airports
+# (airline names, English filler words, currencies, cabin/trip abbreviations).
+_ROUTE_TOKEN_STOPLIST = frozenset(
+    {
+        "ANA", "JAL", "KLM", "EVA", "SAS", "TAP", "LOT", "AUA", "THY", "CSA", "UIA", "AIR",
+        "THE", "AND", "VIA", "FOR", "ONE", "WAY", "NON", "BIZ", "ECO", "ALL", "NEW", "DAY", "PAX", "ADT",
+        "CNY", "RMB", "USD", "JPY", "EUR", "GBP", "HKD", "KRW", "THB", "SGD", "TWD", "AUD", "CAD", "NZD",
+    }
+)
+_ROUTE_SEP_RE = re.compile(
+    r"(?<![A-Z0-9])([A-Z]{3})(?![A-Z0-9])\s*(?:-+>|=+>|→|⇄|↔|⇌|—+>?|–|-|~|/|>|\bTO\b|至|到|飞|往)\s*(?<![A-Z0-9])([A-Z]{3})(?![A-Z0-9])"
+)
+
+# Trip.com sidebar airline-label validation ("Cathay Pacific (19)" yes; "Nonstop (12)" / "Mar 18 (3)" no)
+_AIRLINE_WORD_RE = re.compile(
+    r"\bair(?!port)|airways|airlines|aviation|\baero|express\b|jetstar|scoot|航空", re.IGNORECASE
+)
+_FLIGHT_NO_RE = re.compile(r"(?<![A-Z0-9])(?:[A-Z]{2}|[A-Z]\d|\d[A-Z])\s?\d{2,4}(?!\d)")
+_DATE_LABEL_RE = re.compile(
+    r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}\b|\d{1,2}月\d{1,2}日?|\d{4}-\d{2}-\d{2}",
+    re.IGNORECASE,
 )
 
 
@@ -202,7 +231,7 @@ def _trip_date_label(iso_date: str) -> str:
         return iso_date
 
 
-def _parse_trip_money(line: str, default_curr: str) -> tuple[float | None, str]:
+def _parse_trip_money(line: str, default_curr: str, yen_curr: str | None = None) -> tuple[float | None, str]:
     m = _TRIP_PRICE_RE.search(line)
     if not m:
         return None, default_curr
@@ -215,8 +244,8 @@ def _parse_trip_money(line: str, default_curr: str) -> tuple[float | None, str]:
         "NT$": "TWD",
         "€": "EUR",
         "£": "GBP",
-        "¥": default_curr,
-        "￥": default_curr,
+        "¥": yen_curr or default_curr,
+        "￥": yen_curr or default_curr,
     }
     curr = curr_map.get(tok, tok if len(tok) == 3 else default_curr)
     whole = m.group(2).replace(",", "")
@@ -235,6 +264,60 @@ def _airline_label_matches_codes(label: str, codes: list[str]) -> bool:
         if any(h in low for h in hints):
             return True
     return False
+
+
+def _hint_in_label(hint: str, low_label: str) -> bool:
+    if re.search(r"[a-z0-9]", hint):
+        return re.search(r"(?<![a-z0-9])" + re.escape(hint) + r"(?![a-z0-9])", low_label) is not None
+    return hint in low_label
+
+
+def _looks_like_airline_label(label: str) -> bool:
+    """True when a Trip.com sidebar `X (N)` label plausibly names an airline / flight, not a date,
+    stop-count, time-of-day or airport filter bucket.
+    """
+    if not label or _DATE_LABEL_RE.search(label):
+        return False
+    low = label.lower()
+    if any(_hint_in_label(h, low) for hints in _AIRLINE_NAME_HINTS.values() for h in hints):
+        return True
+    return bool(_AIRLINE_WORD_RE.search(label) or _FLIGHT_NO_RE.search(label))
+
+
+def _date_label_in_line(label: str, line: str) -> bool:
+    """Boundary-aware date-strip label match so "Mar 1" never matches "Mar 18"."""
+    return bool(label) and re.search(r"(?<![A-Za-z])" + re.escape(label) + r"(?!\d)", line) is not None
+
+
+def _resolve_trip_yen_currency(trip_url: str, visible_text: str, default_curr: str) -> str:
+    """Resolve the ambiguous `¥` symbol on Trip.com pages. Watch currency CNY/JPY is trusted; otherwise use the
+    URL `curr` param when it is CNY/JPY, JPY only when the page explicitly says 円/JPY, else CNY (zh/ctrip default).
+    """
+    if default_curr in ("CNY", "JPY"):
+        return default_curr
+    try:
+        url_curr = (parse_qs(urlparse(trip_url or "").query).get("curr") or [""])[0].strip().upper()
+    except ValueError:
+        url_curr = ""
+    if url_curr in ("CNY", "JPY"):
+        return url_curr
+    if "円" in (visible_text or "") or re.search(r"\bJPY\b", visible_text or ""):
+        return "JPY"
+    return "CNY"
+
+
+def _split_fli_airlines(codes: list[str]) -> tuple[list[Any], list[str]]:
+    """Map IATA codes to `fli.models.Airline`, returning `(mapped, unmapped_codes)`."""
+    from fli.models import Airline
+
+    mapped: list[Any] = []
+    unmapped: list[str] = []
+    for c in codes:
+        try:
+            mapped.append(Airline[c])
+        except KeyError:
+            unmapped.append(c)
+    return mapped, unmapped
 
 
 def _extract_minutes_from_datetime(raw: Any) -> int | None:
@@ -678,28 +761,35 @@ def _parse_trip_flight_page(
     max_stops = _resolve_max_stops(extra)
 
     lines = [ln.strip() for ln in (visible_text or "").splitlines() if ln.strip()]
+    yen_curr = _resolve_trip_yen_currency(trip_url, visible_text, default_curr)
 
-    # 1. Extract airline sidebar lowest quotes ("Cathay Pacific (19)" -> "CNY 2,877")
-    airline_offers: list[tuple[float, str, str]] = []
-    for idx in range(len(lines) - 1):
-        m_air = re.match(r"^(.+?)\s*\(\d+\)$", lines[idx])
-        if m_air:
-            airline_name = m_air.group(1).strip()
-            val, curr = _parse_trip_money(lines[idx + 1], default_curr)
-            if val is not None:
-                airline_offers.append((val, curr, airline_name))
-
-    # 2. Extract exact selected-date fare from date strip ("Mar 18–Mar 22" -> "CNY 2,569")
+    # 2. Locate the exact selected-date fare in the date strip ("Mar 18–Mar 22" -> "CNY 2,569") first, so neither
+    #    it nor neighbouring calendar-day fares are ever mistaken for airline sidebar quotes.
     date_strip_offer: tuple[float, str] | None = None
     dep_lbl = _trip_date_label(watch.check_in or "")
     ret_lbl = _trip_date_label(watch.check_out) if watch.check_out else ""
     for idx in range(len(lines) - 1):
         ln = lines[idx]
-        if dep_lbl and dep_lbl in ln and (not ret_lbl or ret_lbl in ln):
-            val, curr = _parse_trip_money(lines[idx + 1], default_curr)
+        if _date_label_in_line(dep_lbl, ln) and (
+            _date_label_in_line(ret_lbl, ln) if ret_lbl else len(_DATE_LABEL_RE.findall(ln)) == 1
+        ):
+            val, curr = _parse_trip_money(lines[idx + 1], default_curr, yen_curr)
             if val is not None:
                 date_strip_offer = (val, curr)
                 break
+
+    # 1. Extract airline sidebar lowest quotes ("Cathay Pacific (19)" -> "CNY 2,877"); the label must look like an
+    #    airline/flight (date-strip / stop-count / time-of-day buckets are rejected).
+    airline_offers: list[tuple[float, str, str]] = []
+    for idx in range(len(lines) - 1):
+        m_air = re.match(r"^(.+?)\s*\(\d+\)$", lines[idx])
+        if m_air:
+            airline_name = m_air.group(1).strip()
+            if not _looks_like_airline_label(airline_name):
+                continue
+            val, curr = _parse_trip_money(lines[idx + 1], default_curr, yen_curr)
+            if val is not None:
+                airline_offers.append((val, curr, airline_name))
 
     chosen_price: float | None = None
     chosen_curr = default_curr
@@ -800,15 +890,159 @@ class GoogleFlightsProvider(BasePriceProvider):
         extra = watch.extra_params or {}
         if extra.get("origin") and extra.get("destination"):
             return str(extra["origin"]).upper(), str(extra["destination"]).upper()
-        codes = re.findall(r"\b([A-Z]{3})\b", (watch.city_or_route or watch.name).upper())
-        if len(codes) >= 2:
-            return codes[0], codes[1]
+        sources = [s.upper() for s in (watch.city_or_route, watch.name) if s]
+        # 1. Explicit separator ("PVG -> NRT", "PVG-NRT", "PVG→NRT", "PVG to NRT", "PVG至NRT"), route field first.
+        for src in sources:
+            for m in _ROUTE_SEP_RE.finditer(src):
+                o, d = m.group(1), m.group(2)
+                if o != d and o not in _ROUTE_TOKEN_STOPLIST and d not in _ROUTE_TOKEN_STOPLIST:
+                    return o, d
+        # 2. Otherwise the first two plausible 3-letter tokens (airline names / filler words / currencies skipped).
+        for src in sources:
+            codes = [
+                c for c in re.findall(r"(?<![A-Z0-9])([A-Z]{3})(?![A-Z0-9])", src) if c not in _ROUTE_TOKEN_STOPLIST
+            ]
+            if len(codes) >= 2:
+                return codes[0], codes[1]
         raise ValueError("请在路线或参数中提供 3 位机场 IATA 代码（例如 PVG -> NRT）")
 
-    def _build_google_flights_url(self, origin: str, dest: str, check_in: str, check_out: str | None) -> str:
+    @staticmethod
+    def _encode_pb_varint(val: int) -> bytes:
+        if val < 0:
+            val &= (1 << 64) - 1
+        out = bytearray()
+        while True:
+            b = val & 0x7F
+            val >>= 7
+            if val:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                break
+        return bytes(out)
+
+    @classmethod
+    def _pb_field_varint(cls, field_num: int, val: int) -> bytes:
+        return cls._encode_pb_varint((field_num << 3) | 0) + cls._encode_pb_varint(val)
+
+    @classmethod
+    def _pb_field_bytes(cls, field_num: int, data: bytes) -> bytes:
+        return cls._encode_pb_varint((field_num << 3) | 2) + cls._encode_pb_varint(len(data)) + data
+
+    @classmethod
+    def _encode_google_flights_tfs(
+        cls,
+        origin: str,
+        dest: str,
+        check_in: str,
+        check_out: str | None = None,
+        *,
+        adults: int = 1,
+        seat: str = "economy",
+        max_stops: int | None = None,
+        airline_code: str = "",
+        flight_number_digits: str = "",
+    ) -> str:
+        """Encode Google Flights' native `tfs` protobuf wire format (base64url) so the browser
+        lands directly on exact filtered results (or exact flight booking options) with 0 form input.
+        """
+        import base64
+
+        def _place(iata: str) -> bytes:
+            return cls._pb_field_varint(1, 1) + cls._pb_field_bytes(2, iata.upper().encode("ascii"))
+
+        def _leg(dep: str, arr: str, dt: str, include_selected: bool = False) -> bytes:
+            buf = bytearray()
+            if dt:
+                buf.extend(cls._pb_field_bytes(2, dt.encode("ascii")))
+            if include_selected and airline_code and flight_number_digits:
+                sel = (
+                    cls._pb_field_bytes(1, dep.upper().encode("ascii"))
+                    + cls._pb_field_bytes(2, dt.encode("ascii"))
+                    + cls._pb_field_bytes(3, arr.upper().encode("ascii"))
+                    + cls._pb_field_bytes(5, airline_code.upper().encode("ascii"))
+                    + cls._pb_field_bytes(6, flight_number_digits.encode("ascii"))
+                )
+                buf.extend(cls._pb_field_bytes(4, sel))
+            else:
+                if max_stops in (0, 1, 2):
+                    buf.extend(cls._pb_field_varint(5, int(max_stops)))
+                if airline_code:
+                    buf.extend(cls._pb_field_bytes(6, airline_code.upper().encode("ascii")))
+            buf.extend(cls._pb_field_bytes(13, _place(dep)))
+            buf.extend(cls._pb_field_bytes(14, _place(arr)))
+            return bytes(buf)
+
+        seat_map = {"economy": 1, "premium_economy": 2, "business": 3, "first": 4}
+        seat_val = seat_map.get((seat or "economy").strip().lower(), 1)
+        is_rt = bool(check_out)
+        select_exact = bool((not is_rt) and airline_code and flight_number_digits and (max_stops in (None, 0)))
+
+        msg = bytearray()
+        msg.extend(cls._pb_field_varint(1, 28))
+        msg.extend(cls._pb_field_varint(2, 2))
+        msg.extend(cls._pb_field_bytes(3, _leg(origin, dest, check_in, include_selected=select_exact)))
+        if is_rt and check_out:
+            msg.extend(cls._pb_field_bytes(3, _leg(dest, origin, check_out, include_selected=False)))
+        for _ in range(max(1, min(9, int(adults or 1)))):
+            msg.extend(cls._pb_field_varint(8, 1))
+        msg.extend(cls._pb_field_varint(9, seat_val))
+        msg.extend(cls._pb_field_varint(14, 1))
+        msg.extend(cls._pb_field_bytes(16, cls._pb_field_varint(1, (1 << 64) - 1)))
+        msg.extend(cls._pb_field_varint(19, 1 if is_rt else 2))
+        return base64.urlsafe_b64encode(bytes(msg)).decode("ascii").rstrip("=")
+
+    def _build_google_flights_url(
+        self,
+        origin: str,
+        dest: str,
+        check_in: str,
+        check_out: str | None,
+        watch: PriceWatch | None = None,
+    ) -> str:
+        extra = (watch.extra_params or {}) if watch is not None else {}
+        adults = _parse_int(extra.get("adults"), 1, minimum=1) if watch is not None else 1
+        max_stops = _resolve_max_stops(extra) if watch is not None else None
+        seat = str(extra.get("seat") or "economy").strip().lower()
+        airlines = _parse_code_list(extra.get("airlines"))
+        flight_digits = ""
+        if watch is not None:
+            m_fn = re.search(r"\b([A-Z]{2})\s*(\d{2,4})\b", f"{watch.name or ''} {watch.room_or_cabin or ''}", re.IGNORECASE)
+            if m_fn:
+                if not airlines:
+                    airlines = [m_fn.group(1).upper()]
+                if len(airlines) == 1 and airlines[0] == m_fn.group(1).upper():
+                    flight_digits = m_fn.group(2)
+
+        airline_code = airlines[0] if len(airlines) == 1 else ""
+        curr = (watch.currency or "CNY").strip().upper() if watch is not None else ""
+
+        if check_in and len(origin) == 3 and len(dest) == 3:
+            tfs = self._encode_google_flights_tfs(
+                origin,
+                dest,
+                check_in,
+                check_out,
+                adults=adults,
+                seat=seat,
+                max_stops=max_stops,
+                airline_code=airline_code,
+                flight_number_digits=flight_digits,
+            )
+            endpoint = "booking" if ((not check_out) and airline_code and flight_digits and (max_stops in (None, 0))) else "search"
+            url = f"https://www.google.com/travel/flights/{endpoint}?tfs={tfs}"
+            if curr:
+                url += f"&curr={curr}"
+            return url
+
+        # Fallback if dates or 3-letter IATA codes are missing
         if check_out:
-            return f"https://www.google.com/travel/flights?q=Flights+from+{origin}+to+{dest}+on+{check_in}+through+{check_out}"
-        return f"https://www.google.com/travel/flights?q=Flights+from+{origin}+to+{dest}+on+{check_in}"
+            url = f"https://www.google.com/travel/flights?q=Flights+from+{origin}+to+{dest}+on+{check_in}+through+{check_out}"
+        else:
+            url = f"https://www.google.com/travel/flights?q=Flights+from+{origin}+to+{dest}+on+{check_in}"
+        if curr:
+            url += f"&curr={curr}"
+        return url
 
     def _build_trip_flights_url(self, watch: PriceWatch, origin: str, dest: str) -> str:
         extra = watch.extra_params or {}
@@ -1023,52 +1257,80 @@ class GoogleFlightsProvider(BasePriceProvider):
         max_stops = _resolve_max_stops(extra)
         include_airlines = _parse_code_list(extra.get("airlines"))
         exclude_airlines = _parse_code_list(extra.get("airlines_exclude"))
+        dep_win_min = _parse_time_window_minutes(extra.get("departure_time_window"))
+        max_dur = _parse_int(extra.get("max_duration_minutes"), 0, minimum=0)
+        checked_bags = _parse_int(extra.get("checked_bags"), 0, minimum=0)
+        exclude_basic = _parse_bool(extra.get("exclude_basic_economy"), True) if seat == "ECONOMY" else False
 
         base_host = "https://api.amadeus.com" if settings.amadeus_env == "production" else "https://test.api.amadeus.com"
+        client_id = settings.amadeus_client_id or ""
+        client_secret = settings.amadeus_client_secret or ""
+        cache_key = (base_host, client_id)
+
         client_kwargs: dict[str, Any] = {"timeout": 25.0}
         proxy_url = resolve_proxy_url()
         if proxy_url:
             client_kwargs["proxy"] = proxy_url
 
-        async with httpx.AsyncClient(**client_kwargs) as client:
+        async def _get_token(client: httpx.AsyncClient, *, force_refresh: bool = False) -> str:
+            now_m = time.monotonic()
+            if not force_refresh:
+                cached = _AMADEUS_TOKEN_CACHE.get(cache_key)
+                if cached and cached[1] > now_m:
+                    return cached[0]
             tok_resp = await client.post(
                 f"{base_host}/v1/security/oauth2/token",
                 data={
                     "grant_type": "client_credentials",
-                    "client_id": settings.amadeus_client_id or "",
-                    "client_secret": settings.amadeus_client_secret or "",
+                    "client_id": client_id,
+                    "client_secret": client_secret,
                 },
             )
             tok_resp.raise_for_status()
-            access_token = tok_resp.json()["access_token"]
+            tok_data = tok_resp.json()
+            access_token = str(tok_data["access_token"])
+            expires_in = float(tok_data.get("expires_in") or 1799)
+            ttl = max(30.0, expires_in - _AMADEUS_TOKEN_SAFETY_MARGIN)
+            _AMADEUS_TOKEN_CACHE[cache_key] = (access_token, now_m + ttl)
+            return access_token
 
-            params: dict[str, str | int] = {
-                "originLocationCode": origin,
-                "destinationLocationCode": dest,
-                "departureDate": watch.check_in or "",
-                "adults": adults,
-                "travelClass": seat,
-                "currencyCode": (watch.currency or "CNY").upper(),
-                "max": 10,
-            }
-            if watch.check_out:
-                params["returnDate"] = watch.check_out
-            if children > 0:
-                params["children"] = children
-            if infants > 0:
-                params["infants"] = infants
-            if max_stops == 0:
-                params["nonStop"] = "true"
-            if include_airlines:
-                params["includedAirlineCodes"] = ",".join(include_airlines)
-            elif exclude_airlines:
-                params["excludedAirlineCodes"] = ",".join(exclude_airlines)
+        params: dict[str, str | int] = {
+            "originLocationCode": origin,
+            "destinationLocationCode": dest,
+            "departureDate": watch.check_in or "",
+            "adults": adults,
+            "travelClass": seat,
+            "currencyCode": (watch.currency or "CNY").upper(),
+            "max": 50,
+        }
+        if watch.check_out:
+            params["returnDate"] = watch.check_out
+        if children > 0:
+            params["children"] = children
+        if infants > 0:
+            params["infants"] = infants
+        if max_stops == 0:
+            params["nonStop"] = "true"
+        if include_airlines:
+            params["includedAirlineCodes"] = ",".join(include_airlines)
+        elif exclude_airlines:
+            params["excludedAirlineCodes"] = ",".join(exclude_airlines)
 
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            access_token = await _get_token(client)
             offers_resp = await client.get(
                 f"{base_host}/v2/shopping/flight-offers",
                 headers={"Authorization": f"Bearer {access_token}"},
                 params=params,
             )
+            if offers_resp.status_code == 401:
+                _AMADEUS_TOKEN_CACHE.pop(cache_key, None)
+                access_token = await _get_token(client, force_refresh=True)
+                offers_resp = await client.get(
+                    f"{base_host}/v2/shopping/flight-offers",
+                    headers={"Authorization": f"Bearer {access_token}"},
+                    params=params,
+                )
             offers_resp.raise_for_status()
             offers = offers_resp.json().get("data") or []
 
@@ -1077,7 +1339,71 @@ class GoogleFlightsProvider(BasePriceProvider):
                 f"Amadeus 未找到符合条件的 {origin}→{dest} ({watch.check_in}) 可售航班"
             )
 
-        best = min(offers, key=lambda o: float((o.get("price") or {}).get("grandTotal", 1e12)))
+        # Post-filter offers for constraints the Amadeus query parameters cannot express directly
+        any_bag_info = False
+        any_brand_info = False
+        filtered_offers: list[dict[str, Any]] = []
+        for o in offers:
+            if not isinstance(o, dict):
+                continue
+            itins = o.get("itineraries") or []
+            if max_stops is not None and itins:
+                if any(max(0, len((it.get("segments") or [])) - 1) > max_stops for it in itins if isinstance(it, dict)):
+                    continue
+            if max_dur > 0 and itins:
+                durs = [_parse_duration_minutes(it.get("duration")) for it in itins if isinstance(it, dict)]
+                if any(d > max_dur for d in durs if d > 0):
+                    continue
+            if dep_win_min and itins and isinstance(itins[0], dict):
+                segs0 = itins[0].get("segments") or []
+                dep_at = ((segs0[0].get("departure") or {}).get("at")) if segs0 and isinstance(segs0[0], dict) else None
+                dep_m = _extract_minutes_from_datetime(dep_at)
+                if dep_m is not None and not (dep_win_min[0] <= dep_m <= dep_win_min[1]):
+                    continue
+
+            t_pricings = o.get("travelerPricings") or []
+            fare_details = [
+                fd
+                for tp in t_pricings
+                if isinstance(tp, dict)
+                for fd in (tp.get("fareDetailsBySegment") or [])
+                if isinstance(fd, dict)
+            ]
+            if checked_bags > 0 and fare_details:
+                bag_qtys = [
+                    int(fd["includedCheckedBags"]["quantity"])
+                    for fd in fare_details
+                    if isinstance(fd.get("includedCheckedBags"), dict)
+                    and isinstance(fd["includedCheckedBags"].get("quantity"), (int, float))
+                ]
+                if bag_qtys:
+                    any_bag_info = True
+                    if min(bag_qtys) < checked_bags:
+                        continue
+            if exclude_basic and fare_details:
+                brands = [
+                    str(fd.get("brandedFare") or fd.get("brandedFareLabel") or "").strip().upper()
+                    for fd in fare_details
+                    if fd.get("brandedFare") or fd.get("brandedFareLabel")
+                ]
+                if brands:
+                    any_brand_info = True
+                    if any(any(tok in b for tok in ("BASIC", "LIGHT", "HAND BAG", "NO BAG")) for b in brands):
+                        continue
+            filtered_offers.append(o)
+
+        if not filtered_offers:
+            raise NoMatchingInventoryError(
+                f"Amadeus 共返回 {len(offers)} 个航班报价，但无符合全部筛选条件（中转/时长/起飞时段/行李/舱位）的可售航班"
+            )
+
+        unverified_filters: list[str] = []
+        if checked_bags > 0 and not any_bag_info:
+            unverified_filters.append("托运行李")
+        if exclude_basic and not any_brand_info:
+            unverified_filters.append("排除基础经济舱")
+
+        best = min(filtered_offers, key=lambda o: float((o.get("price") or {}).get("grandTotal", 1e12)))
         lowest = float(best["price"]["grandTotal"])
         curr = str(best["price"].get("currency") or watch.currency or "CNY").upper()
         carrier = ",".join(best.get("validatingAirlineCodes") or [])
@@ -1085,6 +1411,8 @@ class GoogleFlightsProvider(BasePriceProvider):
         if carrier:
             note_parts.append(f"航司 {carrier}")
         note_parts.extend(_build_flight_filter_tags(extra))
+        if unverified_filters:
+            note_parts.append(f"⚠️未核验:{'/'.join(unverified_filters)}")
         return ProviderResult(
             price=lowest,
             currency=curr,
@@ -1094,11 +1422,11 @@ class GoogleFlightsProvider(BasePriceProvider):
             typical_low=watch.typical_low,
             typical_high=watch.typical_high,
             note=" · ".join(note_parts),
+            raw_meta={"unverified_filters": unverified_filters},
         )
 
     def _build_fli_filters(self, watch: PriceWatch, origin: str, dest: str):
         from fli.models import (
-            Airline,
             Airport,
             BagsFilter,
             FlightSearchFilters,
@@ -1170,17 +1498,11 @@ class GoogleFlightsProvider(BasePriceProvider):
                 )
             )
 
-        def _map_airlines(codes: list[str]) -> list[Any] | None:
-            mapped = []
-            for c in codes:
-                try:
-                    mapped.append(Airline[c])
-                except KeyError:
-                    continue
-            return mapped or None
-
-        include_airlines = _map_airlines(_parse_code_list(extra.get("airlines")))
-        exclude_airlines = _map_airlines(_parse_code_list(extra.get("airlines_exclude")))
+        include_airlines, _ = _split_fli_airlines(_parse_code_list(extra.get("airlines")))
+        exclude_airlines, _ = _split_fli_airlines(_parse_code_list(extra.get("airlines_exclude")))
+        # Unmappable codes are surfaced as `航司筛选` in `unverified_filters` by `_fetch_via_fli` (never silent).
+        include_airlines = include_airlines or None
+        exclude_airlines = exclude_airlines or None
         if include_airlines:
             exclude_airlines = None
 
@@ -1240,8 +1562,8 @@ class GoogleFlightsProvider(BasePriceProvider):
                     opts = dict(getattr(sess, "curl_options", None) or {})
                     opts[CurlOpt.SSL_OPTIONS] = 16
                     sess.curl_options = opts
-            except Exception:
-                pass
+            except Exception as sess_exc:
+                logger.debug("fli session proxy/SSL setup skipped for %s->%s: %s", origin, dest, sess_exc)
             res_list = searcher.search(
                 filters,
                 top_n=5,
@@ -1257,8 +1579,12 @@ class GoogleFlightsProvider(BasePriceProvider):
                 "当前网络暂无法直连 Google Flights（海外服务器或开启本机代理后将自动加入比价）"
             ) from exc
         except SearchHTTPError as exc:
-            if getattr(exc, "status_code", None) in (403, 429):
-                raise VerificationRequiredError(f"Google Flights 触发频率限制：{exc}") from exc
+            sc = getattr(exc, "status_code", None)
+            if sc in (429, 503):
+                # Transient rate limit / upstream busy: record error and retry next poll instead of pausing the watch
+                raise RuntimeError(f"Google Flights 触发临时限流（HTTP {sc}），将在下个周期重试：{exc}") from exc
+            if sc == 403:
+                raise VerificationRequiredError(f"Google Flights 访问受限（HTTP 403）：{exc}") from exc
             raise RuntimeError(f"Google Flights 返回异常：{exc}") from exc
 
         if not results:
@@ -1321,10 +1647,16 @@ class GoogleFlightsProvider(BasePriceProvider):
             from fli.search._tfs import unsupported_filters as _fli_unsupported
 
             fli_ignored = set(_fli_unsupported(filters) or [])
-        except Exception:
+        except Exception as unsup_exc:
+            logger.debug("fli unsupported_filters probe unavailable: %s", unsup_exc)
             fli_ignored = set()
 
         unverified_filters: list[str] = []
+        _, unmapped_inc = _split_fli_airlines(_parse_code_list(extra.get("airlines")))
+        _, unmapped_exc = _split_fli_airlines(_parse_code_list(extra.get("airlines_exclude")))
+        unmapped_airlines = list(dict.fromkeys(unmapped_inc + unmapped_exc))
+        if unmapped_airlines:
+            unverified_filters.append(f"航司筛选(未识别:{','.join(unmapped_airlines)})")
         if "exclude_basic_economy" in fli_ignored and getattr(filters, "exclude_basic_economy", False):
             unverified_filters.append("排除基础经济舱")
         if "bags" in fli_ignored and getattr(filters, "bags", None) is not None:
@@ -1394,8 +1726,8 @@ class GoogleFlightsProvider(BasePriceProvider):
         # Warm live FX cache asynchronously before sync XHR/HTML parsers run
         try:
             await get_live_rate_async("USD", target_curr, allow_fallback=False)
-        except Exception:
-            pass
+        except Exception as fx_exc:
+            logger.warning("Flight FX pre-warm failed (USD->%s): %s", target_curr, fx_exc)
         platforms = self._resolve_platforms(watch)
 
         # If BOTH browser-backed platforms (`trip` & `ctrip`) are requested AND neither method is mocked
@@ -1415,7 +1747,8 @@ class GoogleFlightsProvider(BasePriceProvider):
                     batch_targets.append(("ctrip", self._build_ctrip_flights_url(watch, origin, dest)))
             try:
                 batched_browser_pages = await render_urls_in_persistent_browser(batch_targets, wait_ms=4800)
-            except Exception:
+            except Exception as batch_exc:
+                logger.warning("Batched Trip/Ctrip browser render failed, falling back per-platform: %s", batch_exc)
                 batched_browser_pages = {}
 
         async def _run_one(plat: str) -> tuple[str, ProviderResult | None, dict[str, Any]]:

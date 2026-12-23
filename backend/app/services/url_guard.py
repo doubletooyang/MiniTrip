@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import logging
 import socket
+import urllib.request
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
 
 from app.config import settings
+
+logger = logging.getLogger(__name__)
 
 
 class UnsafeUrlError(ValueError):
@@ -268,6 +273,153 @@ async def validate_outbound_url_async(
     )
 
 
+# ---------------------------------------------------------------------------
+# DNS-rebinding (TOCTOU) defence
+# ---------------------------------------------------------------------------
+# `validate_outbound_url` resolves the hostname, but the HTTP client later resolves it AGAIN when it
+# connects. A malicious DNS server can answer the first lookup with a public IP and the second one
+# with 127.0.0.1 / 169.254.169.254 ("DNS rebinding"). We close that window in two layers:
+#   1. `safe_http_get` (httpx) pins the connection: a wrapped httpcore network backend resolves the
+#      host itself, rejects any disallowed address, and connects to the validated IP literal
+#      (TLS SNI / certificate verification still use the original hostname).
+#   2. After every response we check the actual connected peer address (httpx `network_stream`
+#      extension, curl_cffi `primary_ip`) with `assert_peer_ip_allowed` and discard the response
+#      when it points at a private/loopback/metadata address.
+# Both layers are skipped when an HTTP proxy is in use (the proxy performs DNS and the peer is the
+# proxy itself) or when ALLOW_PRIVATE_WATCH_URLS is enabled.
+
+
+def system_proxy_configured() -> bool:
+    """True when an env/system HTTP proxy is configured (httpx/urllib/libcurl may route through it)."""
+    try:
+        return bool(urllib.request.getproxies())
+    except Exception:
+        return True  # unknown -> assume a proxy so peer-IP checks never block a local proxy
+
+
+def assert_peer_ip_allowed(
+    peer_ip: str | None,
+    url: str,
+    *,
+    allow_private: bool | None = None,
+    has_proxy: bool = False,
+) -> None:
+    """Raise `UnsafeUrlError` if the actually-connected peer IP is loopback/private/metadata.
+    No-op when the peer is unknown, a proxy is used, or private targets are explicitly allowed.
+    """
+    allow_priv = settings.allow_private_watch_urls if allow_private is None else allow_private
+    if allow_priv or has_proxy or not peer_ip:
+        return
+    ip_clean = str(peer_ip).strip().strip("[]").split("%", 1)[0]
+    try:
+        ip_obj = ipaddress.ip_address(ip_clean)
+    except ValueError:
+        return
+    if _is_disallowed_ip(ip_obj):
+        host = (urlsplit(url).hostname or "").lower()
+        raise UnsafeUrlError(
+            f"出于安全防护（SSRF/DNS 重绑定），目标域名 `{host}` 实际连接到了受限内网/回环地址（{ip_clean}），已丢弃响应。"
+        )
+
+
+def _resolve_safe_ips(host: str, port: int) -> list[str]:
+    """Resolve `host` and return its addresses, failing closed if ANY address is disallowed."""
+    try:
+        literal = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        literal = None
+    if literal is not None:
+        if _is_disallowed_ip(literal):
+            raise UnsafeUrlError(f"出于安全防护（SSRF），已禁止连接私网/回环/元数据 IP `{host}`。")
+        return [str(literal)]
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise UnsafeUrlError(f"无法解析目标域名 `{host}`：{exc}") from exc
+    ips: list[str] = []
+    for info in infos:
+        sockaddr = info[4]
+        ip_str = (sockaddr[0] if sockaddr else "") or ""
+        ip_clean = ip_str.split("%", 1)[0]
+        try:
+            ip_obj = ipaddress.ip_address(ip_clean)
+        except ValueError:
+            continue
+        if _is_disallowed_ip(ip_obj):
+            raise UnsafeUrlError(
+                f"出于安全防护（SSRF/DNS 重绑定），目标域名 `{host}` 连接前解析到了受限内网/回环地址（{ip_clean}），已拦截。"
+            )
+        if ip_clean not in ips:
+            ips.append(ip_clean)
+    if not ips:
+        raise UnsafeUrlError(f"目标域名 `{host}` 未返回有效 IP 地址。")
+    return ips
+
+
+try:  # httpcore ships with httpx; guard anyway so a missing/renamed API never breaks imports
+    import httpcore as _httpcore
+
+    class _PinnedDNSBackend(_httpcore.AsyncNetworkBackend):
+        """httpcore network backend that resolves + validates the hostname at CONNECT time and
+        connects to the validated IP literal, removing the DNS-rebinding window."""
+
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+            ips = await asyncio.to_thread(_resolve_safe_ips, str(host), int(port))
+            last_exc: BaseException | None = None
+            for ip in ips:
+                try:
+                    return await self._inner.connect_tcp(
+                        ip, port, timeout=timeout, local_address=local_address, socket_options=socket_options
+                    )
+                except Exception as exc:  # try the next validated address (e.g. IPv6 unreachable)
+                    last_exc = exc
+            assert last_exc is not None
+            raise last_exc
+
+        async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+            raise UnsafeUrlError("出于安全防护，禁止通过 Unix Socket 发起外部抓取。")
+
+        async def sleep(self, seconds: float) -> None:
+            await self._inner.sleep(seconds)
+
+except Exception:  # pragma: no cover - defensive
+    _PinnedDNSBackend = None  # type: ignore[assignment,misc]
+
+
+def _build_pinned_transport() -> httpx.AsyncHTTPTransport | None:
+    """Return an httpx transport whose connection pool uses `_PinnedDNSBackend`, or None if the
+    installed httpx/httpcore layout is unexpected (callers then fall back to the post-connect check)."""
+    if _PinnedDNSBackend is None:
+        return None
+    try:
+        transport = httpx.AsyncHTTPTransport()
+        pool = getattr(transport, "_pool", None)
+        if pool is None or not hasattr(pool, "_network_backend"):
+            return None
+        pool._network_backend = _PinnedDNSBackend(pool._network_backend)
+        return transport
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("DNS pinning transport unavailable, relying on post-connect peer check: %s", exc)
+        return None
+
+
+def _response_peer_ip(resp: Any) -> str | None:
+    """Best-effort extraction of the connected peer IP from an httpx response."""
+    try:
+        stream = (getattr(resp, "extensions", None) or {}).get("network_stream")
+        if stream is None:
+            return None
+        addr = stream.get_extra_info("server_addr")
+        if isinstance(addr, (tuple, list)) and addr:
+            return str(addr[0])
+    except Exception:
+        return None
+    return None
+
+
 async def safe_http_get(
     url: str,
     *,
@@ -283,13 +435,23 @@ async def safe_http_get(
     current_url = await validate_outbound_url_async(
         url, allow_private=allow_private, has_proxy=bool(proxy_url)
     )
+    allow_priv = settings.allow_private_watch_urls if allow_private is None else allow_private
     client_kwargs: dict = {"follow_redirects": False, "timeout": timeout, "headers": headers}
     if proxy_url:
         client_kwargs["proxy"] = proxy_url
+    # Environment/system proxies are honoured by httpx only when no explicit transport is passed,
+    # so pin DNS only for genuinely direct connections.
+    direct = not proxy_url and not system_proxy_configured()
+    if direct and not allow_priv:
+        pinned = _build_pinned_transport()
+        if pinned is not None:
+            client_kwargs["transport"] = pinned
 
     async with httpx.AsyncClient(**client_kwargs) as client:
         for _ in range(max_redirects + 1):
             resp = await client.get(current_url)
+            if direct:
+                assert_peer_ip_allowed(_response_peer_ip(resp), current_url, allow_private=allow_private)
             if resp.status_code in (301, 302, 303, 307, 308):
                 loc = resp.headers.get("location")
                 if not loc:

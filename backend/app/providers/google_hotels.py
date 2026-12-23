@@ -240,31 +240,62 @@ def _text_without_strikethrough(node: Tag) -> str:
     return text
 
 
+_DOLLAR_CURRENCIES = frozenset({"USD", "HKD", "TWD", "AUD", "CAD", "SGD", "NZD", "MXN"})
+
+# Ordered (currency, CJK names, prefixed-symbol/ISO regex on upper-cased text). Specific CJK names
+# (港元/美元/新台币/韩元...) MUST be checked before the generic `元` -> CNY rule, and prefixed dollar
+# symbols (HK$/US$/NT$/A$/C$/S$...) before the bare `$` rule.
+_CURRENCY_NAME_RULES: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
+    ("JPY", ("円", "日元", "日圆", "日幣", "日币"), r"(?<![A-Z])(?:JPY\b|JP[¥￥])"),
+    ("HKD", ("港元", "港币", "港幣", "港纸"), r"(?<![A-Z])(?:HK\$|HKD\b)"),
+    ("TWD", ("新台币", "新台幣", "台币", "台幣"), r"(?<![A-Z])(?:NT\$|TWD\b)"),
+    ("MOP", ("澳门元", "澳门币", "澳門幣", "澳門元"), r"(?<![A-Z])(?:MOP\$|MOP\b)"),
+    ("SGD", ("新加坡元", "新加坡币", "新加坡幣", "新币", "新幣", "新元"), r"(?<![A-Z])(?:SG\$|S\$|SGD\b)"),
+    ("NZD", ("纽元", "紐元", "纽币", "新西兰元"), r"(?<![A-Z])(?:NZ\$|NZD\b)"),
+    ("AUD", ("澳元", "澳币", "澳幣", "澳大利亚元"), r"(?<![A-Z])(?:AU\$|A\$|AUD\b)"),
+    ("CAD", ("加元", "加币", "加幣", "加拿大元"), r"(?<![A-Z])(?:CA\$|C\$|CAD\b)"),
+    ("MXN", ("墨西哥比索",), r"(?<![A-Z])(?:MX\$|MXN\b)"),
+    ("USD", ("美元", "美金"), r"(?<![A-Z])(?:US\$|USD\b)"),
+    ("EUR", ("欧元", "歐元"), None),
+    ("GBP", ("英镑", "英鎊"), None),
+    ("KRW", ("韩元", "韓元", "韩币", "韓幣"), None),
+    ("THB", ("泰铢", "泰銖"), None),
+    ("CHF", ("瑞士法郎",), None),
+    ("RUB", ("卢布", "盧布"), None),
+    ("VND", ("越南盾",), None),
+    ("IDR", ("印尼盾",), None),
+    ("MYR", ("令吉", "马币", "林吉特"), None),
+)
+
+# Currency-aware lower bound for a plausible hotel room price (per-night or stay total). Meant only to
+# filter noise such as "Option 2" / review counts — NEVER to drop genuine USD/EUR 40-90 nightly rates.
+_MIN_PLAUSIBLE_PRICE: dict[str, float] = {
+    "USD": 15, "EUR": 15, "GBP": 15, "CHF": 15, "AUD": 15, "CAD": 15, "SGD": 15, "NZD": 15,
+    "CNY": 50, "HKD": 80, "MOP": 80, "TWD": 300, "THB": 300, "MYR": 40, "MXN": 200,
+    "PHP": 500, "INR": 600, "JPY": 1500, "KRW": 15000, "IDR": 100000, "VND": 150000, "RUB": 800,
+}
+
+
+def _min_plausible_price(currency: str | None) -> float:
+    return float(_MIN_PLAUSIBLE_PRICE.get((currency or "").upper(), 10))
+
+
 def _detect_currency_from_price_text(text: str, default_curr: str) -> str:
     from app.services.currency import SUPPORTED_CURRENCIES
     from app.services.fx_live import _FALLBACK_USD_RATES
 
     upper = text.upper()
-    if "円" in text or "日元" in text or re.search(r"(?<![A-Z])(?:JPY\b|JP[¥￥])", upper):
-        return "JPY"
-    if "元" in text or re.search(r"\b(?:CNY|RMB)\b", upper):
+    for code, cjk_names, sym_re in _CURRENCY_NAME_RULES:
+        if any(name in text for name in cjk_names):
+            return code
+        if sym_re and re.search(sym_re, upper):
+            return code
+    if "元" in text or "人民币" in text or re.search(r"\b(?:CNY|RMB)\b|CN[¥￥]", upper):
         return "CNY"
-    if re.search(r"(?<![A-Z])(?:HK\$|HKD\b)", upper):
-        return "HKD"
-    if re.search(r"(?<![A-Z])(?:NT\$|TWD\b)", upper):
-        return "TWD"
-    if re.search(r"(?<![A-Z])(?:AU\$|A\$|AUD\b)", upper):
-        return "AUD"
-    if re.search(r"(?<![A-Z])(?:CA\$|C\$|CAD\b)", upper):
-        return "CAD"
-    if re.search(r"(?<![A-Z])(?:NZ\$|NZD\b)", upper):
-        return "NZD"
-    if re.search(r"(?<![A-Z])(?:MX\$|MXN\b)", upper):
-        return "MXN"
-    if re.search(r"(?<![A-Z])(?:SG\$|S\$|SGD\b)", upper):
-        return "SGD"
-    if re.search(r"(?<![A-Z])(?:US\$|USD\b)", upper) or "$" in text:
-        return "USD"
+    if "$" in text:
+        # Bare `$` is ambiguous: trust the watch currency when it is itself a dollar currency
+        dflt = (default_curr or "").upper()
+        return dflt if dflt in _DOLLAR_CURRENCIES else "USD"
     if "€" in text or re.search(r"\bEUR\b", upper):
         return "EUR"
     if "£" in text or re.search(r"\bGBP\b", upper):
@@ -345,6 +376,33 @@ def _describe_hotel_filters(extra: dict[str, Any]) -> str:
     return " / ".join(parts)
 
 
+def _cached_strict_fx_rate(src: str, dst: str) -> float | None:
+    """Strict (no static fallback) FX lookup for the sync parsers. Uses `cache_only=True` so it never
+    performs blocking network I/O inside the event loop — async callers pre-warm the cache via
+    `_prewarm_fx_rates` first. Returns None (instead of raising) when no live rate is available.
+    """
+    if (src or "").upper() == (dst or "").upper():
+        return 1.0
+    try:
+        rate, _, _ = get_live_rate(src, dst, allow_fallback=False, cache_only=True)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("FX lookup %s->%s failed: %s", src, dst, exc)
+        return None
+    if rate is None or rate <= 0:
+        return None
+    return float(rate)
+
+
+async def _prewarm_fx_rates(target_curr: str, currencies: set[str] | None = None) -> None:
+    """Warm the live FX cache off the event loop for every distinct quote currency -> target."""
+    target = (target_curr or "CNY").upper()
+    for cur in sorted({c.upper() for c in (currencies or {"USD"}) if c} - {target}):
+        try:
+            await get_live_rate_async(cur, target, allow_fallback=False)
+        except Exception as exc:
+            logger.warning("FX pre-warm %s->%s failed (quotes in %s may be dropped): %s", cur, target, cur, exc)
+
+
 def _select_best_hotel_offer(
     *,
     platform: str,
@@ -374,22 +432,34 @@ def _select_best_hotel_offer(
     pool = matched_offers if matched_offers else all_offers
     target_curr = (watch.currency or "CNY").upper()
     distinct_currs = {str(o.get("currency") or target_curr).upper() for o in pool}
+    def _unverified_count(o: dict[str, Any]) -> int:
+        return int(bool(o.get("tax_unverified"))) + int(bool(o.get("nights_unverified")))
+
     if len(distinct_currs) > 1:
-        aligned_pool: list[tuple[float, dict[str, Any]]] = []
+        aligned_pool: list[tuple[int, float, dict[str, Any]]] = []
         for o in pool:
             oc = str(o.get("currency") or target_curr).upper()
             if oc == target_curr:
-                aligned_pool.append((float(o["total_price"]), o))
+                aligned_pool.append((_unverified_count(o), float(o["total_price"]), o))
             else:
-                rate, _, _ = get_live_rate(oc, target_curr, allow_fallback=False)
-                if rate is None or rate <= 0:
-                    raise RuntimeError(
-                        f"{platform} 房型包含多币种（{', '.join(sorted(distinct_currs))}）且暂缺 {oc}→{target_curr} 实时汇率，已拒绝局部丢弃或跨币种混比。"
+                rate = _cached_strict_fx_rate(oc, target_curr)
+                if rate is None:
+                    # Never cross-compare raw amounts of different currencies: drop just this quote (logged)
+                    logger.warning(
+                        "%s: dropping %s %.2f quote (%s) from mixed-currency pool %s: no live %s->%s FX rate",
+                        platform, oc, float(o["total_price"]), o.get("room_name", ""),
+                        sorted(distinct_currs), oc, target_curr,
                     )
-                aligned_pool.append((round(float(o["total_price"]) * rate, 2), o))
-        best = min(aligned_pool, key=lambda pair: pair[0])[1]
+                    continue
+                aligned_pool.append((_unverified_count(o), round(float(o["total_price"]) * rate, 2), o))
+        if not aligned_pool:
+            raise RuntimeError(
+                f"{platform} 房型包含多币种（{', '.join(sorted(distinct_currs))}）且暂缺到 {target_curr} 的实时汇率，已拒绝跨币种混比。"
+            )
+        best = min(aligned_pool, key=lambda item: (item[0], item[1]))[2]
     else:
-        best = min(pool, key=lambda o: o["total_price"])
+        # Verified quotes outrank unverified quotes (just like flight provider & ota_json_extractor)
+        best = min(pool, key=lambda o: (_unverified_count(o), o["total_price"]))
 
     rooms = _parse_int_opt(extra.get("rooms"), 1, minimum=1)
     rooms_tag = f"{rooms}间" if rooms > 1 else ""
@@ -410,6 +480,14 @@ def _select_best_hotel_offer(
         note_bits.append("免费取消")
     if (best.get("tax_added") or 0) > 0:
         note_bits.append(f"已加+{best['tax_added']:g}税费")
+    unverified_filters: list[str] = []
+    if best.get("tax_unverified"):
+        unverified_filters.append("含税口径")
+    if best.get("nights_unverified"):
+        unverified_filters.append("晚数口径")
+    if unverified_filters:
+        note_bits.append(f"⚠️未核验:{'/'.join(unverified_filters)}")
+    extra_meta: dict[str, Any] = {"unverified_filters": unverified_filters} if unverified_filters else {}
 
     return ProviderResult(
         price=reported_price,
@@ -431,6 +509,7 @@ def _select_best_hotel_offer(
             "free_cancellation": best.get("free_cancellation", False),
             "matched_count": len(matched_offers),
             "total_rows": len(all_offers),
+            **extra_meta,
         },
     )
 
@@ -645,7 +724,7 @@ def _parse_agoda_room_page(
                     if prev_tok in ("¥", "￥", "$", "S$", "HK$", "US$", "€", "£", "NT$", "CNY", "JPY", "SGD", "USD"):
                         combined = f"{prev_tok} {cand}"
                 val, curr = _parse_price_amount(combined, default_curr)
-                if val is not None and val >= 50:
+                if val is not None and val >= _min_plausible_price(curr):
                     found_val = val
                     found_curr = curr
                     break
@@ -750,7 +829,7 @@ def _parse_trip_hotel_page(
             continue
 
         val, curr = _parse_price_amount(m_tot.group(1), default_curr)
-        if val is None or val < 100:
+        if val is None or val < _min_plausible_price(curr):
             continue
 
         # Context window for breakfast / cancellation policies right above the Total price line
@@ -816,8 +895,8 @@ def _extract_embedded_json_blobs(html: str) -> list[Any]:
             parsed = json.loads(next_data.string)
             if isinstance(parsed, (dict, list)):
                 blobs.append(parsed)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Failed to parse __NEXT_DATA__ JSON blob (len=%d): %s", len(html), exc)
 
     for marker in ("window.__INITIAL_STATE__", "window.initParams", "window.__PRELOADED_STATE__"):
         idx = html.find(marker)
@@ -833,7 +912,8 @@ def _extract_embedded_json_blobs(html: str) -> list[Any]:
             obj, _ = json.JSONDecoder().raw_decode(snippet)
             if isinstance(obj, (dict, list)):
                 blobs.append(obj)
-        except Exception:
+        except Exception as exc:
+            logger.debug("Failed to decode embedded JSON after %s: %s", marker, exc)
             continue
     return blobs
 
@@ -864,6 +944,13 @@ def _to_positive_float(val: Any) -> float | None:
                 if got is not None:
                     return got
     return None
+
+
+_PER_NIGHT_JSON_KEYS = frozenset(
+    {"pricePerNightWithTax", "pricePerNight", "avgPrice", "averagePrice", "nightlyPrice"}
+)
+_PER_NIGHT_UNIT_RE = re.compile(r"(?:每晚|均价|单晚|per[\s_-]*night|/\s*night|nightly|\bavg\b|average|\bnight\b)", re.IGNORECASE)
+_TOTAL_UNIT_RE = re.compile(r"(?:总价|全程|\btotal\b|stay[\s_]*total|all[\s_]*nights)", re.IGNORECASE)
 
 
 def _extract_offer_from_json_node(
@@ -936,12 +1023,19 @@ def _extract_offer_from_json_node(
             price_key_is_total = True
             break
 
+    nights_unverified = False
     if total_price is None:
+        unit_text = " ".join(
+            str(merged_node.get(k) or "")
+            for k in ("priceType", "priceScope", "unit", "rateUnit", "priceUnit", "priceDesc", "priceNote")
+        ).lower()
         for pk in (
             "inclusivePrice",
             "pricePerNightWithTax",
             "pricePerNight",
             "avgPrice",
+            "averagePrice",
+            "nightlyPrice",
             "displayPrice",
             "salePrice",
             "roomPrice",
@@ -955,31 +1049,58 @@ def _extract_offer_from_json_node(
                     merged_node.get("isTotalPrice")
                     or merged_node.get("isStayTotal")
                     or str(merged_node.get("priceType") or "").lower() in ("total", "stay_total", "all_nights")
+                    or (not _PER_NIGHT_UNIT_RE.search(unit_text) and _TOTAL_UNIT_RE.search(unit_text))
+                )
+                is_per_night = (not is_already_total) and (
+                    pk in _PER_NIGHT_JSON_KEYS or bool(_PER_NIGHT_UNIT_RE.search(unit_text))
                 )
                 price_key_is_total = is_already_total
-                total_price = v if is_already_total else round(v * nights, 2)
+                if is_already_total:
+                    total_price = v
+                else:
+                    # Ambiguous key (`price` / `displayPrice` / `inclusivePrice` ...) without an explicit
+                    # per-night signal: keep the historical per-night assumption but flag it as unverified.
+                    total_price = round(v * nights, 2)
+                    nights_unverified = (not is_per_night) and nights > 1
                 break
 
-    if total_price is None or total_price < 30:
+    curr = default_curr
+    for ck in ("currency", "currencyCode", "priceCurrency"):
+        cv = merged_node.get(ck)
+        if isinstance(cv, str) and len(cv.strip()) == 3:
+            curr = cv.strip().upper()
+            break
+
+    if total_price is None or total_price < _min_plausible_price(curr):
         return None
 
-    # Add explicit tax fee when rate is NOT already marked tax-included
+    # Tax status is evidence-based: tax-explicit keys, explicit flags, separate tax fields or tax text.
+    from app.services.ota_json_extractor import _text_tax_flag  # lazy: that module imports this one
+
     tax_included_flag = merged_node.get("taxIncluded")
     if tax_included_flag is None:
         tax_included_flag = merged_node.get("isTaxIncluded")
+    text_tax_flag = _text_tax_flag(merged_node)
     key_implies_tax_included = any(
         tok in matched_price_key.lower() for tok in ("withtax", "taxincluded", "inclusive")
     )
+    tax_verified = tax_included_flag is True or key_implies_tax_included or text_tax_flag is True
     if tax_included_flag is not True and not key_implies_tax_included:
         for tax_k in ("taxFee", "tax", "taxesAndFees", "taxAmount"):
-            tv = _to_positive_float(merged_node.get(tax_k))
+            raw_tax = merged_node.get(tax_k)
+            tv = _to_positive_float(raw_tax)
             if tv is not None:
                 tax_added = tv if (price_key_is_total or merged_node.get("isTotalPrice")) else round(tv * nights, 2)
                 total_price = round(total_price + tax_added, 2)
+                tax_verified = True
                 break
-        # If the rate card EXPLICITLY declares `taxIncluded: false` and supplies NO separate tax figure,
-        # refuse to misreport a pre-tax price as tax-included!
-        if tax_included_flag is False and tax_added == 0.0:
+            if isinstance(raw_tax, (int, float)) and not isinstance(raw_tax, bool) and raw_tax == 0:
+                # Explicit zero tax field is evidence that nothing is added on top
+                tax_verified = tax_included_flag is not False and text_tax_flag is not False
+                break
+        # If the rate card EXPLICITLY declares pre-tax (`taxIncluded: false` / "excl. tax" text) and
+        # supplies NO separate tax figure, refuse to misreport a pre-tax price as tax-included!
+        if (tax_included_flag is False or text_tax_flag is False) and tax_added == 0.0:
             return None
 
     # Scale per-room rates by `rooms` when rooms > 1 unless explicitly flagged as all-rooms total
@@ -993,13 +1114,6 @@ def _extract_offer_from_json_node(
             base_price = round((base_price or total_price) * rooms, 2)
             tax_added = round(tax_added * rooms, 2)
             total_price = round(total_price * rooms, 2)
-
-    curr = default_curr
-    for ck in ("currency", "currencyCode", "priceCurrency"):
-        cv = merged_node.get(ck)
-        if isinstance(cv, str) and len(cv.strip()) == 3:
-            curr = cv.strip().upper()
-            break
 
     # Breakfast detection: explicit boolean / integer count / policy text
     has_bf: bool | None = None
@@ -1025,11 +1139,15 @@ def _extract_offer_from_json_node(
         has_bf = _row_has_breakfast(meal_text)
 
     # Free cancellation detection: explicit boolean / policy text
+    # NOTE: `refundable: true` only means refundable (possibly with a fee) — it is NOT evidence of free
+    # cancellation. Only `refundable: false` is used, as a negative signal.
     has_fc: bool | None = None
-    for fk in ("isFreeCancellation", "freeCancellation", "freeCancel", "isFreeCancel", "refundable"):
+    for fk in ("isFreeCancellation", "freeCancellation", "freeCancel", "isFreeCancel"):
         if isinstance(node.get(fk), bool):
             has_fc = bool(node[fk])
             break
+    if has_fc is None and node.get("refundable") is False:
+        has_fc = False
     cancel_text_parts = [
         str(node.get(k) or "")
         for k in ("cancelInfo", "cancelDesc", "cancelPolicy", "cancellationPolicy", "refundPolicy", "tags")
@@ -1047,6 +1165,8 @@ def _extract_offer_from_json_node(
         "currency": curr,
         "has_breakfast": bool(has_bf),
         "free_cancellation": bool(has_fc),
+        "tax_unverified": not tax_verified,
+        "nights_unverified": nights_unverified,
         "_search_text": full_text,
     }
 
@@ -1397,7 +1517,7 @@ def _parse_google_hotels_http_html(
     # Extract OTA quotes from AF_initDataCallback structured arrays
     # Pattern looks for [ota_name, link, ... price ...] or known OTA pairs in callback JSON
     quotes: list[dict[str, Any]] = []
-    seen_plats: set[str] = set()
+    quote_idx_by_plat: dict[str, int] = {}
     callback_re = re.compile(r"AF_initDataCallback\(\{.*?data:(\[.*?\]),\s*sideChannel", re.DOTALL)
 
     known_otas = {
@@ -1448,9 +1568,15 @@ def _parse_google_hotels_http_html(
                     if d > 4:
                         return
                     if isinstance(sub, str) and len(sub) <= 80 and _has_explicit_currency(sub):
+                        low_p = sub.lower()
+                        # Never treat crossed-out originals or explicitly pre-tax figures as the offer price
+                        if re.search(
+                            r"(?:原价|划线价|original|\bwas\b|不含税|税前|before\s*tax|excl\.?\s*tax|excluding\s*tax|\+\s*tax)",
+                            low_p,
+                        ):
+                            return
                         pv, pc = _parse_price_amount(sub, target_curr)
-                        if pv is not None and 50 <= pv <= 500_000:
-                            low_p = sub.lower()
+                        if pv is not None and _min_plausible_price(pc) <= pv <= _min_plausible_price(pc) * 50_000:
                             is_per_night_str = bool(re.search(r"(?:per\s*night|/\s*night|每晚|for\s+1\s+night)", low_p))
                             is_tot = (not is_per_night_str) and (
                                 any(tok in low_p for tok in ("total", "总价", "含税总", "all nights"))
@@ -1462,8 +1588,10 @@ def _parse_google_hotels_http_html(
                             _find_labeled_prices(e, d + 1)
 
                 _find_labeled_prices(arr)
-                if labeled_prices and matched_ota[0] not in seen_plats:
-                    # Prefer explicitly total-labeled price; if multiple tax-excl/incl exist, pick highest (tax-included)
+                if labeled_prices:
+                    # Within ONE OTA row Google may list the pre-tax and the tax-included figure side by side;
+                    # the higher one is the tax-included price, so `max` is intentional here. Across several
+                    # rows/offers of the SAME OTA we keep the cheapest one (see below).
                     explicit_totals = [p for p in labeled_prices if p[2]]
                     if explicit_totals:
                         raw_val, raw_curr, _ = max(explicit_totals, key=lambda x: x[0])
@@ -1483,21 +1611,32 @@ def _parse_google_hotels_http_html(
                     if rooms > 1 and not meta_has_multi_room:
                         total_val = round(total_val * rooms, 2)
                     rep_val = round(total_val / nights, 2) if (price_mode == "per_night" and nights > 1) else total_val
-                    seen_plats.add(matched_ota[0])
-                    quotes.append(
-                        {
-                            "platform": matched_ota[0],
-                            "platform_code": matched_ota[1],
-                            "price": rep_val,
-                            "currency": raw_curr,
-                            "orig_price": rep_val,
-                            "orig_currency": raw_curr,
-                            "url": found_url,
-                            "status": "ok",
-                            "note": f"{matched_ota[0]} Google Hotels 直连比价",
-                            "is_lowest": False,
-                        }
-                    )
+                    new_quote = {
+                        "platform": matched_ota[0],
+                        "platform_code": matched_ota[1],
+                        "price": rep_val,
+                        "currency": raw_curr,
+                        "orig_price": rep_val,
+                        "orig_currency": raw_curr,
+                        "url": found_url,
+                        "status": "ok",
+                        "note": f"{matched_ota[0]} Google Hotels 直连比价",
+                        "is_lowest": False,
+                    }
+                    prev_idx = quote_idx_by_plat.get(matched_ota[0])
+                    if prev_idx is None:
+                        quote_idx_by_plat[matched_ota[0]] = len(quotes)
+                        quotes.append(new_quote)
+                    else:
+                        prev = quotes[prev_idx]
+                        # Keep the cheapest offer per OTA (only comparable within the same currency)
+                        if prev["orig_currency"] == raw_curr and rep_val < float(prev["orig_price"]):
+                            quotes[prev_idx] = new_quote
+                        elif prev["orig_currency"] != raw_curr:
+                            logger.debug(
+                                "Google Hotels: ignoring %s %s %.2f offer (first offer was in %s)",
+                                matched_ota[0], raw_curr, rep_val, prev["orig_currency"],
+                            )
                 return
 
             for child in arr[:80]:
@@ -1508,14 +1647,15 @@ def _parse_google_hotels_http_html(
         try:
             parsed_arr = json.loads(m.group(1))
             _scan_google_array(parsed_arr)
-        except Exception:
+        except Exception as exc:
+            logger.debug("Google Hotels: skipping undecodable AF_initDataCallback block: %s", exc)
             continue
 
     if not quotes:
         return None
 
-    # Normalize currencies honestly BEFORE sorting — NEVER overwrite USD/EUR/JPY with `target_curr`
-    # and NEVER partial-drop unconvertible foreign quotes from a mixed-currency pool!
+    # Normalize currencies honestly BEFORE sorting — NEVER overwrite USD/EUR/JPY with `target_curr`.
+    # In a mixed-currency pool an unconvertible quote is dropped (logged) rather than mis-compared.
     distinct_currs = {str(q.get("orig_currency") or target_curr).upper() for q in quotes}
     normalized_quotes: list[dict[str, Any]] = []
     for q in quotes:
@@ -1524,16 +1664,17 @@ def _parse_google_hotels_http_html(
         if oc == target_curr:
             normalized_quotes.append({**q, "price": round(op, 2), "currency": target_curr})
         else:
-            rate, _, _ = get_live_rate(oc, target_curr, allow_fallback=False)
-            if rate is not None and rate > 0:
+            rate = _cached_strict_fx_rate(oc, target_curr)
+            if rate is not None:
                 normalized_quotes.append({**q, "price": round(op * rate, 2), "currency": target_curr})
             elif len(distinct_currs) == 1:
                 # All quotes share the same single foreign currency and live FX wasn't cached yet:
                 # preserve the TRUE foreign currency so upstream `scheduler.py` converts it accurately!
                 normalized_quotes.append({**q, "price": round(op, 2), "currency": oc})
             else:
-                raise RuntimeError(
-                    f"Google Hotels 返回混合多币种报价（{', '.join(sorted(distinct_currs))}）且暂缺 {oc}→{target_curr} 实时汇率，已拒绝局部丢弃。"
+                logger.warning(
+                    "Google Hotels: dropping %s quote %s %.2f from mixed-currency pool %s: no live %s->%s FX rate",
+                    q.get("platform"), oc, op, sorted(distinct_currs), oc, target_curr,
                 )
 
     if not normalized_quotes:
@@ -1670,6 +1811,29 @@ def _collect_hotel_sources(watch: PriceWatch) -> list[dict[str, str]]:
     return collected
 
 
+def _serpapi_property_matches_watch(watch: PriceWatch, prop_name: str) -> bool:
+    """True only when a SerpApi search-result property name meaningfully overlaps the watched hotel
+    name (generic words such as hotel/酒店 and city tokens stripped). Unverifiable -> False.
+    """
+    from app.services.ota_json_extractor import _hotel_match_score, _name_features  # lazy: circular import
+
+    watch_name = str(getattr(watch, "name", "") or "")
+    if not watch_name.strip() or not prop_name.strip():
+        return False
+    strip_terms: list[str] = []
+    for part in re.split(r"[\s,，/|·\-—–()（）]+", str(getattr(watch, "city_or_route", "") or "").lower()):
+        if len(part.strip()) >= 2:
+            strip_terms.append(part.strip())
+    strip_terms.sort(key=len, reverse=True)
+    feats = _name_features(watch_name, strip_terms)
+    if not feats[0] and not feats[1]:
+        # Watch name is only city/generic words: retry without stripping the city
+        strip_terms = []
+        feats = _name_features(watch_name, strip_terms)
+    score = _hotel_match_score(feats, prop_name, strip_terms)
+    return bool(score and score > 0)
+
+
 class GoogleHotelsProvider(GenericWebPriceProvider):
     """True multi-OTA parallel hotel price monitor:
     1) When `SERPAPI_API_KEY` is configured -> queries SerpApi Google Hotels to compare ALL OTAs
@@ -1791,9 +1955,17 @@ class GoogleHotelsProvider(GenericWebPriceProvider):
                 matched_offers.append(entry)
 
         if not all_offers:
+            # The `properties` list is a free-text SEARCH result that may contain other hotels: only accept
+            # a property whose name actually matches the watched hotel — never another hotel's price.
+            rejected_names: list[str] = []
             for prop in data.get("properties") or []:
                 val = _extract_serpapi_price(prop)
                 if val is not None:
+                    prop_name = str(prop.get("name") or "")
+                    if not _serpapi_property_matches_watch(watch, prop_name):
+                        rejected_names.append(prop_name)
+                        logger.info("SerpApi: skipping non-matching property %r for watch %r", prop_name, watch.name)
+                        continue
                     link = str(prop.get("link") or watch.target_url or "")
                     plat_name, code = _infer_platform_from_url(link)
                     prop_text = f"{prop.get('name') or ''} {' '.join(str(a) for a in (prop.get('amenities') or []))}"
@@ -1812,6 +1984,11 @@ class GoogleHotelsProvider(GenericWebPriceProvider):
                     if ok:
                         matched_offers.append(entry)
                     break
+            if not all_offers and rejected_names:
+                raise NoMatchingInventoryError(
+                    f"Google Hotels 搜索「{query}」返回的候选酒店（{'、'.join(rejected_names[:3])}）与监控酒店名称不符，"
+                    "已拒绝采用其他酒店的报价（请绑定具体酒店链接或使用更精确的酒店名）。"
+                )
 
         if not all_offers:
             raise NoMatchingInventoryError(f"Google Hotels 未找到「{query}」在所选日期的可用房型报价")
@@ -1953,10 +2130,7 @@ class GoogleHotelsProvider(GenericWebPriceProvider):
         if resp.status_code >= 400:
             raise RuntimeError(f"Google Hotels 返回 HTTP {resp.status_code}")
         # Warm live FX cache off the event loop before sync HTML parsing runs
-        try:
-            await get_live_rate_async("USD", curr, allow_fallback=False)
-        except Exception:
-            pass
+        await _prewarm_fx_rates(curr)
         res = _parse_google_hotels_http_html(resp.text, watch, search_url)
         if res is None:
             raise RuntimeError(
@@ -1966,11 +2140,9 @@ class GoogleHotelsProvider(GenericWebPriceProvider):
 
     async def _fetch_multi_ota_direct(self, watch: PriceWatch, sources: list[dict[str, str]]) -> ProviderResult:
         target_curr = (watch.currency or "CNY").upper()
-        # Warm live FX cache asynchronously before sync OTA parsers run
-        try:
-            await get_live_rate_async("USD", target_curr, allow_fallback=False)
-        except Exception:
-            pass
+        # Warm live FX cache asynchronously before sync OTA parsers run (the cache is a USD-based table,
+        # so this also covers mixed-currency pools; parsers only read the cache and never block on I/O)
+        await _prewarm_fx_rates(target_curr)
         targets: list[tuple[str, str]] = []
         meta_by_key: dict[str, dict[str, str]] = {}
 
@@ -2229,7 +2401,13 @@ class GoogleHotelsProvider(GenericWebPriceProvider):
             setattr(err, "platform_quotes", non_ok_quotes)
             raise err
 
-        ok_quotes.sort(key=lambda q: float(q["price"]))
+        # Strictly prioritize OTAs with fewer unverified scope flags before comparing prices
+        ok_quotes.sort(
+            key=lambda q: (
+                len((best_result_by_key[q["_key"]].raw_meta or {}).get("unverified_filters") or []),
+                float(q["price"]),
+            )
+        )
         ok_quotes[0]["is_lowest"] = True
         winner = ok_quotes[0]
         win_res = best_result_by_key[winner["_key"]]

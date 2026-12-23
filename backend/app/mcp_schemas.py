@@ -328,6 +328,8 @@ class WatchAddPriceArgs(_StrictModel):
     max_duration_minutes: Annotated[int, BeforeValidator(_reject_bool_as_number), Field(ge=15, le=4320)] | None = None
     sources: list[dict[str, Any]] | None = Field(default=None, max_length=15)
     platforms: list[str] | None = Field(default=None, max_length=20)
+    region: Literal["domestic", "intl"] | None = None
+    execution_mode: Literal["agent_browser", "hybrid", "script"] | None = None
     active_until: str = Field(default="", max_length=20)
     extra_params: dict[str, Any] | None = None
 
@@ -376,6 +378,8 @@ class WatchUpdateArgs(_StrictModel):
     max_duration_minutes: Annotated[int, BeforeValidator(_reject_bool_as_number), Field(ge=15, le=4320)] | None = None
     sources: list[dict[str, Any]] | None = Field(default=None, max_length=15)
     platforms: list[str] | None = Field(default=None, max_length=20)
+    region: Literal["domestic", "intl"] | None = None
+    execution_mode: Literal["agent_browser", "hybrid", "script"] | None = None
     active_until: str | None = Field(default=None, max_length=20)
     extra_params_patch: dict[str, Any] | None = None
     clear_filter_keys: list[str] | None = Field(default=None, max_length=30)
@@ -411,6 +415,7 @@ class WatchPendingUpdatesArgs(_StrictModel):
 
 class WatchPollDueArgs(_StrictModel):
     force: SafeBool = False
+    use_script: SafeBool = False
 
 
 class WatchBookingLinkArgs(_StrictModel):
@@ -430,11 +435,35 @@ class WatchRecordVerifiedQuoteArgs(_StrictModel):
     has_breakfast: OptionalSafeBool = None
     free_cancellation: OptionalSafeBool = None
     tax_included: SafeBool = True
+    nights: Annotated[int, BeforeValidator(_reject_bool_as_number), Field(ge=1, le=90)] | None = None
+    is_full_stay_total: SafeBool = True
+    member_tier: str = Field(default="", max_length=80)
+    source_type: Literal["agent_browser", "network_json", "app_screenshot", "host_agent"] = "agent_browser"
+    tax_text: str = Field(default="", max_length=160)
+    base_price: FinitePosFloat | None = None
+    tax_and_fees: FiniteNonNegFloat | None = None
+    evidence_snippet: str = Field(default="", max_length=320)
+    card_selector: str = Field(default="", max_length=240)
+    card_fingerprint: str = Field(default="", max_length=200)
+    confirmed_double_check: SafeBool = False
     note: str = Field(default="", max_length=300)
     verified_by: str = Field(default="host_agent", max_length=60)
     notify: SafeBool = False
     is_available: OptionalSafeBool = None
     state_text: str = Field(default="", max_length=500)
+
+    @property
+    def resolved_source_url(self) -> str:
+        return (self.source_url or self.url or "").strip()
+
+
+class WatchParseOtaJsonArgs(_StrictModel):
+    payload: str | dict[str, Any] | list[Any]
+    platform_code: str = Field(default="", max_length=40)
+    source_url: str = Field(default="", max_length=800)
+    url: str = Field(default="", max_length=800)
+    auto_record: SafeBool = False
+    notify: SafeBool = False
 
     @property
     def resolved_source_url(self) -> str:

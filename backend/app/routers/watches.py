@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session, selectinload
 from pydantic import BaseModel, Field
 
 from app.database import get_db
-from app.mcp_schemas import FinitePosFloat, OptionalSafeBool, SafeBool
+from app.mcp_schemas import FiniteNonNegFloat, FinitePosFloat, OptionalSafeBool, SafeBool
 from app.models import PriceWatch, Trip
 from app.providers import get_provider, list_providers, reload_custom_providers
 from app.schemas import ManualCheckResponse, PriceWatchCreate, PriceWatchRead, PriceWatchUpdate
@@ -24,6 +24,17 @@ class VerifiedQuoteRequest(BaseModel):
     has_breakfast: OptionalSafeBool = None
     free_cancellation: OptionalSafeBool = None
     tax_included: SafeBool = True
+    nights: int | None = Field(default=None, ge=1, le=90)
+    is_full_stay_total: SafeBool = True
+    member_tier: str = Field(default="", max_length=80)
+    source_type: str = Field(default="agent_browser", max_length=40)
+    tax_text: str = Field(default="", max_length=160)
+    base_price: FinitePosFloat | None = None
+    tax_and_fees: FiniteNonNegFloat | None = None
+    evidence_snippet: str = Field(default="", max_length=320)
+    card_selector: str = Field(default="", max_length=240)
+    card_fingerprint: str = Field(default="", max_length=200)
+    confirmed_double_check: SafeBool = False
     note: str = Field(default="", max_length=300)
     verified_by: str = Field(default="host_agent", max_length=60)
     notify: SafeBool = False

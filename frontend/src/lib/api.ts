@@ -192,6 +192,10 @@ export interface PlatformQuote {
   status: string;
   note?: string;
   is_lowest?: boolean;
+  member_tier?: string | null;
+  source_type?: string | null;
+  math_verified?: boolean;
+  verification_confidence?: string | null;
 }
 
 export interface PriceWatch {

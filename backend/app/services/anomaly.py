@@ -3,6 +3,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 from statistics import median
 
+# Robust-statistics knobs (rolling median + MAD), chosen to keep single-sample noise from firing pushes.
+MIN_SAMPLES_FOR_MEDIAN = 5  # fewer samples -> use baseline instead of a noisy median
+MIN_SAMPLES_FOR_MAD = 8  # volatility-aware bug-deal confirmation needs a reasonable history
+BUG_DEAL_MIN_ROBUST_Z = 3.0  # drop must also be >= 3 robust sigmas below the median on volatile series
+OUTLIER_BASELINE_RATIO = 1.25  # first-ever baseline > 1.25x rolling median is treated as an outlier
+
+
+def _mad(values: list[float], center: float) -> float:
+    return median([abs(v - center) for v in values]) if values else 0.0
+
 
 @dataclass
 class PriceDecision:
@@ -15,6 +25,7 @@ class PriceDecision:
     delta_percent_vs_prev: float | None
     summary: str
     in_alert_zone: bool = False  # True whenever drop/bug_deal conditions hold (even if repeat-suppressed)
+    robust_z: float | None = None  # (median - price) / (1.4826 * MAD) when enough history exists
 
 
 def evaluate_price_change(
@@ -35,6 +46,13 @@ def evaluate_price_change(
     - Negligible (< 2%) -> recorded silently on chart only.
     """
     ref_baseline = baseline_price or (historical_prices[0] if historical_prices else new_price)
+    rolling_median = median(historical_prices) if len(historical_prices) >= MIN_SAMPLES_FOR_MEDIAN else None
+    baseline_note = ""
+    # A first-ever baseline that was an outlier spike would make every later price look like a "drop":
+    # once enough history exists, fall back to the rolling median in that case.
+    if rolling_median and ref_baseline and ref_baseline > rolling_median * OUTLIER_BASELINE_RATIO:
+        baseline_note = f"（初始基线 {ref_baseline:,.0f} 疑似异常偏高，改用近期中位价）"
+        ref_baseline = rolling_median
     drop_vs_baseline: float | None = None
     if ref_baseline and ref_baseline > 0:
         drop_vs_baseline = round(((ref_baseline - new_price) / ref_baseline) * 100.0, 2)
@@ -44,10 +62,16 @@ def evaluate_price_change(
     if prev_price and prev_price > 0:
         delta_vs_prev = round(((new_price - prev_price) / prev_price) * 100.0, 2)
 
-    med_price = median(historical_prices) if len(historical_prices) >= 3 else ref_baseline
+    med_price = rolling_median if rolling_median is not None else ref_baseline
     drop_vs_median: float | None = None
     if med_price and med_price > 0:
         drop_vs_median = round(((med_price - new_price) / med_price) * 100.0, 2)
+
+    robust_z: float | None = None
+    if rolling_median is not None and len(historical_prices) >= MIN_SAMPLES_FOR_MAD:
+        mad = _mad(historical_prices, rolling_median)
+        if mad > 0:
+            robust_z = round((rolling_median - new_price) / (1.4826 * mad), 2)
 
     def _is_repeat_alert_suppressed() -> bool:
         return (
@@ -59,7 +83,9 @@ def evaluate_price_change(
     # Tier 1A: Bug-Deal / Steep Crash -> High-priority push
     bug_reasons: list[str] = []
     if drop_vs_median is not None and drop_vs_median >= bug_deal_percent_threshold:
-        bug_reasons.append(f"较近期中位价({med_price:,.0f})骤降 {drop_vs_median:.1f}%")
+        # On volatile series (enough history, MAD > 0) the drop must also be statistically unusual.
+        if robust_z is None or robust_z >= BUG_DEAL_MIN_ROBUST_Z:
+            bug_reasons.append(f"较近期中位价({med_price:,.0f})骤降 {drop_vs_median:.1f}%")
     if typical_low and typical_low > 0:
         below_typical_pct = ((typical_low - new_price) / typical_low) * 100.0
         if below_typical_pct >= max(20.0, bug_deal_percent_threshold - 10.0):
@@ -89,6 +115,7 @@ def evaluate_price_change(
             delta_percent_vs_prev=delta_vs_prev,
             summary=f"🔥 疑似 Bug 价/大跳水！当前 {new_price:,.0f} {currency}（{'；'.join(bug_reasons)}）",
             in_alert_zone=True,
+            robust_z=robust_z,
         )
 
     # Tier 1B: Major Drop / Target Price Hit -> High-frequency channel push
@@ -96,7 +123,7 @@ def evaluate_price_change(
     if target_price is not None and new_price <= target_price:
         drop_reasons.append(f"已跌破目标心理价 {target_price:,.0f} {currency}")
     if drop_vs_baseline is not None and drop_vs_baseline >= drop_percent_threshold:
-        drop_reasons.append(f"较基线价({ref_baseline:,.0f})下降 {drop_vs_baseline:.1f}%（≥ 阈值 {drop_percent_threshold:.0f}%）")
+        drop_reasons.append(f"较基线价({ref_baseline:,.0f})下降 {drop_vs_baseline:.1f}%（≥ 阈值 {drop_percent_threshold:.0f}%）{baseline_note}")
 
     if drop_reasons:
         if _is_repeat_alert_suppressed():

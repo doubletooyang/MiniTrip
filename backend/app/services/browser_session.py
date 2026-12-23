@@ -2,16 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import html as _html_mod
 import importlib.util
 import json
 import logging
 import os
+import re
 import sys
 import time
 import urllib.request
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncIterator
 from urllib.parse import urlsplit
 
 from app.config import settings
@@ -21,10 +24,94 @@ from app.services.url_guard import UnsafeUrlError, validate_outbound_url_async
 
 logger = logging.getLogger(__name__)
 
-_BROWSER_LOCK = asyncio.Lock()
 _LOCAL_CHROMIUM_AVAILABLE: bool | None = None
 _LOCAL_CHROMIUM_CHECKED_AT: float = 0.0
 _NEG_BROWSER_CACHE_TTL_SECONDS = 60.0
+
+# --- Browser concurrency & per-host politeness -------------------------------------------------
+# Total simultaneous Chromium sessions (default 1 == previous global-lock behaviour). The persistent
+# profile directory can only be opened by ONE Chromium at a time, so persistent-profile users
+# additionally hold `_PROFILE_LOCK` (always acquired BEFORE the semaphore to avoid deadlocks).
+BROWSER_CONCURRENCY_ENV = "MINITRIP_BROWSER_CONCURRENCY"
+BROWSER_HOST_INTERVAL_ENV = "MINITRIP_BROWSER_HOST_MIN_INTERVAL"
+DEFAULT_BROWSER_HOST_MIN_INTERVAL = 3.0  # seconds between renders of the same host
+
+_loop_primitives: dict[int, tuple[Any, asyncio.Semaphore, asyncio.Lock]] = {}
+_HOST_NEXT_SLOT: dict[str, float] = {}  # host -> monotonic time its next render may start
+
+
+def _env_number(name: str, default: float, *, minimum: float) -> float:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, float(raw))
+    except ValueError:
+        logger.warning("Ignoring invalid %s=%r (using %s)", name, raw, default)
+        return default
+
+
+def browser_concurrency_limit() -> int:
+    return int(_env_number(BROWSER_CONCURRENCY_ENV, 1, minimum=1))
+
+
+def browser_host_min_interval() -> float:
+    return _env_number(BROWSER_HOST_INTERVAL_ENV, DEFAULT_BROWSER_HOST_MIN_INTERVAL, minimum=0.0)
+
+
+def _browser_primitives() -> tuple[asyncio.Semaphore, asyncio.Lock]:
+    """Per-event-loop semaphore/lock (asyncio primitives must not be shared across loops, e.g.
+    repeated `asyncio.run()` calls in CLI/tests)."""
+    loop = asyncio.get_running_loop()
+    entry = _loop_primitives.get(id(loop))
+    if entry is None or entry[0] is not loop:
+        if len(_loop_primitives) > 16:
+            _loop_primitives.clear()
+        entry = (loop, asyncio.Semaphore(browser_concurrency_limit()), asyncio.Lock())
+        _loop_primitives[id(loop)] = entry
+    return entry[1], entry[2]
+
+
+@asynccontextmanager
+async def _browser_slot(*, uses_persistent_profile: bool) -> AsyncIterator[None]:
+    """Acquire a global browser slot (and the persistent-profile lock when needed)."""
+    sem, profile_lock = _browser_primitives()
+    if uses_persistent_profile:
+        async with profile_lock:
+            async with sem:
+                yield
+    else:
+        async with sem:
+            yield
+
+
+def _politeness_host(url: str) -> str:
+    host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    return host[4:] if host.startswith("www.") else host
+
+
+def _reserve_host_slot(url: str, *, now: float | None = None, interval: float | None = None) -> float:
+    """Reserve the next render slot for `url`'s host and return how many seconds to wait first.
+    Reservation is synchronous (no await) so concurrent tabs to one host are staggered correctly."""
+    gap = browser_host_min_interval() if interval is None else interval
+    host = _politeness_host(url)
+    if gap <= 0 or not host:
+        return 0.0
+    t = time.monotonic() if now is None else now
+    start = max(t, _HOST_NEXT_SLOT.get(host, 0.0))
+    _HOST_NEXT_SLOT[host] = start + gap
+    if len(_HOST_NEXT_SLOT) > 512:  # drop stale entries
+        for h, slot in list(_HOST_NEXT_SLOT.items()):
+            if slot < t:
+                _HOST_NEXT_SLOT.pop(h, None)
+    return max(0.0, start - t)
+
+
+async def _wait_for_host_politeness(url: str) -> None:
+    delay = _reserve_host_slot(url)
+    if delay > 0:
+        logger.debug("Politeness delay %.1fs before rendering %s", delay, _politeness_host(url))
+        await asyncio.sleep(delay)
 
 
 def reset_browser_availability_cache() -> None:
@@ -211,13 +298,82 @@ def resolve_proxy_url() -> str | None:
     return None
 
 
-def detect_verification_page(html: str, status_code: int) -> bool:
-    if status_code in (403, 429, 503):
-        lowered = html.lower()
-        if any(m in lowered for m in VERIFICATION_MARKERS):
+# Strong DOM markers of an actual challenge widget/container. Matched only against markup with
+# <script>/<style>/<noscript>/<template>/comments removed, inside id/class/src/action attributes.
+_STRONG_CHALLENGE_TOKENS: tuple[str, ...] = (
+    "cf-challenge",
+    "challenge-form",
+    "challenge-stage",
+    "challenge-running",
+    "px-captcha",
+    "geetest_panel",
+    "geetest_holder",
+    "nc_1_n1z",
+    "nc_1_wrapper",
+    "baxia-dialog",
+    "captcha-delivery",
+)
+_NON_VISIBLE_BLOCK_RE = re.compile(
+    r"<(script|style|noscript|template)\b[^>]*>.*?(?:</\1\s*>|\Z)", re.IGNORECASE | re.DOTALL
+)
+_HTML_COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
+_TAG_RE = re.compile(r"<[^>]+>")
+_WS_RE = re.compile(r"\s+")
+_TITLE_RE = re.compile(r"<title\b[^>]*>(.*?)</title\s*>", re.IGNORECASE | re.DOTALL)
+_STRONG_ATTR_RE = re.compile(
+    r"<[a-z][a-z0-9-]*\b[^>]*?\b(?:id|class|src|action)\s*=\s*[\"']?[^\"'>]*?(?:"
+    + "|".join(re.escape(t) for t in _STRONG_CHALLENGE_TOKENS)
+    + r")[^>]*>",
+    re.IGNORECASE,
+)
+_HIDDEN_TAG_RE = re.compile(
+    r"display\s*:\s*none|visibility\s*:\s*hidden|\shidden(?:[\s>=/]|$)|aria-hidden\s*=\s*[\"']?true",
+    re.IGNORECASE,
+)
+VERIFICATION_SHORT_PAGE_CHARS = 3000
+
+
+def _strip_non_visible(html: str) -> str:
+    return _NON_VISIBLE_BLOCK_RE.sub(" ", _HTML_COMMENT_RE.sub(" ", html or ""))
+
+
+def _visible_text_from_markup(markup: str) -> str:
+    return _WS_RE.sub(" ", _html_mod.unescape(_TAG_RE.sub(" ", markup))).strip()
+
+
+def _has_strong_challenge_marker(markup: str) -> bool:
+    lowered = markup.lower()
+    if not any(t in lowered for t in _STRONG_CHALLENGE_TOKENS):  # cheap pre-filter
+        return False
+    for m in _STRONG_ATTR_RE.finditer(markup):
+        if not _HIDDEN_TAG_RE.search(m.group(0)):
             return True
-    lowered = html[:12000].lower()
-    return any(m in lowered for m in VERIFICATION_MARKERS)
+    return False
+
+
+def detect_verification_page(html: str, status_code: int) -> bool:
+    """Return True when the page is an anti-bot / CAPTCHA challenge (MiniTrip never bypasses it).
+
+    Only *visible* content counts: <script>/<style>/<noscript>/comments are stripped first so a
+    normal page that merely loads reCAPTCHA/anti-bot JS is NOT flagged.
+    - Error statuses (403/429/503): any visible marker or a strong challenge DOM marker.
+    - Other statuses: a strong challenge DOM marker, or a visible marker on a short page
+      (visible text < VERIFICATION_SHORT_PAGE_CHARS); long content pages are never flagged by words.
+    """
+    if not html:
+        return False
+    markup = _strip_non_visible(html)
+    if _has_strong_challenge_marker(markup):
+        return True
+    visible = _visible_text_from_markup(markup)
+    title_m = _TITLE_RE.search(html)
+    title = _html_mod.unescape(title_m.group(1)).strip() if title_m else ""
+    haystack = f"{title} {visible}".lower()
+    if not any(m in haystack for m in VERIFICATION_MARKERS):
+        return False
+    if status_code in (403, 429, 503):
+        return True
+    return len(visible) < VERIFICATION_SHORT_PAGE_CHARS
 
 
 @dataclass
@@ -350,6 +506,35 @@ async def _attach_ssrf_route_guard(
     )
 
 
+_CONTENT_READY_JS = (
+    "() => {"
+    " if (document.readyState !== 'complete') return false;"
+    " if (document.querySelector('#hprt-table,[data-testid*=\"price\"],[data-element-name*=\"room\"],.room-card')) return true;"
+    " const t = (document.body && document.body.innerText) || '';"
+    " return /(?:¥|￥|\\$|€|£|₽|₩|฿|CNY|USD|EUR|GBP|JPY|HKD|SGD|THB|TWD)\\s*\\d|\\d{2,}\\s*(?:元|円|руб)/.test(t);"
+    "}"
+)
+
+
+async def _adaptive_wait_for_content(page: Any, max_wait_ms: int) -> None:
+    """Wait up to `max_wait_ms` for price/room content to finish hydrating; exits early once ready
+    (with a brief settle pause so late XHR callbacks still land), never exceeding `max_wait_ms`."""
+    if max_wait_ms <= 0:
+        return
+    wait_fn = getattr(page, "wait_for_function", None)
+    if callable(wait_fn):
+        try:
+            await wait_fn(_CONTENT_READY_JS, timeout=max_wait_ms)
+            settle = min(350, max_wait_ms)
+            if settle > 0:
+                await page.wait_for_timeout(settle)
+            return
+        except Exception:
+            # Timed out or mock without wait_for_function -> we already waited up to max_wait_ms
+            return
+    await page.wait_for_timeout(max_wait_ms)
+
+
 async def _fetch_one_in_context(
     ctx,
     key: str,
@@ -385,8 +570,8 @@ async def _fetch_one_in_context(
                 parsed_json = json.loads(raw_bytes.decode("utf-8", errors="ignore"))
                 if isinstance(parsed_json, (dict, list)):
                     captured_xhr.append({"url": resp.url, "data": parsed_json})
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("XHR body capture skipped for %s: %s", getattr(resp, "url", validated_url), exc)
 
         def _on_response(resp) -> None:
             if len(captured_xhr) >= MAX_XHR_CAPTURE_COUNT or len(xhr_tasks) >= MAX_XHR_CAPTURE_COUNT * 2:
@@ -397,28 +582,30 @@ async def _fetch_one_in_context(
                 ctype = (resp.headers or {}).get("content-type", "")
                 if not _should_capture_xhr(validated_url, resp.url, ctype):
                     return
-            except Exception:
+            except Exception as exc:
+                logger.debug("XHR response inspection skipped for %s: %s", validated_url, exc)
                 return
             xhr_tasks.append(asyncio.create_task(_collect_json_resp(resp)))
 
         page.on("response", _on_response)
         try:
             await _attach_ssrf_route_guard(page, has_proxy=has_proxy)
+            await _wait_for_host_politeness(validated_url)
             resp = await page.goto(validated_url, wait_until="domcontentloaded", timeout=timeout_ms)
             status = resp.status if resp else 200
             try:
                 await page.wait_for_load_state("networkidle", timeout=7000)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("networkidle wait timed out for %s: %s", validated_url, exc)
             if wait_ms > 0:
-                await page.wait_for_timeout(wait_ms)
+                await _adaptive_wait_for_content(page, wait_ms)
             # Some OTA room tables (e.g., Agoda) lazy-hydrate room pricing on initial scroll
             if "agoda.com" in (page.url or "").lower():
                 try:
                     await page.evaluate("window.scrollTo(0, 1400)")
-                    await page.wait_for_timeout(2000)
-                except Exception:
-                    pass
+                    await _adaptive_wait_for_content(page, 2000)
+                except Exception as exc:
+                    logger.debug("Agoda lazy-scroll wait skipped for %s: %s", validated_url, exc)
             if xhr_tasks:
                 try:
                     await asyncio.wait_for(asyncio.gather(*xhr_tasks, return_exceptions=True), timeout=4.0)
@@ -512,7 +699,7 @@ async def render_urls_in_persistent_browser(
             "当前运行环境未安装本地 Chromium（0ms 快速跳过并转入 L3 宿主云浏览器核验）。免浏览器协议查价不受影响；如需本地渲染可运行 `uv sync --extra browser && uv run playwright install chromium`。"
         )
 
-    async with _BROWSER_LOCK:
+    async with _browser_slot(uses_persistent_profile=not bool(remote_cdp)):
         async with async_playwright() as p:
             if remote_cdp:
                 browser = await p.chromium.connect_over_cdp(remote_cdp)
@@ -632,7 +819,7 @@ async def render_urls_in_ephemeral_browser(
             "当前运行环境未安装本地 Chromium（0ms 快速跳过并转入 L3 宿主云浏览器核验）。免浏览器协议查价不受影响；如需本地渲染可运行 `uv sync --extra browser && uv run playwright install chromium`。"
         )
 
-    async with _BROWSER_LOCK:
+    async with _browser_slot(uses_persistent_profile=False):
         async with async_playwright() as p:
             if remote_cdp:
                 browser = await p.chromium.connect_over_cdp(remote_cdp)
@@ -771,7 +958,7 @@ async def import_platform_cookies(cookies_json: str, default_domain: str = "") -
             "viewport": {"width": 1280, "height": 860},
             "args": list(LOW_MEMORY_CHROMIUM_ARGS),
         }
-        async with _BROWSER_LOCK:
+        async with _browser_slot(uses_persistent_profile=True):
             async with async_playwright() as p:
                 ctx = await p.chromium.launch_persistent_context(**launch_kwargs)
                 try:
@@ -841,7 +1028,7 @@ async def open_browser_for_login(platform_or_url: str, wait_seconds: int = 120) 
     if proxy_url:
         launch_kwargs["proxy"] = {"server": proxy_url}
 
-    async with _BROWSER_LOCK:
+    async with _browser_slot(uses_persistent_profile=True):
         async with async_playwright() as p:
             ctx = await p.chromium.launch_persistent_context(**launch_kwargs)
             closed_event = asyncio.Event()

@@ -449,6 +449,8 @@ class ManualCheckResponse(BaseModel):
     alert_triggered: bool = False
     severity: str | None = None
     message: str
+    reason_code: str | None = None
+    recheck_after: str | None = None
 
 
 # --- Notifications ---

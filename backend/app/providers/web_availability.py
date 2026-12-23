@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import re
+
 from bs4 import BeautifulSoup
 
 from app.models import PriceWatch
@@ -8,6 +10,101 @@ from app.providers.base import BasePriceProvider, ProviderResult, VerificationRe
 from app.providers.generic_web import _detect_verification, _infer_platform_from_url, render_html_with_playwright
 from app.services.browser_session import resolve_proxy_url
 from app.services.url_guard import UnsafeUrlError, safe_http_get
+
+# Negations immediately preceding a keyword occurrence ("不可预约" / "未售罄" / "not available" / "isn't sold out").
+_CJK_NEGATIONS = ("没有", "暂无", "暂不", "暂未", "尚未", "不", "无", "没", "未", "非")
+_EN_NEGATION_RE = re.compile(
+    r"(?:\b(?:not|no|never|non|no\s+longer)(?:\s+(?:yet|currently))?[\s-]+|n['’]t\s+(?:yet\s+|currently\s+)?)$"
+)
+
+
+def _is_negated(prefix: str) -> bool:
+    tail = prefix[-24:]
+    if _EN_NEGATION_RE.search(tail):
+        return True
+    cjk_tail = re.sub(r"\s+", "", tail)[-3:]
+    return any(cjk_tail.endswith(neg) for neg in _CJK_NEGATIONS)
+
+
+def _keyword_present(keyword: str, text: str) -> bool:
+    """True only if `keyword` occurs in `text` at least once WITHOUT an immediately preceding negation.
+    Latin keywords additionally require word boundaries, so "available" never matches "Unavailable".
+    """
+    kw = (keyword or "").strip().lower()
+    low = (text or "").lower()
+    if not kw or not low:
+        return False
+    pattern = re.escape(kw)
+    if re.search(r"[a-z0-9]", kw):
+        if re.match(r"[a-z0-9]", kw):
+            pattern = r"(?<![a-z0-9])" + pattern
+        if re.search(r"[a-z0-9]$", kw):
+            pattern += r"(?![a-z0-9])"
+    return any(not _is_negated(low[: m.start()]) for m in re.finditer(pattern, low))
+
+
+# Volatile tokens stripped before hashing so clocks / counters / "3 minutes ago" never flip the digest.
+_VOLATILE_PATTERNS = [
+    re.compile(r"\d+\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)\s+ago"),
+    re.compile(r"\d+\s*(?:秒|分钟|小时|天)前"),
+    re.compile(r"刚刚|just now"),
+    re.compile(r"\d{4}\s*[-/.年]\s*\d{1,2}\s*[-/.月]\s*\d{1,2}\s*日?"),
+    re.compile(r"(?<!\d)\d{1,2}[/-]\d{1,2}[/-]\d{2,4}(?!\d)"),
+    re.compile(r"(?<!\d)\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?"),
+    re.compile(r"\d[\d,]*\s*(?:人(?:浏览|看过|关注|在看)|views?|viewers?|people viewing)"),
+    re.compile(r"\d{5,}"),
+]
+_DIGEST_VERSION = "v2:"
+
+
+def _normalize_for_digest(text: str) -> str:
+    norm = (text or "").lower()
+    for rx in _VOLATILE_PATTERNS:
+        norm = rx.sub(" ", norm)
+    return re.sub(r"\s+", " ", norm).strip()
+
+
+_SOFT_ERROR_TOKENS = (
+    "service temporarily unavailable",
+    "service unavailable",
+    "access denied",
+    "page not found",
+    "404 not found",
+    "error 404",
+    "404 error",
+    "502 bad gateway",
+    "503 service unavailable",
+    "system maintenance",
+    "under maintenance",
+    "系统维护",
+    "页面不存在",
+    "访问异常",
+    "服务不可用",
+)
+_TITLE_ERROR_RE = re.compile(r"(?<![\d.,])(?:403|404|500|502|503|504)(?![\d.,])")
+_TITLE_ERROR_WORDS = ("error", "not found", "forbidden", "bad gateway", "unavailable", "错误", "不存在", "异常")
+
+
+def _looks_like_soft_error_page(text: str, title: str = "") -> bool:
+    """Bounded soft-HTTP-200 error/maintenance page detection (avoids false positives on long, real pages)."""
+    low_title = (title or "").lower().strip()
+    if low_title:
+        if any(tok in low_title for tok in _SOFT_ERROR_TOKENS):
+            return True
+        # A status code in <title> counts only alongside an error word or as (almost) the whole title,
+        # so "Top 500 Restaurants" never trips it.
+        if _TITLE_ERROR_RE.search(low_title) and (
+            len(low_title) <= 12 or any(w in low_title for w in _TITLE_ERROR_WORDS)
+        ):
+            return True
+    low = (text or "").lower()
+    if len(low) < 300:
+        return any(tok in low for tok in _SOFT_ERROR_TOKENS)
+    return len(low) < 3000 and any(tok in low[:600] for tok in _SOFT_ERROR_TOKENS)
+
+
+def _page_title(soup: BeautifulSoup) -> str:
+    return soup.title.get_text(" ", strip=True) if soup.title is not None else ""
 
 
 class WebAvailabilityProvider(BasePriceProvider):
@@ -62,6 +159,7 @@ class WebAvailabilityProvider(BasePriceProvider):
         soup = BeautifulSoup(html, "html.parser")
         for tag in soup(["script", "style", "noscript", "template"]):
             tag.decompose()
+        page_title = _page_title(soup)
 
         hint = (watch.selector_hint or "").strip()
         if hint:
@@ -93,6 +191,7 @@ class WebAvailabilityProvider(BasePriceProvider):
             soup = BeautifulSoup(html, "html.parser")
             for tag in soup(["script", "style", "noscript", "template"]):
                 tag.decompose()
+            page_title = _page_title(soup)
             if hint:
                 target_node = soup.select_one(hint)
                 if target_node is None:
@@ -107,14 +206,15 @@ class WebAvailabilityProvider(BasePriceProvider):
             raise RuntimeError(f"页面未找到指定 CSS 选择器（{hint}），已拒绝退回整页扫描以防误报放位。")
 
         excerpt = text[:220]
-        digest = hashlib.sha256(text[:4000].encode("utf-8", errors="ignore")).hexdigest()[:12]
+        digest = _DIGEST_VERSION + hashlib.sha256(
+            _normalize_for_digest(text)[:4000].encode("utf-8", errors="ignore")
+        ).hexdigest()[:12]
 
         plat_name, plat_code = _infer_platform_from_url(watch.target_url)
         keywords = [k.strip() for k in (watch.watch_keyword or "").split(",") if k.strip()]
         rule = (watch.trigger_when or "disappears").lower()
 
-        lower_text = text.lower()
-        matched_kw = [k for k in keywords if k.lower() in lower_text]
+        matched_kw = [k for k in keywords if _keyword_present(k, text)]
         prev_had_baseline = bool((watch.extra_params or {}).get("had_sold_out_baseline"))
         raw_meta: dict[str, object] = {"digest": digest}
 
@@ -134,27 +234,18 @@ class WebAvailabilityProvider(BasePriceProvider):
                 state_text = f"当前仍显示：{', '.join(matched_kw)}"
             else:
                 # Guard against soft HTTP-200 error pages falsely triggering `disappears`
-                soft_err_tokens = (
-                    "service temporarily unavailable",
-                    "access denied",
-                    "page not found",
-                    "404 not found",
-                    "502 bad gateway",
-                    "503 service unavailable",
-                    "system maintenance",
-                    "系统维护中",
-                    "页面不存在",
-                    "访问异常",
-                )
-                if len(text) < 300 and any(tok in lower_text for tok in soft_err_tokens):
+                if _looks_like_soft_error_page(text, page_title):
                     raise RuntimeError(f"预约页疑似返回错误/维护页（{excerpt[:80]}），已拒绝按关键词消失误报放位。")
                 available = True
                 if prev_had_baseline:
                     raw_meta["had_sold_out_baseline"] = True
                 state_text = f"原售罄/满席词（{', '.join(keywords)}）已消失，疑似已放位！"
         else:
-            prev_digest = (watch.extra_params or {}).get("last_digest")
-            changed = bool(prev_digest and prev_digest != digest)
+            prev_digest = str((watch.extra_params or {}).get("last_digest") or "")
+            if _looks_like_soft_error_page(text, page_title):
+                raise RuntimeError(f"预约页疑似返回错误/维护页（{excerpt[:80]}），已拒绝按页面变化误报放位。")
+            # Pre-v2 digests hashed raw text; treat them as "no baseline" so the upgrade never fires a false alert.
+            changed = bool(prev_digest.startswith(_DIGEST_VERSION) and prev_digest != digest)
             available = changed
             state_text = (
                 f"页面内容发生更新（指纹 {digest}）：{excerpt[:90]}"

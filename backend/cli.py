@@ -173,6 +173,17 @@ def main(argv: list[str] | None = None) -> int:
     p_wvb = s_w.add_parser("verify-brief", help="Get exact dated URLs & filter checklist for host-browser verification")
     p_wvb.add_argument("watch_id", type=int)
 
+    p_wdb = s_w.add_parser("due-batch", help="Get pre-compiled Agent Browser verification plans for all due watches")
+    p_wdb.add_argument("--trip-id", type=int, default=None)
+    p_wdb.add_argument("--force", action="store_true")
+
+    p_wpj = s_w.add_parser("parse-json", help="Deterministically extract quotes from a captured OTA XHR JSON file")
+    p_wpj.add_argument("watch_id", type=int)
+    p_wpj.add_argument("--json", required=True, dest="payload_json", help="Raw JSON string or @file.json")
+    p_wpj.add_argument("--platform", default="")
+    p_wpj.add_argument("--url", default="")
+    p_wpj.add_argument("--record", action="store_true", help="Auto-persist top matching quote via verified guardrails")
+
     # --- ledger ---
     p_l = sub.add_parser("ledger", help="Multi-currency expenses & receipt OCR inbox")
     s_l = p_l.add_subparsers(dest="action", required=True)
@@ -311,6 +322,12 @@ def main(argv: list[str] | None = None) -> int:
         from app.services.scheduler import poll_due_watches_once
 
         _print_out(asyncio.run(poll_due_watches_once(trip_id=args.trip_id, force=args.force)))
+        return 0
+
+    if args.domain == "watch" and args.action == "due-batch":
+        from app.services.scheduler import build_due_verification_batch
+
+        _print_out(build_due_verification_batch(trip_id=args.trip_id, force=args.force))
         return 0
 
     import mcp_server
@@ -460,6 +477,23 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.action == "verify-brief":
             _print_out(mcp_server.get_watch_verification_brief(args.watch_id))
+        elif args.action == "parse-json":
+            raw_json = (
+                Path(args.payload_json[1:]).read_text(encoding="utf-8")
+                if args.payload_json.strip().startswith("@")
+                else args.payload_json
+            )
+            _print_out(
+                asyncio.run(
+                    mcp_server.parse_ota_json_for_watch(
+                        watch_id=args.watch_id,
+                        payload=raw_json,
+                        platform_code=args.platform,
+                        source_url=args.url,
+                        auto_record=bool(args.record),
+                    )
+                )
+            )
 
     elif args.domain == "ledger":
         if args.action == "add":
