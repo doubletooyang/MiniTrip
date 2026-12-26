@@ -246,15 +246,31 @@ table{width:1000px;border-collapse:collapse} td,th{border:1px solid #ccc;padding
 @pytest.fixture(scope="module")
 def chromium_page():
     pw_mod = pytest.importorskip("playwright.sync_api")
+    pw = None
+    browser = None
     try:
         pw = pw_mod.sync_playwright().start()
         browser = pw.chromium.launch()
     except Exception as exc:  # pragma: no cover
+        if browser is not None:
+            try:
+                browser.close()
+            except Exception:
+                pass
+        if pw is not None:
+            try:
+                pw.stop()
+            except Exception:
+                pass
         pytest.skip(f"Chromium unavailable: {exc}")
-    page = browser.new_page(viewport={"width": 1280, "height": 900})
-    yield page
-    browser.close()
-    pw.stop()
+    try:
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        yield page
+    finally:
+        try:
+            browser.close()
+        finally:
+            pw.stop()
 
 
 def _distill(page, html, keywords):
