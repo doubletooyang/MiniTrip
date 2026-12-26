@@ -1,7 +1,7 @@
 {
   "name": "minitrip",
   "displayName": "MiniTrip",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Conversational travel planner with daily itineraries, embedded trip maps, multi-platform hotel & flight price monitoring, multi-currency AA ledger, and offline pocket sync.",
   "logo": "assets/logo.svg",
   "repository": "https://github.com/doubletooyang/MiniTrip",

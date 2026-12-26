@@ -891,11 +891,12 @@ def add_availability_watch(
         target_url = validate_url_scheme_only(target_url)
     except UnsafeUrlError as exc:
         return json.dumps({"error": str(exc)}, ensure_ascii=False)
-    extra_p: dict[str, Any] = {}
+    extra_p: dict[str, Any] = {"execution_mode": "agent_browser"}
     if active_until and active_until.strip():
         extra_p["active_until"] = active_until.strip()
     with SessionLocal() as db:
-        if not db.get(Trip, trip_id):
+        trip_obj = db.get(Trip, trip_id)
+        if not trip_obj:
             return json.dumps({"error": f"Trip {trip_id} not found"}, ensure_ascii=False)
         watch = PriceWatch(
             trip_id=trip_id,
@@ -915,54 +916,32 @@ def add_availability_watch(
         db.add(watch)
         db.commit()
         db.refresh(watch)
+        from app.services.scheduler import build_host_verification_request
+
+        brief = build_host_verification_request(watch, trip=trip_obj)
         return json.dumps(
             {
                 "id": watch.id,
                 "name": watch.name,
                 "watch_mode": "availability",
+                "execution_mode": "agent_browser",
                 "trigger_when": trigger_when,
                 "watch_keyword": watch_keyword,
+                "verification_brief": brief,
             },
             ensure_ascii=False,
         )
 
 
 async def check_price_watch_now(watch_id: int, *, use_script: bool = False) -> str:
-    from app.services.bricks import get_monitor_mode
-    from app.services.scheduler import build_host_verification_request, run_price_check
+    del use_script  # MiniTrip v0.9.0 is 100% Browser-Only (headless scrapers retired)
+    from app.services.scheduler import run_price_check
 
     init_db()
     with SessionLocal() as db:
         watch = db.get(PriceWatch, watch_id)
         if not watch:
             return json.dumps({"error": f"Watch {watch_id} not found"}, ensure_ascii=False)
-        exec_mode = str((watch.extra_params or {}).get("execution_mode") or "").strip().lower()
-        if exec_mode not in ("agent_browser", "hybrid", "script"):
-            exec_mode = "script" if watch.watch_mode == "availability" else get_monitor_mode()
-        if not use_script and watch.watch_mode == "price" and exec_mode == "agent_browser":
-            trip_obj = db.get(Trip, watch.trip_id)
-            brief = build_host_verification_request(watch, trip=trip_obj)
-            raw_url = (brief.get("urls") or [{}])[0].get("url") or watch.last_platform_url or watch.target_url
-            return json.dumps(
-                {
-                    "watch_id": watch.id,
-                    "status": "agent_browser_required",
-                    "execution_mode": "agent_browser",
-                    "price": watch.last_price,
-                    "currency": watch.currency,
-                    "platform": watch.last_platform,
-                    "platform_url": raw_url,
-                    "booking_url": build_booking_url(raw_url, watch.last_platform_code, source="agent"),
-                    "message": (
-                        "This watch uses Agent Precision Check mode (`agent_browser`). "
-                        "Open the pre-compiled URL in your real browser (or parse a user App screenshot) "
-                        "and write back via `watch(action='record_verified_quote', ...)`."
-                    ),
-                    "verification_brief": brief,
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
         result = await run_price_check(db, watch)
         out = dict(result)
         raw_url = out.get("platform_url") or watch.last_platform_url or watch.target_url
@@ -2435,7 +2414,7 @@ def _register_compact_tools(server: _BaseMCPServer, bricks_cfg: dict[str, Any]) 
             watch_id: int | None = None,
             data: dict[str, Any] | None = None,
         ) -> CallToolResult:
-            """Agent-First hotel/flight/slot monitor, pre-compiled deep-link verification, passive XHR JSON extraction & booking links. action: add_price | update | add_availability | verification_brief | due_verification_batch | parse_ota_json | record_verified_quote | check_now | summary | pending_updates | poll_due | booking_link. Pass fields & filters in `data` (name, category, region, execution_mode, check_in, check_out, currency, target_price, sources, platforms, adults, children, rooms, breakfast, free_cancellation, room_keyword, price_mode, seat, max_stops, exclude_basic_economy, checked_bags, airlines, active_until, clear_filter_keys, force, use_script, url, platform, price, base_price, tax_and_fees, nights, is_full_stay_total, room_name, has_breakfast, tax_included, member_tier, source_type, tax_text, evidence_snippet, card_selector, card_fingerprint, confirmed_double_check, payload, auto_record, verified_by, notify)."""
+            """Browser-Only hotel/flight/slot monitor (Antigravity built-in browser / Codex real Chrome), pre-compiled deep-link verification, passive XHR JSON extraction & booking links. action: add_price | update | add_availability | verification_brief | due_verification_batch | parse_ota_json | record_verified_quote | check_now | summary | pending_updates | poll_due | booking_link. Pass fields & filters in `data` (name, category, region, check_in, check_out, currency, target_price, sources, platforms, adults, children, rooms, breakfast, free_cancellation, room_keyword, price_mode, seat, max_stops, exclude_basic_economy, checked_bags, airlines, active_until, clear_filter_keys, force, url, platform, platform_code, price, base_price, tax_and_fees, nights, is_full_stay_total, room_name, has_breakfast, tax_included, member_tier, source_type, tax_text, evidence_snippet, card_selector, card_fingerprint, confirmed_double_check, is_available, state_text, payload, auto_record, verified_by, notify)."""
             d = data if isinstance(data, dict) else {}
             act = (action or "summary").strip().lower()
             raw_tid = trip_id if trip_id is not None else d.get("trip_id")
@@ -2738,15 +2717,29 @@ def _register_compact_tools(server: _BaseMCPServer, bricks_cfg: dict[str, Any]) 
 
         registered.append("ledger")
 
-    @server.tool(name="session_notify", title="Login Sessions & Push Channels")
+    @server.tool(name="session_notify", title="Real Browser Sessions & Push Channels")
     async def _session_notify(action: str, data: dict[str, Any] | None = None) -> str:
-        """OTA member session, phone QR pairing & notification setup. action: login_browser (local desktop) | import_cookies (headless VPS) | pair_phone (generate 5-min one-time `#pair=` link for phone) | add_channel (wecom/serverchan/wxpusher/bark/telegram/email)."""
+        """Host real-browser launcher, OTA member login, phone QR pairing & push channel setup. action: open_browser (open pre-compiled URLs in local real Chrome/Edge for Codex, optional cdp_port) | login_browser (visible persistent browser for OTA member login) | import_cookies | pair_phone | add_channel (wecom/serverchan/wxpusher/bark/telegram/email)."""
         d = data if isinstance(data, dict) else {}
         act = (action or "").strip().lower()
         if act == "pair_phone":
             from app.services.auth_pairing import build_phone_pair_payload
 
             return json.dumps(build_phone_pair_payload(), ensure_ascii=False)
+        if act == "open_browser":
+            from app.mcp_schemas import SessionOpenBrowserArgs
+            from app.services.browser_session import open_urls_in_host_browser
+
+            if REMOTE_HTTP_MCP_CONTEXT.get() and not settings.allow_remote_browser_login:
+                return json.dumps({"error": "远程 HTTP MCP 模式下禁止在宿主机拉起桌面浏览器窗口。"}, ensure_ascii=False)
+            args, err = _validate_mcp_args(SessionOpenBrowserArgs, d)
+            if err or args is None:
+                return err or json.dumps({"error": "Invalid arguments"}, ensure_ascii=False)
+            try:
+                res = await open_urls_in_host_browser(args.urls, cdp_port=args.cdp_port)
+                return json.dumps(res, ensure_ascii=False)
+            except Exception as exc:
+                return json.dumps({"error": str(exc)}, ensure_ascii=False)
         if act == "login_browser":
             args, err = _validate_mcp_args(SessionLoginBrowserArgs, d)
             if err or args is None:

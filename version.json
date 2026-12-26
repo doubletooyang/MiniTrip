@@ -1,7 +1,7 @@
 {
-  "latest_version": "0.8.0",
-  "min_required_version": "0.8.0",
+  "latest_version": "0.9.0",
+  "min_required_version": "0.9.0",
   "update_level": "required",
-  "summary": "Dual-track price monitoring (Agent-First browser + hardened scripted fallback), DOM Price Distiller v2, passive OTA XHR JSON extraction, per-card anomaly & currency-sanity anti-false-alert gates, Playwright/SSRF/retry hardening, and 236 passing tests.",
+  "summary": "100% Browser-Only price & slot monitoring built for Antigravity and Codex (retired fragile headless OTA scrapers & 5 heavy dependencies), 3-platform international coverage for Chinese users (Ctrip + Google Flights + Trip.com / Booking), per-platform delta comparison & platform_code fixes, and host real-Chrome fallback.",
   "repo_url": "https://github.com/doubletooyang/MiniTrip"
 }

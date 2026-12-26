@@ -1,7 +1,7 @@
 [project]
 name = "minitrip-backend"
-version = "0.8.0"
-description = "MiniTrip: Lightweight self-hosted travel workspace for Personal Agents — itinerary, maps, multi-platform price/availability monitor, multi-currency AA ledger, receipt inbox, and MCP server."
+version = "0.9.0"
+description = "MiniTrip: Lightweight local travel workspace for Antigravity & Codex — itinerary, maps, Browser-Only multi-platform price & slot monitor, multi-currency AA ledger, offline pocket PWA, and MCP server."
 requires-python = ">=3.10"
 dependencies = [
     "fastapi>=0.115.0",
@@ -9,14 +9,9 @@ dependencies = [
     "sqlalchemy>=2.0.35",
     "pydantic>=2.9.0",
     "pydantic-settings>=2.6.0",
-    "apscheduler>=3.10.4",
     "httpx>=0.27.2",
-    "beautifulsoup4>=4.12.3",
     "mcp>=1.3.0",
     "python-multipart>=0.0.12",
-    "flights>=0.11.1",
-    "curl-cffi>=0.13.0",
-    "regex>=2026.9.29",
 ]
 
 [project.optional-dependencies]

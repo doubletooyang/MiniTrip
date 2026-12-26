@@ -28,11 +28,11 @@ from datetime import date
 from typing import Any
 
 from app.models import PriceWatch
-from app.providers.google_hotels import (
-    _parse_bool_opt,
-    _row_has_breakfast,
-    _row_has_free_cancellation,
-    _row_matches_room_keyword,
+from app.services.ota_urls import (
+    parse_bool_opt as _parse_bool_opt,
+    row_has_breakfast as _row_has_breakfast,
+    row_has_free_cancellation as _row_has_free_cancellation,
+    row_matches_room_keyword as _row_matches_room_keyword,
 )
 
 
@@ -716,49 +716,7 @@ def _extract_flight_offers_recursive(
     max_stops = _safe_int(extra.get("max_stops"), None, minimum=0)
 
     candidates: list[dict[str, Any]] = []
-    # 1. Try existing strict Trip/Ctrip flight XHR parser (handles multi-segment itineraries & pax alignment)
-    try:
-        from app.providers.google_flights import GoogleFlightsProvider, _parse_structured_flight_xhr
-
-        origin, dest = GoogleFlightsProvider()._parse_route(watch)
-        wrapped = payload if isinstance(payload, list) else [payload]
-        parsed_res = _parse_structured_flight_xhr(
-            wrapped,
-            watch,
-            origin,
-            dest,
-            platform=watch.last_platform or "OTA JSON",
-            platform_code=watch.last_platform_code or "trip",
-            source_url=watch.last_platform_url or watch.target_url or "",
-        )
-        if parsed_res is not None and parsed_res.price is not None and parsed_res.price > 0:
-            note = parsed_res.note or ""
-            if not wanted_flight_no or wanted_flight_no in _find_flight_nos(note):
-                unverified = (parsed_res.raw_meta or {}).get("unverified_filters") or []
-                pax_ok = not any("多人总价口径" in str(u) for u in unverified)
-                candidates.append(
-                    {
-                        "room_name": (note or watch.name or "")[:120],
-                        "flight_no": wanted_flight_no or None,
-                        "price": round(float(parsed_res.price), 2),
-                        "base_price": None,
-                        "tax_and_fees": None,
-                        "currency": (parsed_res.currency or default_curr).upper(),
-                        "nights": None,
-                        "pax": pax_total,
-                        "price_basis": "strict_xhr_parser" if pax_ok else "per_person_unverified",
-                        "is_full_stay_total": True if pax_ok else None,
-                        "tax_included": True,
-                        "has_breakfast": None,
-                        "free_cancellation": None,
-                        "tax_text": "XHR JSON 含税全包价",
-                        "evidence_snippet": f"[network_json] {note or watch.name} · {parsed_res.currency} {parsed_res.price:,.2f}",
-                    }
-                )
-    except Exception:
-        pass
-
-    # 2. Universal recursive flight offer scanner (exact flight number filtering, inherited currency)
+    # Universal recursive flight offer scanner (exact flight number filtering, inherited currency)
     seen: set[tuple[str, float, str]] = set()
 
     def _walk_flt(obj: Any, inherited_curr: str | None, depth: int = 0) -> None:

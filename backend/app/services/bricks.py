@@ -17,6 +17,17 @@ DEFAULT_PLATFORM_PREFS: dict[str, Any] = {
     "loyalty_notes": "",
 }
 
+# When app.language is Chinese (`zh*`) and user hasn't customized platform_prefs yet,
+# default international flights & hotels to full 3-platform coverage (keeping Ctrip!).
+ZH_DEFAULT_PLATFORM_PREFS: dict[str, Any] = {
+    "configured": False,
+    "domestic_hotel": ["ctrip"],
+    "domestic_flight": ["ctrip"],
+    "intl_hotel": ["ctrip", "trip", "booking"],
+    "intl_flight": ["ctrip", "google_flights", "trip"],
+    "loyalty_notes": "",
+}
+
 DEFAULT_BRICKS_CONFIG: dict[str, Any] = {
     "app": {
         "name": "MiniTrip",
@@ -128,11 +139,7 @@ def detect_travel_region(
 
 
 def get_monitor_mode(bricks_cfg: dict[str, Any] | None = None) -> str:
-    cfg = bricks_cfg if isinstance(bricks_cfg, dict) else load_bricks_config()
-    mon = (cfg.get("bricks") or {}).get("monitor") or {}
-    mode = str(mon.get("mode") or "agent_browser").strip().lower()
-    if mode in ("agent_browser", "hybrid", "script"):
-        return mode
+    """MiniTrip v0.9+ runs exclusively in Agent Real-Browser verification mode."""
     return "agent_browser"
 
 
@@ -140,8 +147,20 @@ def get_platform_prefs(bricks_cfg: dict[str, Any] | None = None) -> dict[str, An
     cfg = bricks_cfg if isinstance(bricks_cfg, dict) else load_bricks_config()
     mon = (cfg.get("bricks") or {}).get("monitor") or {}
     raw = mon.get("platform_prefs") if isinstance(mon.get("platform_prefs"), dict) else {}
-    merged = copy.deepcopy(DEFAULT_PLATFORM_PREFS)
-    merged.update({k: v for k, v in raw.items() if v is not None})
+    use_zh_defaults = is_zh_language(cfg) and not bool(raw.get("configured", False))
+    base = ZH_DEFAULT_PLATFORM_PREFS if use_zh_defaults else DEFAULT_PLATFORM_PREFS
+    merged = copy.deepcopy(base)
+    if use_zh_defaults:
+        # When switching to Chinese before custom configuration, upgrade untouched English defaults
+        # to full 3-platform coverage (`ctrip` + `google_flights` + `trip` / `ctrip` + `trip` + `booking`).
+        for k, v in raw.items():
+            if v is None:
+                continue
+            if k in ("intl_hotel", "intl_flight") and v == DEFAULT_PLATFORM_PREFS.get(k):
+                continue
+            merged[k] = v
+    else:
+        merged.update({k: v for k, v in raw.items() if v is not None})
     return merged
 
 
@@ -152,15 +171,18 @@ def resolve_preferred_platforms(
     bricks_cfg: dict[str, Any] | None = None,
     explicit_platforms: list[str] | None = None,
 ) -> list[str]:
-    """Resolve 1-2 preferred platforms honoring explicit watch overrides first,
-    then the user's region-aware loyalty preferences in `bricks.json`.
+    """Resolve up to 3 preferred platforms honoring explicit watch overrides first,
+    then the user's region- and language-aware preferences in `bricks.json`.
+    Chinese users (`app.language == 'zh'`) default to 3-platform international coverage:
+    flights -> `['ctrip', 'google_flights', 'trip']`, hotels -> `['ctrip', 'trip', 'booking']`.
     """
     if explicit_platforms:
         cleaned = [str(p).strip().lower() for p in explicit_platforms if str(p).strip()]
         if cleaned:
-            return cleaned[:4]
+            return list(dict.fromkeys(cleaned))[:4]
 
-    prefs = get_platform_prefs(bricks_cfg)
+    cfg = bricks_cfg if isinstance(bricks_cfg, dict) else load_bricks_config()
+    prefs = get_platform_prefs(cfg)
     cat = (category or "hotel").strip().lower()
     reg = "domestic" if (region or "").strip().lower() == "domestic" else "intl"
     if cat == "flight":
@@ -174,8 +196,9 @@ def resolve_preferred_platforms(
     if isinstance(raw_list, list):
         cleaned = [str(p).strip().lower() for p in raw_list if str(p).strip()]
         if cleaned:
-            return cleaned[:2]
-    return list(DEFAULT_PLATFORM_PREFS.get(key, ["ctrip"]))
+            return list(dict.fromkeys(cleaned))[:3]
+    fallback_table = ZH_DEFAULT_PLATFORM_PREFS if is_zh_language(cfg) else DEFAULT_PLATFORM_PREFS
+    return list(fallback_table.get(key, ["ctrip"]))
 
 
 def is_zh_language(bricks_cfg: dict[str, Any] | None = None) -> bool:
@@ -197,7 +220,7 @@ def _deep_merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-# Lightweight mtime+size cache so repeated poll sweeps don't re-read & re-parse bricks.json from disk.
+# Lightweight mtime+size cache so repeated reads don't re-parse bricks.json from disk.
 _BRICKS_CACHE: tuple[str, int, int, dict[str, Any]] | None = None
 
 
@@ -205,7 +228,6 @@ def load_bricks_config() -> dict[str, Any]:
     global _BRICKS_CACHE
     path = settings.resolved_bricks_config_path
     if not path.exists():
-        # Fall back to repo-root template `bricks.json` when using a custom writable data path (e.g. Docker `/data/bricks.json`)
         fallback = ROOT_DIR / "bricks.json"
         if fallback != path and fallback.exists():
             path = fallback
@@ -229,6 +251,17 @@ def load_bricks_config() -> dict[str, Any]:
 def save_bricks_config(patch: dict[str, Any]) -> dict[str, Any]:
     global _BRICKS_CACHE
     merged = _deep_merge(load_bricks_config(), patch)
+    # When switching language to Chinese without explicit custom platform_prefs, upgrade untouched
+    # English intl defaults to 3-platform Chinese coverage (`ctrip` + `google_flights` + `trip`).
+    if is_zh_language(merged):
+        mon = merged.setdefault("bricks", {}).setdefault("monitor", {})
+        pp = mon.setdefault("platform_prefs", copy.deepcopy(ZH_DEFAULT_PLATFORM_PREFS))
+        if isinstance(pp, dict) and not bool(pp.get("configured", False)):
+            patch_pp = ((patch.get("bricks") or {}).get("monitor") or {}).get("platform_prefs") or {}
+            if "intl_flight" not in patch_pp and pp.get("intl_flight") == DEFAULT_PLATFORM_PREFS["intl_flight"]:
+                pp["intl_flight"] = list(ZH_DEFAULT_PLATFORM_PREFS["intl_flight"])
+            if "intl_hotel" not in patch_pp and pp.get("intl_hotel") == DEFAULT_PLATFORM_PREFS["intl_hotel"]:
+                pp["intl_hotel"] = list(ZH_DEFAULT_PLATFORM_PREFS["intl_hotel"])
     path = settings.resolved_bricks_config_path
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

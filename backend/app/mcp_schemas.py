@@ -544,8 +544,13 @@ class LedgerConvertReceiptArgs(_StrictModel):
 # ==============================================================================
 
 class SessionLoginBrowserArgs(_StrictModel):
-    platform_or_url: str = Field(default="booking", min_length=1, max_length=800)
+    platform_or_url: str = Field(default="ctrip", min_length=1, max_length=800)
     wait_seconds: Annotated[int, BeforeValidator(_reject_bool_as_number), Field(ge=10, le=600)] = 120
+
+
+class SessionOpenBrowserArgs(_StrictModel):
+    urls: list[str] = Field(min_length=1, max_length=6)
+    cdp_port: Annotated[int, BeforeValidator(_reject_bool_as_number), Field(ge=1024, le=65535)] | None = None
 
 
 class SessionImportCookiesArgs(_StrictModel):

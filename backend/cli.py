@@ -220,8 +220,12 @@ def main(argv: list[str] | None = None) -> int:
     p_s = sub.add_parser("session", help="Browser login sessions & push channels")
     s_s = p_s.add_subparsers(dest="action", required=True)
     p_sl = s_s.add_parser("login")
-    p_sl.add_argument("platform", default="booking", nargs="?")
+    p_sl.add_argument("platform", default="ctrip", nargs="?")
     p_sl.add_argument("--wait", type=int, default=120)
+
+    p_sob = s_s.add_parser("open-browser", help="Open pre-compiled URLs in host real Chrome/Edge (for Codex / CLI agents)")
+    p_sob.add_argument("urls", nargs="+")
+    p_sob.add_argument("--cdp-port", type=int, default=None)
 
     p_sc = s_s.add_parser("import-cookies")
     p_sc.add_argument("--file", required=True)
@@ -546,6 +550,10 @@ def main(argv: list[str] | None = None) -> int:
     elif args.domain == "session":
         if args.action == "login":
             _print_out(asyncio.run(mcp_server.open_platform_login_browser(args.platform, wait_seconds=args.wait)))
+        elif args.action == "open-browser":
+            from app.services.browser_session import open_urls_in_host_browser
+
+            _print_out(asyncio.run(open_urls_in_host_browser(args.urls, cdp_port=args.cdp_port)))
         elif args.action == "import-cookies":
             raw = Path(args.file).read_text(encoding="utf-8")
             _print_out(asyncio.run(mcp_server.import_platform_cookies(raw, default_domain=args.cookie_domain)))

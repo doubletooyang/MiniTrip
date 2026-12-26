@@ -90,7 +90,12 @@ _DISTILLER_BODY_TEMPLATE = r"""(() => {
   const hostHint = (() => {
     const host = String(location.hostname || "").toLowerCase();
     for (const [frag, h] of Object.entries(CFG.hostHints || {})) {
-      if (frag && host.includes(frag)) return h;
+      if (!frag) continue;
+      if (frag.endsWith(".")) {
+        if (host.includes(frag)) return h;
+      } else if (host === frag || host.endsWith("." + frag)) {
+        return h;
+      }
     }
     return null;
   })();
@@ -106,6 +111,8 @@ _DISTILLER_BODY_TEMPLATE = r"""(() => {
   const TAX_ADD_RE = /(?:^\s*\+|(?:\+|plus)\s*(?:taxes|tax|fees|税)|税费另付|另付税费|税费另计|excl(?:\.|uding)?\s+tax)/i;
   const TOTAL_LINE_RE = /(?:total\s*price|total\b|one-?way\s*price|round-?trip|incl\.?\s*tax|includes?\s+tax|含税总价|总价|晚价格|晚总价|共\s*\d+\s*晚|\d+\s*nights?)/i;
   const REWARD_NOISE_RE = /(?:earn\b|trip\s*coins|cashback|points\b|reward|voucher|coupon|promo|save\s+|返现|返\s*¥|立减|满减|优惠券|抵扣|积分|省\s*¥|tripflex)/i;
+  const FEE_NOISE_RE = /(?:change\s*fee|cancell?ation\s*fee|refund\s*fee|rebooking\s*fee|reschedule\s*fee|baggage\s*fee|luggage\s*fee|seat\s*(?:selection\s*)?fee|upgrade\s*fee|easycancel|insurance|protection|改签费|退票费|变更费|取消手续费|退改费|行李费|托运费|选座费|航意险|延误险|保险)/i;
+  const PAGE_ERROR_RE = /(?:oops,?\s*something\s+went\s+wrong|糟糕[！!]?\s*出了点问题|something\s+went\s+wrong|temporarily\s+unavailable|加载失败|please\s+try\s+again\s+later)/i;
   const TAX_RE = /(?:tax|taxes|fee|fees|charge|charges|incl|excl|total|per\s*night|night|nights|stay|含税|税费|税前|服务费|总价|每晚|晚|均价|机建|燃油|城市税|到店|不含税|起)/i;
   const BADGE_RE = /(?:breakfast|free\s*cancel|non-?refund|refundable|pay\s*at|genius|nonstop|direct|stop|stops|carry-?on|checked\s*bag|baggage|economy|business|first\s*class|basic|含早|双早|早餐|不含早|免费取消|不可取消|不可退|可退|到店付|直飞|经停|中转|托运|行李|经济舱|商务舱|头等舱|黑钻|钻石|铂金|黄金|88vip|会员)/i;
   const FLIGHT_RE = /\b(?:[A-Z]{2}\s?\d{2,4}|[A-Z]\d\d{2,4}|\d[A-Z]\d{2,4}|\d{1,2}:\d{2}\s*[–—\-~至]\s*\d{1,2}:\d{2}|\d+\s*(?:hr|hrs|h|小时)\s*\d*\s*(?:min|m|分)?)\b/gi;
@@ -230,9 +237,19 @@ _DISTILLER_BODY_TEMPLATE = r"""(() => {
     scanned++;
     if (node.closest && node.closest(IGNORE_ANC)) continue;
     const txt = norm(node.innerText || node.textContent || "");
-    if (!txt || txt.length > 100 || REWARD_NOISE_RE.test(txt)) continue;
+    if (!txt || txt.length > 100 || REWARD_NOISE_RE.test(txt) || FEE_NOISE_RE.test(txt)) continue;
     if (!PRICE_RE.test(txt)) continue;
     PRICE_RE.lastIndex = 0;
+    // Reject split-span penalty/ancillary fee traps like `<div>Change fee: from <span>CNY 1,310</span></div>`
+    // or `<div>+ <span>CNY 730</span> for TripFlex</div>` where the label sits on the parent element.
+    if (txt.length <= 32 && node.parentElement) {
+      const pTxt = norm(node.parentElement.innerText || node.parentElement.textContent || "");
+      if (pTxt && pTxt.length <= 100 && !TOTAL_LINE_RE.test(pTxt) && (FEE_NOISE_RE.test(pTxt) || REWARD_NOISE_RE.test(pTxt))) {
+        const pMatches = pTxt.match(PRICE_RE) || [];
+        PRICE_RE.lastIndex = 0;
+        if (pMatches.length <= 1) continue;
+      }
+    }
     let childHasPrice = false;
     for (const ch of Array.from(node.children)) {
       const ct = norm(ch.innerText || ch.textContent || "");
@@ -391,7 +408,7 @@ _DISTILLER_BODY_TEMPLATE = r"""(() => {
       if (inherited) title = inherited;
     }
     if (!title || title.length < 3 || GENERIC_TITLE_RE.test(title)) {
-      title = rawLines.find(l => l.length >= 5 && !/^[\d,.\s¥￥$€£₽]+$/.test(l) && !REWARD_NOISE_RE.test(l) && !GENERIC_TITLE_RE.test(l)) || title || rawLines[0] || "";
+      title = rawLines.find(l => l.length >= 5 && !/^[\d,.\s¥￥$€£₽]+$/.test(l) && !REWARD_NOISE_RE.test(l) && !FEE_NOISE_RE.test(l) && !GENERIC_TITLE_RE.test(l)) || title || rawLines[0] || "";
     }
     title = title.slice(0, 110);
 
@@ -410,7 +427,7 @@ _DISTILLER_BODY_TEMPLATE = r"""(() => {
     }
 
     for (const l of rawLines) {
-      if (TOTAL_LINE_RE.test(l) && !REWARD_NOISE_RE.test(l)) {
+      if (TOTAL_LINE_RE.test(l) && !REWARD_NOISE_RE.test(l) && !FEE_NOISE_RE.test(l)) {
         for (const m of (l.match(PRICE_RE) || [])) {
           const pm = norm(m);
           if (!c.strike.has(pm)) c.totals.add(pm);
@@ -528,6 +545,8 @@ _DISTILLER_BODY_TEMPLATE = r"""(() => {
     if (/(?:Hotel|Flight|Offer|priceRange|lowPrice)/i.test(txt)) ldHints.push(txt.slice(0, 180));
   }
 
+  const pageError = !wall && !pageLoading && topCards.length === 0 && rawChars < 2800 && PAGE_ERROR_RE.test(bodyText);
+
   const out = {
     page_title: norm(document.title).slice(0, 120),
     page_url: location.href,
@@ -535,6 +554,7 @@ _DISTILLER_BODY_TEMPLATE = r"""(() => {
     captcha_or_login_wall: wall,
     wall_hint: wallHint || undefined,
     page_loading: pageLoading || undefined,
+    page_error: pageError || undefined,
     date_hints: dateHints,
     cache_hit: cacheHit,
     cache_mode: cacheMode || undefined,
@@ -572,9 +592,9 @@ def _minify_js(src: str) -> str:
 
 
 _PLATFORM_HOST_FRAGMENTS: dict[str, str] = {
-    "booking": "booking.com",
-    "trip": "trip.com",
     "ctrip": "ctrip.com",
+    "trip": "trip.com",
+    "booking": "booking.com",
     "agoda": "agoda.",
     "fliggy": "fliggy.com",
     "meituan": "meituan.com",
@@ -622,7 +642,10 @@ def build_price_distiller_js(
     """
     clean_hint = _clean_extraction_hint(extraction_hint)
     host_hints: dict[str, Any] = {}
-    for p_code, raw_hint in (hints_by_platform or {}).items():
+    for p_code, raw_hint in sorted(
+        (hints_by_platform or {}).items(),
+        key=lambda kv: -len(_PLATFORM_HOST_FRAGMENTS.get(str(kv[0]).lower(), "")),
+    ):
         frag = _PLATFORM_HOST_FRAGMENTS.get(str(p_code).lower())
         cleaned = _clean_extraction_hint(raw_hint)
         if frag and cleaned and frag not in host_hints:
@@ -637,3 +660,72 @@ def build_price_distiller_js(
         "hostHints": host_hints,
     }
     return _minify_js(_DISTILLER_BODY_TEMPLATE).replace("__CFG_JSON__", json.dumps(cfg, ensure_ascii=False))
+
+
+_AVAIL_DISTILLER_TEMPLATE = r"""(() => {
+  const CFG = __CFG_JSON__;
+  const norm = s => String(s || "").replace(/\s+/g, " ").trim();
+  const scope = CFG.selector ? (document.querySelector(CFG.selector) || document.body) : document.body;
+  const fullText = norm(document.body ? document.body.innerText : "");
+  const scopeText = norm(scope ? scope.innerText : "");
+  const rawChars = fullText.length;
+  const isVis = el => {
+    if (!el || el.nodeType !== 1) return false;
+    const st = getComputedStyle(el);
+    if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity || "1") === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 1 && r.height > 1;
+  };
+  let wall = false, wallHint = "", pageLoading = false;
+  const strongWall = Array.from(document.querySelectorAll("#nc_1_n1z,.baxia-dialog,.geetest_panel,#px-captcha,#challenge-form,.cf-challenge,[class*='captcha-modal']")).some(isVis);
+  if (strongWall) {
+    wall = true; wallHint = "captcha_element_detected";
+  } else if (rawChars < 80) {
+    if (document.readyState === "complete") { wall = true; wallHint = "empty_or_anti_bot_challenge"; }
+    else { pageLoading = true; wallHint = "page_still_loading"; }
+  } else if (rawChars < 2400 && /(?:verify\s+you\s+are\s+(?:a\s+)?human|unusual\s+traffic|are\s+you\s+a\s+robot|滑块验证|安全验证|人机验证|access\s+denied)/i.test(fullText)) {
+    wall = true; wallHint = "verification_or_login_text";
+  }
+  const lowScope = scopeText.toLowerCase();
+  const kws = (CFG.keywords || []).filter(Boolean);
+  const matched = kws.filter(k => lowScope.includes(k.toLowerCase()));
+  const trig = CFG.triggerWhen || "disappears";
+  let suggested = null;
+  if (!wall && !pageLoading && kws.length > 0) {
+    if (trig === "appears") suggested = matched.length > 0;
+    else if (trig === "disappears") suggested = matched.length === 0;
+  }
+  return {
+    url: location.href,
+    title: norm(document.title).slice(0, 140),
+    captcha_or_login_wall: wall,
+    wall_hint: wallHint,
+    page_loading: pageLoading,
+    trigger_when: trig,
+    watch_keywords: kws,
+    matched_keywords: matched,
+    suggested_is_available: suggested,
+    excerpt: scopeText.slice(0, 1400),
+    raw_body_chars: rawChars,
+  };
+})()"""
+
+
+def build_availability_distiller_js(
+    *,
+    watch_keyword: str = "",
+    trigger_when: str = "disappears",
+    selector_hint: str = "",
+) -> str:
+    """Return a compact, read-only JS IIFE for verifying timed ticket / restaurant slot availability
+    inside the host Agent's built-in browser or real Chrome/Edge."""
+    kws = [k.strip() for k in re.split(r"[,，|/\n]+", watch_keyword or "") if k.strip()][:12]
+    sel = (selector_hint or "").strip()
+    if sel.lower().startswith("regex:"):
+        sel = ""
+    cfg = {
+        "keywords": kws,
+        "triggerWhen": (trigger_when or "disappears").strip().lower(),
+        "selector": sel[:200],
+    }
+    return _minify_js(_AVAIL_DISTILLER_TEMPLATE).replace("__CFG_JSON__", json.dumps(cfg, ensure_ascii=False))

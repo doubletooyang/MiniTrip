@@ -350,7 +350,7 @@ toastHost.style.pointerEvents = "none";
 document.body.appendChild(toastHost);
 
 const app = new App(
-  { name: "MiniTrip", version: "0.8.0" },
+  { name: "MiniTrip", version: "0.9.0" },
   { availableDisplayModes: ["inline", "fullscreen"] },
 );
 
@@ -1032,7 +1032,8 @@ function renderMonitorPrefsBar(trip: ActiveTrip, canMsg: boolean): string {
   const monCfg = snapshot?.bricks?.bricks?.monitor;
   const prefs = monCfg?.platform_prefs;
   const domH = (prefs?.domestic_hotel?.length ? prefs.domestic_hotel : ["ctrip"]).map(formatPlatformName).join("/");
-  const intlH = (prefs?.intl_hotel?.length ? prefs.intl_hotel : ["trip", "booking"]).map(formatPlatformName).join("/");
+  const defaultIntl = isZh() ? ["ctrip", "google_flights", "trip"] : ["google_flights", "trip"];
+  const intlF = (prefs?.intl_flight?.length ? prefs.intl_flight : defaultIntl).map(formatPlatformName).join("/");
   const loyalty = (prefs?.loyalty_notes || "").trim();
   const hasWatches = (trip.watches || []).length > 0;
 
@@ -1043,7 +1044,7 @@ function renderMonitorPrefsBar(trip: ActiveTrip, canMsg: boolean): string {
           ${t("Preferred platforms: ", "查价偏好：")}
           <strong style="color:var(--mt-text)">${t(`Domestic ${domH}`, `国内 ${domH}`)}</strong>
           ·
-          <strong style="color:var(--mt-text)">${t(`Intl ${intlH}`, `国际 ${intlH}`)}</strong>
+          <strong style="color:var(--mt-text)">${t(`Intl ${intlF}`, `国际 ${intlF}`)}</strong>
         </span>
         ${loyalty ? `<span class="mt-pill green" style="padding:1px 7px;font-size:10.5px">${esc(loyalty)}</span>` : ""}
       </div>
@@ -1088,8 +1089,7 @@ function renderMonitorTab(trip: ActiveTrip): string {
       const isChecking = busyWatchId === w.id;
       const dateStr = [w.check_in, w.check_out].filter(Boolean).join(" → ");
       const extra = (w.extra_params || {}) as Record<string, unknown>;
-      const execMode = String(extra.execution_mode || (isAvail ? "script" : "agent_browser")).toLowerCase();
-      const isAgentFirst = !isAvail && execMode !== "script";
+      const isAgentFirst = true;
       const regionTag =
         extra.region === "domestic"
           ? t("Domestic", "国内")

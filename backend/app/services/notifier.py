@@ -298,7 +298,7 @@ def emit_agent_webhook(event_type: str, data: dict[str, Any]) -> bool:
     url = (settings.agent_webhook_url or "").strip()
     if not url:
         return False
-    headers = {"Content-Type": "application/json", "User-Agent": "MiniTrip-Event-Bridge/0.8.0"}
+    headers = {"Content-Type": "application/json", "User-Agent": "MiniTrip-Event-Bridge/0.9.0"}
     token = (settings.agent_webhook_token or "").strip()
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -321,7 +321,7 @@ async def emit_agent_webhook_async(event_type: str, data: dict[str, Any]) -> boo
     url = (settings.agent_webhook_url or "").strip()
     if not url:
         return False
-    headers = {"Content-Type": "application/json", "User-Agent": "MiniTrip-Event-Bridge/0.8.0"}
+    headers = {"Content-Type": "application/json", "User-Agent": "MiniTrip-Event-Bridge/0.9.0"}
     token = (settings.agent_webhook_token or "").strip()
     if token:
         headers["Authorization"] = f"Bearer {token}"

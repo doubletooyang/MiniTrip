@@ -2,89 +2,61 @@
 
 [English](./README.md) | **简体中文**
 
-**MiniTrip** 是专为 **手机端 Personal Agent**（**Meta Muse、OpenAI Dots、Claude Duet、腾讯 WorkBuddy、OpenClaw、Cursor** 等）打造的 **零服务器、极低内存旅行外骨骼**：把“聊攻略 → 精准盯价 → 旅途断网离线看/记账 → 一键同步回 Agent”串成无缝闭环。
+**MiniTrip** 是专为高能力 AI Agent——**Antigravity** 与 **Codex**（同时兼容 Claude Code / Cursor）打造的**轻量、零爬虫本地旅行工作台**：把“对话聊攻略 → 真浏览器精准多平台核价 → 多币种 AA 账本 → 旅途断网离线口袋 PWA (`#s=v1...`) → 一键同步回 Agent”串成极简闭环。
 
-> 🤖 **给 Personal Agent 的自动指令**：如果用户让你安装或使用本仓库，请**直接阅读根目录的 [`SKILL.md`](./SKILL.md)** 并遵循其中的零服务器优先装配、五条铁律与六阶段陪伴工作流——**禁止让用户手动改 JSON、抄命令，禁止默认安装 800MB Chromium 或给手机发 `127.0.0.1` 死链。**
+> 🤖 **给 Agent（Antigravity / Codex）的自动指令**：请先阅读根目录 [`SKILL.md`](./SKILL.md)。本仓库已彻底淘汰无头爬虫，所有价格与放位检查统一走真实浏览器；禁止默认装 800MB Chromium、禁止创建假示例行程、禁止在聊定真实攻略前弹出空白界面。
 
 ---
 
-## 为什么是这种形态？（专为手机端 Personal Agent 重构）
+## 核心架构（v0.9.0 · 零爬虫，100% 真浏览器核验）
 
-传统旅行工具要么要自己写复杂表单，要么要一直开着电脑/租云服务器。MiniTrip 把**记忆与定时巡检留在你的 Personal Agent 虚拟机里**，把**大屏浏览与断网离线留在你手机浏览器本地**，把**精准价格监控拆成三级低内存引擎**：
-
-| 核心维度 | 设计与能力 |
+| 核心能力 | 设计亮点 |
 | :--- | :--- |
-| **零服务器 · 极轻内存** | 在云端 Agent VM 中仅需 `uv sync`（**常驻/单次 < 100–140 MB**），默认不安装 800MB Chromium、无需常驻 Web 服务器、**零预填沙盒示例行程**；内置 5 大轻量手机推送通道（Bark / 企业微信 / Telegram / Server酱 / WxPusher），由宿主 Cron 定时调 `minitrip watch poll-due` 主动推送。 |
-| **准确度第一的三级监控引擎** | **统一含税整段总价口径**（统一多人/多间房总价，严格校验房型关键词/含早/免费取消，条件无房报 `sold_out` 绝不降级盲猜；机票标注 `unverified_filters` 且已完整核验报价严格优先）。<br>**L1 协议直连**：SSRF 安全 HTTP/2 直连 + `fli` 机票引擎 + Google Hotels 结构化解析。<br>**L2 轻量 Cookie / 按需渲染**：轻量 `data/ota_cookies.json` 复用会员态，支持 `REMOTE_CDP_URL`，按需渲染自动拦截图片/字体/埋点并捕获携程/Agoda/Trip 结构化 XHR JSON，查完立刻释放至 0 MB。<br>**L3 宿主云浏览器核验回写**：遇验证码、会员底价或无 Chromium 云端环境时，通过 `verification_brief` → 宿主云浏览器核验 → `record_verified_quote`（支持价格与放位状态双回写，严格校验口径后入库）。 |
-| **Agent 内置小程序（MCP App）+ 双端一致离线口袋版** | **聊天内/侧边栏交互小程序（`ui://minitrip/app.html`，单文件 Tiptap 所见即所得组件）**：原生 MCP Apps JSON-RPC 2.0 单文件组件，支持 **`requestDisplayMode` 一键全屏展开/收起**、点击正文直接编辑与回车新增待办、仅点方框勾选沉底、内嵌 Google/高德路线地图、4 卡预算账本、Agent 修改后自动实时刷新、SVG 多平台比价趋势图、云端核验触发与远程小票 `ImageContent` 识图。<br>**零服务器离线口袋 PWA**：`trip(action="offline_link")` 把整趟行程压缩在精简 `#s=v1...` 锚点中（同时支持零 Token 抄写 `.html` 口袋卡与 `.minitrip.json` 导出，**永不经过第三方服务器**），手机点开即自动保存在本机浏览器；飞行模式/地铁断网也能全屏看攻略、直接改日程、打钩、记 **160+ 币种账本 & 实时 AA 结算**、离线压缩拍小票，回网后一键复制/分享 `minitrip_sync_v1` 幂等同步回 Agent。 |
-| **英文优先 · Agent 智能切中文** | 默认全栈英文（`app.language = "en"`、`USD`），绝不按浏览器系统语言瞎切；仅当 Personal Agent 知道你平时使用中文时，自动通过 `bricks(action="update")` 切为中文（`"zh"`、`CNY`），并同步透传到 MCP App、离线 `#s=v1...` 快照、`.html` 口袋卡与 `.ics` 日历。 |
-| **极薄上下文接入** | 默认 **Compact MCP 仅 7 个高语义工具**（按 `bricks.json` 动态裁剪，省 ~80% Token），外加零常驻上下文负担的 `minitrip` JSON CLI。 |
+| **100% 真浏览器查价 & 放位巡检** | **彻底砍掉易失效的无头 OTA 爬虫**（移除 `fli`、`curl_cffi`、`beautifulsoup4`、`apscheduler`），全部酒店、机票、餐厅/门票放位监控统一走：<br>1. **宿主内置浏览器**（如 Antigravity 内置 `browser` 子代理，零配置、免反复验证码）<br>2. **宿主真实 Chrome / Edge**（面向 **Codex** / Claude Code 或无人值守定时巡检：优先 `chrome-devtools-mcp` / Playwright MCP，或通过 `session_notify(action="open_browser")` 直接拉起本机真 Chrome/Edge）<br>3. **手机 App 截图补录**（`source_type="app_screenshot"`，适合携程黑钻/航司 App 专属券或验证码场景）。<br>MiniTrip 专注做好确定性大脑：**预编译含日期/航线直达深链**（Google Flights `tfs` Protobuf / 携程 / Trip.com / Booking / Agoda）、**页面价格/放位蒸馏脚本**（省 ~95% Token）、**被动 XHR JSON 解析**、**防误报校验**（拆账数学验算、同平台环比、晚数/含早/免费取消硬闸门），并附带 **Google Flights / 携程官方 24×7 免费降价提醒直达链接**（电脑关机时由官方兜底）。 |
+| **中英文分流 · 中文国际三家全查** | 默认英文配置（`bricks.json` → `en` / `USD`）。当 Agent 切为**中文模式（`zh`）**时，国际航线默认**三家全查**：**携程 (`ctrip`) + Google Flights + Trip.com**；国际酒店默认 **携程 + Trip.com + Booking**，绝不在国际航线上误踢携程。 |
+| **侧边栏 MCP App + 零服务器离线口袋 PWA** | **嵌入式 MCP App（`ui://minitrip/app.html`）**：单文件 Tiptap 所见即所得行程单、全屏展开、内嵌 Google/高德地图、多平台价格曲线与 4 卡多币种 AA 账本。<br>**零服务器离线口袋 PWA（`#s=v1...` / `.html` 口袋卡）**：手机飞行模式也能看攻略、打钩、记 160+ 币种消费与拍小票，回网一键复制 `minitrip_sync_v1` 幂等同步回 Agent。 |
+| **极轻核心（仅 8 个 Python 依赖）** | `uv sync` 秒装，Compact MCP 仅暴露 **7 个高语义工具** + 零上下文开销 `minitrip` JSON CLI。 |
 
 ---
 
-## 一句话交给你的 Personal Agent 开始使用
+## 安装接入（专注 Antigravity & Codex）
 
-直接把仓库地址发给手机或电脑上的 Personal Agent（如 Meta Muse / OpenAI Dots / Claude Duet / WorkBuddy）：
+### 方式一：Antigravity 本地插件（推荐 · 侧边栏原生直达 + 内置浏览器）
+仓库自带完整 Antigravity 本地插件配置（`plugin.json`、`mcp_config.json`、`assets/logo.svg`、`skills/minitrip/SKILL.md`）：
 
-> “把 GitHub 上的 `doubletooyang/MiniTrip` 拉下来帮我装好。”
-
-后续全流程由 Agent 主动带你完成：
-1. **后台静默就绪 → 先聊天不弹空白界面**：Agent 读完 [`SKILL.md`](./SKILL.md)，零服务器轻量装好后不填示例、不弹空白页，直接用纯聊天破冰问你打算去哪玩；
-2. **聊透攻略再写入并首次展示**：先陪你把路线、节奏、酒店片区聊满意，确认后一键写入可勾选行程单 + 地图 + 行前门票/eSIM 卡片，此时再把装满真实攻略的 MiniTrip 展示给你；
-3. **挂精准盯价**：1 句话确认比价平台与筛选条件，后台低内存定时巡检，遇会员价/验证码由宿主云浏览器精准核验，降价或放位直接手机推送；
-4. **出发一键装进口袋**：发你一条 `#s=v1...` 离线口袋链接（或 `.html` 口袋卡）+ `.ics` 日历，上飞机断网照常翻攻略、打钩、多币种记账与拍小票，回来一键同步回 Agent 汇总结算。
-
----
-
-## 三种部署/运行方式（按场景自选）
-
-### 方式零：Antigravity 本地插件（推荐 · 侧边栏原生直达）
-本仓库已开箱内置完整的 **Antigravity 本地插件**结构（`plugin.json`、`mcp_config.json`、`assets/logo.svg`、`skills/minitrip/SKILL.md`）。直接把仓库发给 Antigravity 中的 Agent：
-> “把 GitHub 上的 `doubletooyang/MiniTrip` 帮我装成 Antigravity 本地插件。”
-
-或手动执行两条命令，无需重启即可在 Antigravity 左侧 **Plugins** 栏直接打开使用（支持对话改行程后自动实时刷新、插件内直接看地图、4 指标预算账本与宽屏左侧/窄屏顶部自适应天数栏）：
 ```bash
 git clone https://github.com/doubletooyang/MiniTrip.git ~/.gemini/config/plugins/minitrip
 cd ~/.gemini/config/plugins/minitrip/backend && uv sync
 ```
-> 如果你已经把仓库克隆到其他本地目录，在该目录下运行 `python scripts/install_antigravity_plugin.py --sync` 即可自动链接为本地插件，原有 `data/` 数据完整保留。
+> 若已克隆到其他目录，运行 `python scripts/install_antigravity_plugin.py --sync` 即可一键链接，保留原有 `data/` 数据。
 
-### 方式一：零服务器 · Agent-VM 原生模式（推荐 · 手机端 Personal Agent 首选）
-适用于 **Meta Muse / OpenAI Dots / Claude Duet / WorkBuddy**：无需租 VPS、无需电脑常开、无需装 Chromium。
-```bash
-cd backend && uv sync
-# 定时巡检（接入宿主 Agent Cron，跑完即退常驻 0 MB）
-uv run minitrip watch poll-due
-# 生成零服务器手机离线口袋链接 & 系统日历
-uv run minitrip trip offline-link <trip_id>
-uv run minitrip trip export-ics <trip_id> --out trip.ics
-```
-> 免费静态 PWA 托管：在 GitHub 仓库 Settings → Pages 选择 **GitHub Actions** 来源，[`.github/workflows/pages.yml`](./.github/workflows/pages.yml) 会自动部署你的纯静态离线外壳（`STATIC_PWA_URL`），数据始终只留在用户手机本地 IndexedDB。
+- **实时查价**：直接用 Antigravity 内置 `browser` 子代理打开预编译直达链接核价。
+- **电脑开机定时巡检**：用 Antigravity 的 `/schedule` 定时调用 `watch(action="due_verification_batch")` + 浏览器核验（后台无人值守推荐配 `chrome-devtools-mcp`），命中目标价通过企业微信 / Bark / Telegram 推手机。
 
-### 方式二：本地桌面单进程运行（Windows / macOS / Linux）
-需要电脑端打开浏览器、使用本地可见浏览器登录会员态或同 Wi-Fi 手机实时联机时：
-- **Windows**：双击 `start.bat`（或 `./start.ps1`；同 Wi-Fi 手机扫码配对加 `-Lan`）
-- **macOS / Linux**：
-  ```bash
-  cd backend && uv sync
-  uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
-  ```
-- 仅在需要本地渲染无头页面时再按需执行 `uv sync --extra browser && uv run playwright install chromium`。
+### 方式二：Codex 接入（MCP + `SKILL.md` + 本机真实 Chrome/Edge）
+1. 克隆并安装精简后端：
+   ```bash
+   git clone https://github.com/doubletooyang/MiniTrip.git ~/MiniTrip
+   cd ~/MiniTrip/backend && uv sync
+   ```
+2. 在 `~/.codex/config.toml` 注册 MiniTrip（推荐同时配置 `chrome-devtools` MCP 驱动本机真实 Chrome 核价）：
+   ```toml
+   [mcp_servers.minitrip]
+   command = "uv"
+   args = ["--directory", "/你的绝对路径/MiniTrip/backend", "run", "python", "mcp_server.py"]
 
-### 方式三：自建 24×7 轻量单容器 VPS（可选）
-```bash
-cp .env.example .env
-# 公网部署务必设置 ACCESS_TOKEN（或单独设置 MCP_AUTH_TOKEN）保护隐私
-# 默认镜像仅 ~150MB（不含 Chromium）；如需内置 Chromium 加 --build-arg INSTALL_BROWSER=true
-docker compose up -d --build
-```
-- 网页/PWA：`https://<你的域名>/` ｜ 远程 Streamable HTTP MCP：`https://<你的域名>/mcp`
+   [mcp_servers.chrome-devtools]
+   command = "npx"
+   args = ["-y", "chrome-devtools-mcp@latest"]
+   ```
+   > 未配置 `chrome-devtools` MCP 时，也可通过 `session_notify(action="open_browser")` 或 `uv run minitrip session open-browser <url...> --cdp-port 9222` 直接用本机真实 Chrome/Edge 打开直达页面。
+3. 如需在本地浏览器打开完整 Web 界面（`http://127.0.0.1:8000`）：Windows 双击 `start.bat`，macOS/Linux 运行 `uv run uvicorn app.main:app --host 127.0.0.1 --port 8000`。
 
 ---
 
-## 隐私、准确度与合规红线
-- **隐私本地化**：所有行程、账单、小票图片与 Cookie 全部保存在本地 `data/`（严格 `.gitignore`），离线口袋链接 `#s=v1...` 仅在手机浏览器本地解码并写入 IndexedDB，不上传任何第三方服务器。
-- **绝不绕过反爬与零明文密码**：监控内置礼貌轮询与随机抖动，遇验证码/人机验证自动暂停并转交用户或宿主云浏览器核验；绝不索要账号明文密码，绝不绕过 CAPTCHA。
+## 隐私与合规红线
+- 所有行程、账单、小票图片与可选 Cookie 均保存在本地 `.gitignore` 忽略的 `data/` 目录；离线口袋链接 `#s=v1...` 仅在手机浏览器本地解码，绝不上传第三方服务器。
+- 浏览器查价**严格只读**：绝不索要明文密码、绝不点击下单/支付/取消，遇 CAPTCHA 或登录墙立即暂停交由用户。
 
 ## License
 [MIT](./LICENSE)

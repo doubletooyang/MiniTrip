@@ -23,8 +23,6 @@ from app.database import SessionLocal, init_db  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models import Expense, PriceWatch, Trip, TripDay  # noqa: E402
 from app.providers.base import VerificationRequiredError  # noqa: E402
-from app.providers.generic_web import GenericWebPriceProvider  # noqa: E402
-from app.providers.web_availability import WebAvailabilityProvider  # noqa: E402
 
 
 def _extract_mcp_json(res) -> dict:
@@ -122,49 +120,6 @@ def test_apprise_multi_url_injection_blocked(sec_client: TestClient):
     )
     assert ok_resp.status_code == 201
     sec_client.delete(f"/api/notifications/channels/{ok_resp.json()['id']}")
-
-
-def test_generic_web_and_availability_backoff_on_403_and_429_without_spoofing():
-    for code in (403, 429):
-        fake_resp = MagicMock()
-        fake_resp.status_code = code
-        fake_resp.url = "https://example.com/hotel/123"
-        fake_resp.text = "<html><body>Access Denied</body></html>"
-
-        w_price = PriceWatch(
-            id=9901,
-            trip_id=1,
-            name="Test Hotel",
-            category="hotel",
-            provider="generic_web",
-            target_url="https://example.com/hotel/123",
-            currency="CNY",
-        )
-        with (
-            patch("app.providers.generic_web.safe_http_get", new=AsyncMock(return_value=fake_resp)),
-            patch("app.providers.generic_web.render_html_with_playwright", new=AsyncMock()) as mock_pw,
-        ):
-            with pytest.raises(VerificationRequiredError):
-                asyncio.run(GenericWebPriceProvider().fetch_price(w_price))
-            assert mock_pw.await_count == 0
-
-        w_avail = PriceWatch(
-            id=9902,
-            trip_id=1,
-            name="Test Dining",
-            category="dining",
-            watch_mode="availability",
-            provider="web_availability",
-            target_url="https://example.com/reserve/123",
-            watch_keyword="Sold Out",
-        )
-        with (
-            patch("app.providers.web_availability.safe_http_get", new=AsyncMock(return_value=fake_resp)),
-            patch("app.providers.web_availability.render_html_with_playwright", new=AsyncMock()) as mock_pw2,
-        ):
-            with pytest.raises(VerificationRequiredError):
-                asyncio.run(WebAvailabilityProvider().fetch_price(w_avail))
-            assert mock_pw2.await_count == 0
 
 
 def test_record_verified_quote_hardening_string_false_phishing_pause_and_forgery(
@@ -589,7 +544,6 @@ def test_repo_hygiene_sw_scope_and_gitignore():
 
 def test_red_team_round2_regressions(sec_client: TestClient, fresh_trip: int):
     from app.main import _is_allowed_host_header
-    from app.providers.google_hotels import GoogleHotelsProvider
     from app.services.notifier import build_apprise_url, validate_apprise_url
     from app.services.url_guard import UnsafeUrlError, validate_verified_quote_source_url
 
@@ -647,38 +601,6 @@ def test_red_team_round2_regressions(sec_client: TestClient, fresh_trip: int):
             allowed_urls=["https://legit-hotel.com.br/room"],
             allow_known_ota=False,
         )
-
-    # [H1] & [M1] google_hotels.py does NOT fall back to Playwright on 403/429 & pauses Google Hotels on bare 429
-    fake_403 = MagicMock(status_code=403, text="<html>Blocked</html>", url="https://www.booking.com/hotel/jp/test.html")
-    w_gh = PriceWatch(
-        id=9910,
-        trip_id=fresh_trip,
-        name="Tokyo Hotel",
-        category="hotel",
-        provider="google_hotels",
-        city_or_route="Tokyo",
-        check_in="2027-05-01",
-        check_out="2027-05-03",
-        currency="CNY",
-        target_url="https://www.booking.com/hotel/jp/test.html",
-    )
-    with (
-        patch("app.providers.google_hotels.safe_impersonated_get", new=AsyncMock(return_value=fake_403)),
-        patch("app.providers.google_hotels.render_urls_in_persistent_browser", new=AsyncMock()) as mock_pw_ota,
-    ):
-        with pytest.raises(VerificationRequiredError):
-            asyncio.run(GoogleHotelsProvider()._fetch_multi_ota_direct(
-                w_gh,
-                [{"platform": "Booking.com", "platform_code": "booking", "url": w_gh.target_url}],
-            ))
-        assert mock_pw_ota.await_count == 0
-
-    with (
-        patch("app.providers.google_hotels.probe_google_reachable", new=AsyncMock(return_value=True)),
-        patch("app.providers.google_hotels.safe_impersonated_get", new=AsyncMock(return_value=MagicMock(status_code=429, text="Too Many Requests"))),
-    ):
-        with pytest.raises(VerificationRequiredError):
-            asyncio.run(GoogleHotelsProvider()._fetch_via_google_hotels_http(w_gh))
 
     # [H4] & [M6] Brand-new watch with target_price=2500 rejects price=1.0 AND rejects omitted has_breakfast
     w_new = sec_client.post(

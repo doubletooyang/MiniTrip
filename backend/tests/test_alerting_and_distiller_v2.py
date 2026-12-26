@@ -114,15 +114,10 @@ def _mk_watch(db: Session, **kw) -> PriceWatch:
     return w
 
 
-def _run(db, watch, result: ProviderResult, now: datetime | None = None):
-    fake_prov = MagicMock()
-    fake_prov.fetch_price = AsyncMock(return_value=result)
+def _run_verified(db, watch, price: float, *, code: str = "booking", now: datetime | None = None):
     alert = AsyncMock()
     patches = [
-        patch.object(sched, "get_provider", return_value=fake_prov),
         patch.object(sched, "dispatch_alert_async", new=alert),
-        patch.object(sched, "emit_agent_webhook_async", new=AsyncMock()),
-        patch.object(sched, "build_host_verification_request", return_value={"watch_id": watch.id}),
     ]
     if now is not None:
 
@@ -135,7 +130,18 @@ def _run(db, watch, result: ProviderResult, now: datetime | None = None):
     for p in patches:
         p.start()
     try:
-        out = _arun(sched.run_price_check(db, watch))
+        out = _arun(
+            sched.record_verified_quote(
+                db,
+                watch,
+                price=price,
+                currency="CNY",
+                platform_code=code,
+                source_url=f"https://www.{code}.com/hotel/jp/hilton-tokyo.html",
+                nights=1,
+                notify=True,
+            )
+        )
     finally:
         for p in reversed(patches):
             p.stop()
@@ -143,66 +149,20 @@ def _run(db, watch, result: ProviderResult, now: datetime | None = None):
     return out, alert
 
 
-def _res(price, code="booking", name="Booking", quotes=None, unverified=None):
-    meta = {}
-    if quotes is not None:
-        meta["platform_quotes"] = quotes
-    if unverified is not None:
-        meta["unverified_filters"] = unverified
-    return ProviderResult(
-        price=price,
-        currency="CNY",
-        source_platform=name,
-        platform_code=code,
-        source_url=f"https://www.{code}.com/hotel/jp/hilton-tokyo.html",
-        raw_meta=meta,
-    )
-
-
 def test_alert_cooldown_blocks_flapping_reentry(mem_db):
     w = _mk_watch(mem_db, target_price=2700.0)
     t0 = datetime(2027, 1, 1, 8, 0, tzinfo=timezone.utc)
-    out1, a1 = _run(mem_db, w, _res(2650), now=t0)
+    out1, a1 = _run_verified(mem_db, w, 2650, now=t0)
     assert out1["alert_triggered"] is True and a1.await_count == 1
-    _run(mem_db, w, _res(2800), now=t0 + timedelta(hours=1))  # leaves alert zone
+    _run_verified(mem_db, w, 2800, now=t0 + timedelta(hours=1))  # leaves alert zone
     assert w.extra_params.get("last_alerted_price") == 2650  # kept during cooldown
-    out3, a3 = _run(mem_db, w, _res(2660), now=t0 + timedelta(hours=2))  # re-enters, similar price
+    out3, a3 = _run_verified(mem_db, w, 2660, now=t0 + timedelta(hours=2))  # re-enters, similar price
     assert out3["alert_triggered"] is False and a3.await_count == 0
     # After the cooldown, leaving the zone clears memory and a later re-entry alerts again
-    _run(mem_db, w, _res(2800), now=t0 + timedelta(hours=14))
+    _run_verified(mem_db, w, 2800, now=t0 + timedelta(hours=14))
     assert "last_alerted_price" not in (w.extra_params or {})
-    out5, a5 = _run(mem_db, w, _res(2660), now=t0 + timedelta(hours=15))
+    out5, a5 = _run_verified(mem_db, w, 2660, now=t0 + timedelta(hours=15))
     assert out5["alert_triggered"] is True and a5.await_count == 1
-
-
-def test_unverified_tax_scope_never_pushes_or_sets_lowest(mem_db):
-    w = _mk_watch(mem_db, target_price=2700.0)
-    out, alert = _run(mem_db, w, _res(2650, unverified=["含税口径"]))
-    assert out["alert_triggered"] is False and alert.await_count == 0
-    assert w.last_price == 2650.0
-    assert w.lowest_price is None
-    assert "未核验" in out["message"]
-
-
-def test_platform_switch_after_previous_winner_failed_is_held(mem_db):
-    w = _mk_watch(mem_db, target_price=2700.0, last_platform="Agoda", last_platform_code="agoda")
-    quotes = [
-        {"platform": "Booking", "platform_code": "booking", "price": 2650.0, "status": "ok"},
-        {"platform": "Agoda", "platform_code": "agoda", "status": "error"},
-    ]
-    out, alert = _run(mem_db, w, _res(2650, quotes=quotes))
-    assert out["alert_triggered"] is False and alert.await_count == 0
-    assert "切换" in out["message"]
-
-
-def test_platform_switch_with_both_quoted_is_a_fair_comparison(mem_db):
-    w = _mk_watch(mem_db, target_price=2700.0, last_platform="Agoda", last_platform_code="agoda")
-    quotes = [
-        {"platform": "Booking", "platform_code": "booking", "price": 2650.0, "status": "ok"},
-        {"platform": "Agoda", "platform_code": "agoda", "price": 2990.0, "status": "ok"},
-    ]
-    out, alert = _run(mem_db, w, _res(2650, quotes=quotes))
-    assert out["alert_triggered"] is True and alert.await_count == 1
 
 
 def test_verified_confidence_requires_evidence_matching_price(mem_db):
@@ -414,20 +374,8 @@ def test_agent_first_queue_is_not_repeated_every_poll(mem_db):
 
 
 # ---------------------------------------------------------------------------
-# Deep-audit fixes: price=None guard, clearing pending/queued flags, bricks mode,
-# same-platform history, verified hotel ranking, detected_currency
+# Deep-audit fixes: clearing pending/queued flags, browser-only polling, detected_currency
 # ---------------------------------------------------------------------------
-def test_price_mode_watch_with_none_price_errors_instead_of_availability_branch(mem_db):
-    from sqlalchemy import select
-    from app.models import PriceSnapshot
-
-    w = _mk_watch(mem_db)
-    none_res = ProviderResult(price=None, currency="CNY", source_platform="官网", platform_code="official", note="空报价")
-    out, alert = _run(mem_db, w, none_res)
-    assert out["status"] == "error" and alert.await_count == 0
-    assert list(mem_db.scalars(select(PriceSnapshot).where(PriceSnapshot.watch_id == w.id))) == []
-
-
 def test_record_verified_quote_clears_pending_scripted_drop_and_agent_queued_at(mem_db):
     w = _mk_watch(
         mem_db,
@@ -447,8 +395,8 @@ def test_record_verified_quote_clears_pending_scripted_drop_and_agent_queued_at(
     assert "agent_queued_at" not in (w.extra_params or {})
 
 
-def test_poll_agent_first_respects_bricks_script_mode(mem_db):
-    w = _mk_watch(mem_db, extra_params={})  # no per-watch execution_mode
+def test_poll_always_queues_for_browser_verification_even_when_legacy_script_flag_present(mem_db):
+    w = _mk_watch(mem_db, extra_params={"execution_mode": "script"})
     w.watch_mode = "price"
     mem_db.commit()
 
@@ -462,31 +410,10 @@ def test_poll_agent_first_respects_bricks_script_mode(mem_db):
         def __exit__(self, *a):
             return False
 
-    fake_bricks = {"bricks": {"monitor": {"mode": "script"}}}
-    with (
-        patch.object(sched, "SessionLocal", _SL()),
-        patch.object(sched, "load_bricks_config", return_value=fake_bricks),
-        patch.object(sched, "run_price_check", new=AsyncMock(return_value={"watch_id": w.id, "status": "ok", "price": 2950.0})) as mock_run,
-    ):
+    with patch.object(sched, "SessionLocal", _SL()):
         batch = _arun(sched.poll_due_watches_once(agent_first=True, force=True))
-    assert batch["agent_verification_count"] == 0
-    assert batch["checked_count"] == 1 and mock_run.await_count == 1
-
-
-def test_hotel_verified_offer_outranks_cheaper_unverified_offer():
-    from app.providers.google_hotels import _select_best_hotel_offer
-
-    w = PriceWatch(id=99, trip_id=1, name="Hilton", category="hotel", currency="CNY", check_in="2027-01-10", check_out="2027-01-12", extra_params={})
-    offers = [
-        {"room_name": "King Bare", "base_price": 1800, "tax_added": 0, "total_price": 1800, "currency": "CNY", "tax_unverified": True, "nights_unverified": False},
-        {"room_name": "King Tax Incl", "base_price": 2100, "tax_added": 200, "total_price": 2300, "currency": "CNY", "tax_unverified": False, "nights_unverified": False},
-    ]
-    res = _select_best_hotel_offer(
-        platform="Trip.com", platform_code="trip", all_offers=offers, matched_offers=offers,
-        watch=w, dated_url="https://www.trip.com/hotels/detail/?hotelId=1", source_tag="XHR",
-    )
-    assert res.price == 2300.0
-    assert "unverified_filters" not in res.raw_meta
+    assert batch["agent_verification_count"] == 1
+    assert batch["checked_count"] == 0
 
 
 def test_distiller_detects_page_currency_from_meta(chromium_page):
@@ -497,3 +424,55 @@ def test_distiller_detects_page_currency_from_meta(chromium_page):
     )
     out = _distill(chromium_page, html, ["Deluxe Double"])
     assert out.get("detected_currency") == "JPY"
+
+
+def test_distiller_rejects_trip_change_fee_and_tripflex_addon_traps(chromium_page):
+    from app.services.price_distiller import build_price_distiller_js
+
+    html = _CSS + """
+    <div class="fare-list">
+      <div class="card policy-card">
+        <div class="result-item__rights-wrapper" style="width:240px;min-height:90px">
+          <h3>Economy class</h3>
+          <div>Carry-on baggage: 1 × 8 kg</div>
+          <div>Checked baggage: 1 × 23 kg</div>
+          <div>Non-refundable (partial tax refund only)</div>
+          <div>Change fee: from <span>CNY 1,310</span></div>
+        </div>
+        <div class="price-col">
+          <div style="text-decoration: line-through">CNY 2,725</div>
+          <div>CNY 2,712</div>
+          <div>+ <span>CNY 730</span> for TripFlex · EasyCancel &amp; Change</div>
+        </div>
+      </div>
+      <div class="card policy-card">
+        <div class="result-item__rights-wrapper" style="width:240px;min-height:90px">
+          <h3>Economy class (Economy Standard)</h3>
+          <div>Checked baggage: 1 × 23 kg</div>
+          <div>Change fee: from CNY 1,080</div>
+        </div>
+        <div class="price-col">
+          <div>CNY 2,850</div>
+        </div>
+      </div>
+    </div>
+    """
+    chromium_page.set_content(f"<html><body>{html}</body></html>")
+    out = chromium_page.evaluate(build_price_distiller_js(category="flight", keywords=["MU592", "Economy"], max_cards=10))
+    assert len(out["cards"]) >= 2
+    all_active = [p for c in out["cards"] for p in (c.get("active_prices") or [])]
+    assert "CNY 2,712" in all_active
+    assert "CNY 2,850" in all_active
+    for bad in ("CNY 1,310", "CNY 1,080", "CNY 730", "CNY 2,725"):
+        assert bad not in all_active, f"Noise/strikethrough price leaked into active_prices: {out}"
+
+
+def test_distiller_flags_page_error_state(chromium_page):
+    from app.services.price_distiller import build_price_distiller_js
+
+    html = _CSS + "<div><p>正在加载结果</p><p>糟糕！出了点问题。</p><button>重新加载</button>" + ("说明文字 " * 25) + "</div>"
+    chromium_page.set_content(f"<html><body>{html}</body></html>")
+    out = chromium_page.evaluate(build_price_distiller_js(category="flight", keywords=["MU592"], max_cards=10))
+    assert out["captcha_or_login_wall"] is False
+    assert out.get("page_error") is True
+    assert out["cards"] == []

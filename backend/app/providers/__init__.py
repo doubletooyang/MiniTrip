@@ -1,110 +1,87 @@
-from __future__ import annotations
+"""Lightweight browser-only watch descriptor registry.
 
-import importlib
-import inspect
-import logging
-import sys
-from pathlib import Path
+Retains stable provider IDs (`google_flights`, `google_hotels`, `generic_web`,
+`web_availability`) for DB/API/UI compatibility without bundling or invoking
+brittle headless OTA scrapers (`fli`, `curl_cffi`, `bs4`).
+"""
+
+from __future__ import annotations
 
 from app.providers.base import BasePriceProvider
 
-logger = logging.getLogger(__name__)
 
-# Lazy built-in provider registry: only imports heavy dependencies (`fli`, `curl_cffi`, `bs4`)
-# when a specific provider is actually requested, cutting CLI & cold-start time significantly.
-_BUILTIN_SPECS: dict[str, tuple[str, str]] = {
-    "google_flights": ("app.providers.google_flights", "GoogleFlightsProvider"),
-    "google_hotels": ("app.providers.google_hotels", "GoogleHotelsProvider"),
-    "generic_web": ("app.providers.generic_web", "GenericWebPriceProvider"),
-    "web_availability": ("app.providers.web_availability", "WebAvailabilityProvider"),
+class _BrowserDescriptor(BasePriceProvider):
+    def __init__(
+        self,
+        *,
+        pid: str,
+        name: str,
+        categories: list[str],
+        watch_modes: list[str],
+        recommended_interval_minutes: int,
+        description: str,
+    ) -> None:
+        self.id = pid
+        self.name = name
+        self.categories = categories
+        self.watch_modes = watch_modes
+        self.recommended_interval_minutes = recommended_interval_minutes
+        self.description = description
+        self.is_custom = False
+
+
+_BUILTIN_PROVIDERS: dict[str, BasePriceProvider] = {
+    "google_flights": _BrowserDescriptor(
+        pid="google_flights",
+        name="机票浏览器核价（携程 / Google Flights / Trip.com）",
+        categories=["flight"],
+        watch_modes=["price"],
+        recommended_interval_minutes=240,
+        description="通过宿主内置浏览器或本机真实浏览器直达预编译深链核验含税机票总价，零无头爬虫拦截。",
+    ),
+    "google_hotels": _BrowserDescriptor(
+        pid="google_hotels",
+        name="酒店浏览器核价（携程 / Trip.com / Booking）",
+        categories=["hotel"],
+        watch_modes=["price"],
+        recommended_interval_minutes=240,
+        description="通过宿主内置浏览器或本机真实浏览器直达含日期详情页核验整段含税总价与会员价。",
+    ),
+    "generic_web": _BrowserDescriptor(
+        pid="generic_web",
+        name="任意网页浏览器核价",
+        categories=["hotel", "flight", "ticket", "train", "custom"],
+        watch_modes=["price"],
+        recommended_interval_minutes=240,
+        description="打开指定网页链接，通过浏览器价格蒸馏器或截图核验最新价格。",
+    ),
+    "web_availability": _BrowserDescriptor(
+        pid="web_availability",
+        name="预约放位浏览器巡检（餐厅 / 博物馆 / 限量门票）",
+        categories=["dining", "ticket", "custom"],
+        watch_modes=["availability"],
+        recommended_interval_minutes=60,
+        description="通过宿主内置浏览器或本机真实浏览器打开预约页核验是否放位/余票变化。",
+    ),
 }
-
-_PROVIDER_CACHE: dict[str, BasePriceProvider] = {}
-_CUSTOM_LOADED = False
-
-
-def _load_builtin(provider_id: str) -> BasePriceProvider | None:
-    spec = _BUILTIN_SPECS.get(provider_id)
-    if not spec:
-        return None
-    if provider_id in _PROVIDER_CACHE:
-        return _PROVIDER_CACHE[provider_id]
-    mod_name, cls_name = spec
-    mod = importlib.import_module(mod_name)
-    inst = getattr(mod, cls_name)()
-    _PROVIDER_CACHE[provider_id] = inst
-    return inst
-
-
-def _discover_custom_providers() -> list[BasePriceProvider]:
-    """Auto-discovers user / Personal-Agent authored plugins in `app/providers/custom/*.py`."""
-    custom_dir = Path(__file__).resolve().parent / "custom"
-    found: list[BasePriceProvider] = []
-    if not custom_dir.exists():
-        return found
-
-    for py_file in sorted(custom_dir.glob("*.py")):
-        if py_file.name.startswith("_"):
-            continue
-        mod_name = f"app.providers.custom.{py_file.stem}"
-        try:
-            importlib.invalidate_caches()
-            if mod_name in sys.modules:
-                mod = importlib.reload(sys.modules[mod_name])
-            else:
-                mod = importlib.import_module(mod_name)
-            for _name, obj in inspect.getmembers(mod, inspect.isclass):
-                if (
-                    issubclass(obj, BasePriceProvider)
-                    and obj is not BasePriceProvider
-                    and getattr(obj, "id", "")
-                ):
-                    inst = obj()
-                    inst.is_custom = True
-                    found.append(inst)
-        except Exception as exc:
-            logger.warning("Failed to load custom provider %s: %s", mod_name, exc)
-    return found
 
 
 def build_registry() -> dict[str, BasePriceProvider]:
-    global _CUSTOM_LOADED
-    for pid in _BUILTIN_SPECS:
-        _load_builtin(pid)
-    for custom in _discover_custom_providers():
-        _PROVIDER_CACHE[custom.id] = custom
-    _CUSTOM_LOADED = True
-    return dict(_PROVIDER_CACHE)
+    return dict(_BUILTIN_PROVIDERS)
 
 
 def reload_custom_providers() -> list[dict]:
-    global _CUSTOM_LOADED
-    # Remove old custom entries while keeping built-ins
-    for pid in [k for k in _PROVIDER_CACHE if k not in _BUILTIN_SPECS]:
-        _PROVIDER_CACHE.pop(pid, None)
-    _CUSTOM_LOADED = False
-    build_registry()
     return list_providers()
 
 
 def get_provider(provider_id: str) -> BasePriceProvider:
-    if provider_id in _PROVIDER_CACHE:
-        return _PROVIDER_CACHE[provider_id]
-    if provider_id in _BUILTIN_SPECS:
-        inst = _load_builtin(provider_id)
-        if inst is not None:
-            return inst
-    if not _CUSTOM_LOADED:
-        build_registry()
-        if provider_id in _PROVIDER_CACHE:
-            return _PROVIDER_CACHE[provider_id]
-    raise KeyError(f"未知的监控插件: {provider_id}")
+    if provider_id in _BUILTIN_PROVIDERS:
+        return _BUILTIN_PROVIDERS[provider_id]
+    raise KeyError(f"未知的监控类型: {provider_id}")
 
 
 def list_providers() -> list[dict]:
-    if not _CUSTOM_LOADED or len(_PROVIDER_CACHE) < len(_BUILTIN_SPECS):
-        build_registry()
-    return [p.info() for p in _PROVIDER_CACHE.values()]
+    return [p.info() for p in _BUILTIN_PROVIDERS.values()]
 
 
 def __getattr__(name: str):
